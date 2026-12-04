@@ -61,6 +61,9 @@ pub struct Desk {
     next_token: u64,
     #[cfg(target_os = "macos")]
     item: Option<objc2::rc::Retained<objc2_app_kit::NSStatusItem>>,
+    /// The window, to make its taskbar button flash when a message arrives.
+    #[cfg(windows)]
+    window: OnceLock<eframe::egui::Context>,
 }
 
 impl Desk {
@@ -73,6 +76,8 @@ impl Desk {
             next_token: 1,
             #[cfg(target_os = "macos")]
             item: None,
+            #[cfg(windows)]
+            window: OnceLock::new(),
         }
     }
 
@@ -91,6 +96,8 @@ impl Desk {
         if self.quiet {
             return;
         }
+        // What no helper posts goes the system's other way, all at once.
+        let mut elsewhere: Vec<&Alert> = Vec::new();
         for alert in alerts.iter().take(BANNERS_AT_ONCE) {
             let token = self.next_token;
             let posted = self.notifier.as_ref().map(|notifier| notifier.post(token, alert));
@@ -104,8 +111,31 @@ impl Desk {
                 }
                 // The user said no to banners: none is shown another way either.
                 Some(Posted::Refused) => {}
-                Some(Posted::Unavailable) | None => banner(&banner_script(alert)),
+                Some(Posted::Unavailable) | None => elsewhere.push(alert),
             }
+        }
+        if !elsewhere.is_empty() {
+            self.banners_elsewhere(&elsewhere);
+        }
+    }
+
+    /// The Mac's other way: a banner of `osascript`, which shows as coming from the Script Editor.
+    #[cfg(not(windows))]
+    fn banners_elsewhere(&self, alerts: &[&Alert]) {
+        for alert in alerts {
+            banner(&banner_script(alert));
+        }
+    }
+
+    /// Windows: one notification each, asked of the system in one go, and the taskbar
+    /// button flashes until the window is looked at.
+    #[cfg(windows)]
+    fn banners_elsewhere(&self, alerts: &[&Alert]) {
+        toast::show(alerts);
+        if let Some(window) = self.window.get() {
+            window.send_viewport_cmd(eframe::egui::ViewportCommand::RequestUserAttention(
+                eframe::egui::UserAttentionType::Informational,
+            ));
         }
     }
 
@@ -114,6 +144,8 @@ impl Desk {
         if let Some(notifier) = &self.notifier {
             let _ = notifier.shared.wake.set(ctx.clone());
         }
+        #[cfg(windows)]
+        let _ = self.window.set(ctx.clone());
     }
 
     /// A banner was clicked since the last look: `Some(None)` when it is not known any
@@ -406,6 +438,7 @@ fn menu_lines(counts: &Counts) -> Vec<String> {
 
 /// A string as AppleScript wants it written. What could end the string or
 /// start a new line is taken out, so that a contact's name is only ever text.
+#[cfg_attr(windows, allow(dead_code, reason = "the Mac's banners; tested everywhere"))]
 fn quoted(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 2);
     out.push('"');
@@ -419,6 +452,7 @@ fn quoted(text: &str) -> String {
     out
 }
 
+#[cfg_attr(windows, allow(dead_code, reason = "the Mac's banners; tested everywhere"))]
 fn banner_script(alert: &Alert) -> String {
     format!(
         "display notification {} with title {} subtitle {}\n",
@@ -429,6 +463,7 @@ fn banner_script(alert: &Alert) -> String {
 }
 
 /// Hands the script to the system's runner and does not wait for it.
+#[cfg(not(windows))]
 fn banner(script: &str) {
     if !cfg!(target_os = "macos") {
         return;
@@ -449,6 +484,124 @@ fn banner(script: &str) {
     std::thread::spawn(move || {
         let _ = child.wait();
     });
+}
+
+/// Windows notifications ("toasts"), asked of the system's notification API through
+/// PowerShell. Installed by the installer, ZapSpace has a Start menu shortcut that carries
+/// the identity [`toast::APP_ID`], and the notifications show as coming from ZapSpace;
+/// a copy that was only unpacked borrows PowerShell's identity, which every Windows has.
+#[cfg_attr(not(windows), allow(dead_code, reason = "Windows only; tested everywhere"))]
+mod toast {
+    use super::{Alert, part};
+    use crate::powershell;
+
+    /// The identity the installer gives the Start menu shortcut (`AppUserModelID`).
+    pub const APP_ID: &str = "ASOFT.ZapSpace";
+    /// Windows PowerShell's own identity.
+    const POWERSHELL_ID: &str = r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe";
+
+    /// A text inside XML: what could end it or start a tag is written as an entity.
+    fn xml(text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        for ch in text.chars() {
+            match ch {
+                '&' => out.push_str("&amp;"),
+                '<' => out.push_str("&lt;"),
+                '>' => out.push_str("&gt;"),
+                '"' => out.push_str("&quot;"),
+                '\'' => out.push_str("&apos;"),
+                other => out.push(other),
+            }
+        }
+        out
+    }
+
+    /// The script that shows one notification for each alert: the chat, the number it
+    /// came to, and "Nova mensagem", as the Mac's banners say it.
+    pub fn script(alerts: &[&Alert], app_id: &str) -> String {
+        let mut out = String::from(
+            "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null\n\
+             [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null\n",
+        );
+        out.push_str(&format!(
+            "$notifier = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier({})\n",
+            powershell::quoted(app_id)
+        ));
+        for alert in alerts {
+            let body = format!(
+                "<toast><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text><text>Nova mensagem</text></binding></visual></toast>",
+                xml(&part(&alert.chat)),
+                xml(&part(&format!("ZapSpace · {}", alert.account))),
+            );
+            out.push_str(&format!(
+                "$xml = New-Object Windows.Data.Xml.Dom.XmlDocument\n\
+                 $xml.LoadXml({})\n\
+                 $notifier.Show([Windows.UI.Notifications.ToastNotification]::new($xml))\n",
+                powershell::quoted(&body)
+            ));
+        }
+        out
+    }
+
+    /// Whether the installer put ZapSpace's shortcut, with its identity, in the Start menu.
+    #[cfg(windows)]
+    fn installed() -> bool {
+        std::env::var_os("APPDATA")
+            .map(|folder| std::path::PathBuf::from(folder).join(r"Microsoft\Windows\Start Menu\Programs\ZapSpace.lnk"))
+            .is_some_and(|shortcut| shortcut.is_file())
+    }
+
+    /// Shows the notifications and does not wait for them.
+    #[cfg(windows)]
+    pub fn show(alerts: &[&Alert]) {
+        let id = if installed() { APP_ID } else { POWERSHELL_ID };
+        let spawned = powershell::command(&script(alerts, id), false)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+        if let Ok(mut child) = spawned {
+            // Reaped off the window's thread, so that nothing is left behind and nothing waits.
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use zapspace_model::{AccountId, Jid};
+
+        use super::*;
+
+        fn alert(chat: &str, account: &str) -> Alert {
+            Alert {
+                chat: chat.into(),
+                account: account.into(),
+                target: (AccountId::new(), Jid::new("5511911110001@s.whatsapp.net")),
+            }
+        }
+
+        #[test]
+        fn a_name_is_only_ever_text_in_the_notification() {
+            let tricky = alert("Ana's <b>\"grupo\"</b> & cia", "Empresa\n$(rm)");
+            let one = script(&[&tricky], APP_ID);
+            assert!(one.contains("CreateToastNotifier('ASOFT.ZapSpace')"));
+            // The XML entities first, then the quote doubled for PowerShell.
+            assert!(one.contains("<text>Ana&apos;s &lt;b&gt;&quot;grupo&quot;&lt;/b&gt; &amp; cia</text>"), "{one}");
+            assert!(one.contains("<text>ZapSpace · Empresa$(rm)</text>"), "the line break is gone: {one}");
+            assert_eq!(one.matches("$notifier.Show(").count(), 1);
+            let two = script(&[&alert("A", "X"), &alert("B", "Y")], APP_ID);
+            assert_eq!(two.matches("$notifier.Show(").count(), 2, "one call, two notifications");
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn the_script_parses() {
+            let tricky = alert("Ana's <b>\"grupo\"</b> & cia", "Empresa");
+            crate::powershell::assert_parses(&script(&[&tricky, &alert("B", "Y")], APP_ID));
+        }
+    }
 }
 
 #[cfg(test)]

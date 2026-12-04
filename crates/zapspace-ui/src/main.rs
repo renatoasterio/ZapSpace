@@ -19,6 +19,7 @@ mod fonts;
 mod format;
 mod open;
 mod picker;
+mod powershell;
 mod record;
 mod sight;
 mod speaker;
@@ -258,6 +259,33 @@ fn log_file() -> Option<std::fs::File> {
     options.open(path).ok()
 }
 
+/// Keeps a second copy of the window off the same accounts. The Mac lets an app run once;
+/// Windows starts as many copies as it is asked to (a second click on the shortcut, a click
+/// on a notification), and two would connect every number twice. The first copy holds a file
+/// in the data folder open and shared with nobody, for as long as it runs: a second one
+/// cannot open it, and leaves. `Ok(None)` when the file could not be made for another reason:
+/// that is no reason not to start.
+#[cfg(windows)]
+fn only_copy(data: &std::path::Path) -> Result<Option<std::fs::File>, ()> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    /// `ERROR_SHARING_VIOLATION`: another process holds the file.
+    const IN_USE: i32 = 32;
+    if std::fs::create_dir_all(data).is_err() {
+        return Ok(None);
+    }
+    let opened = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .share_mode(0)
+        .open(data.join("zapspace.lock"));
+    match opened {
+        Ok(file) => Ok(Some(file)),
+        Err(error) if error.raw_os_error() == Some(IN_USE) => Err(()),
+        Err(_) => Ok(None),
+    }
+}
+
 fn main() -> ExitCode {
     let args = match parse_args() {
         Ok(Some(args)) => args,
@@ -271,6 +299,20 @@ fn main() -> ExitCode {
         }
     };
     init_logging(args.verbose, !args.demo);
+
+    // Real accounts are opened by one copy at a time (see `only_copy`).
+    #[cfg(windows)]
+    let _only = if args.demo {
+        None
+    } else {
+        match only_copy(&args.data.clone().unwrap_or_else(zapspace_core::default_data_dir)) {
+            Ok(lock) => lock,
+            Err(()) => {
+                tracing::warn!("ZapSpace is already open: this copy goes away");
+                return ExitCode::SUCCESS;
+            }
+        }
+    };
 
     // The engine wakes the window through this cell, which the window fills in
     // as soon as it exists.
