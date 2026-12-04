@@ -332,8 +332,7 @@ impl Drop for Notifier {
 fn pipes_folder() -> Option<PathBuf> {
     use std::os::unix::fs::DirBuilderExt as _;
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
-    let folder: PathBuf =
-        std::env::temp_dir().join(format!("zapspace-avisos-{}-{stamp}", std::process::id()));
+    let folder: PathBuf = std::env::temp_dir().join(format!("zapspace-avisos-{}-{stamp}", std::process::id()));
     std::fs::DirBuilder::new().mode(0o700).create(&folder).ok()?;
     Some(folder)
 }
