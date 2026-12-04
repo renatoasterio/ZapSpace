@@ -2,7 +2,7 @@
 # Builds the Debian package of ZapSpace (Ubuntu, Debian, Mint, Pop!_OS) from a release
 # build of the window, in the Linux workflow:
 #
-#   cargo build --release --locked -p zapspace-ui
+#   cargo build --release --locked -p zapspace-ui -p zapspace-webcam
 #   packaging/linux/build-deb.sh 0.1.0 target/release target/installer
 #
 # It installs the window as /usr/bin/zapspace, its entry in the applications menu and
@@ -20,6 +20,8 @@ root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
 
 install -Dm755 "$source/zapspace-ui" "$root/usr/bin/zapspace"
+# The camera and the codec of video calls; the window runs it from beside itself.
+install -Dm755 "$source/zapspace-webcam" "$root/usr/bin/zapspace-webcam"
 install -Dm644 "$here/zapspace.desktop" "$root/usr/share/applications/zapspace.desktop"
 for size in 32 48 64 128 256 512; do
     install -Dm644 "$here/icons/zapspace-$size.png" \

@@ -37,7 +37,8 @@ jobs:
 
       # What the build links against: D-Bus (keyring, notifications), ALSA (sound) and,
       # for the window, the X11 and Wayland headers winit asks pkg-config for. libopus is
-      # compiled with CMake, which the runner already has. The test session gets a D-Bus
+      # compiled with CMake, which the runner already has; OpenH264 (video calls) with
+      # nasm for its fast paths. The test session gets a D-Bus
       # and a keyring of its own, so the Secret Service is really used.
       - name: Packages
         run: |
@@ -45,7 +46,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             pkg-config libdbus-1-dev libasound2-dev libxkbcommon-dev libwayland-dev \
             libx11-dev libxcursor-dev libxrandr-dev libxi-dev \
-            dbus-x11 gnome-keyring
+            dbus-x11 gnome-keyring nasm
           cmake --version
 
       - name: Build
@@ -67,16 +68,19 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked --keep-going -- -D warnings
 
       - name: Release build of the window
-        run: cargo build --release --locked -p zapspace-ui -p zapspace-cli
+        run: cargo build --release --locked -p zapspace-ui -p zapspace-cli -p zapspace-webcam
 
       - name: What the window links against
-        run: ldd target/release/zapspace-ui
+        run: |
+          ldd target/release/zapspace-ui
+          ldd target/release/zapspace-webcam
 
       - uses: actions/upload-artifact@v4
         with:
           name: zapspace-linux-x64
           path: |
             target/release/zapspace-ui
+            target/release/zapspace-webcam
             target/release/zapspace
           if-no-files-found: error
           retention-days: 14
@@ -94,7 +98,8 @@ jobs:
         run: |
           sudo apt-get install -y ./target/installer/*.deb
           test -x /usr/bin/zapspace
-          desktop-file-validate /usr/share/applications/zapspace.desktop || true
+          test -x /usr/bin/zapspace-webcam
+          scripts/check-webcam.py /usr/bin/zapspace-webcam --pretend
 
       - uses: actions/upload-artifact@v4
         with:
@@ -102,3 +107,16 @@ jobs:
           path: target/installer/*.deb
           if-no-files-found: error
           retention-days: 14
+
+      # The video of a call with a real Video4Linux2 camera: a virtual one (v4l2loopback),
+      # fed a moving test picture by ffmpeg in the shape most webcams give (YUYV, 640 by
+      # 480), and the installed helper must take, encode and show its pictures.
+      - name: Camera
+        run: |
+          sudo apt-get install -y --no-install-recommends v4l2loopback-dkms "linux-headers-$(uname -r)" ffmpeg
+          sudo modprobe v4l2loopback devices=1 video_nr=0 card_label=ZapSpaceTeste exclusive_caps=1
+          sudo chmod a+rw /dev/video0
+          ffmpeg -loglevel error -re -f lavfi -i testsrc=size=640x480:rate=30 -pix_fmt yuyv422 -f v4l2 /dev/video0 &
+          sleep 3
+          scripts/check-webcam.py /usr/bin/zapspace-webcam
+          kill %1
