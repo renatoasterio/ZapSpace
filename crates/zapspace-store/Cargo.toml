@@ -13,5 +13,10 @@ rusqlite.workspace = true
 thiserror.workspace = true
 zeroize.workspace = true
 
+# SQLCipher's crypto. On macOS it is Apple's CommonCrypto; Windows has nothing it can
+# use, so OpenSSL is compiled in from source (static: no DLL to ship beside the program).
+[target.'cfg(windows)'.dependencies]
+libsqlite3-sys = { workspace = true, features = ["bundled-sqlcipher-vendored-openssl"] }
+
 [dev-dependencies]
 tempfile.workspace = true

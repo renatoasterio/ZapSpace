@@ -1,4 +1,5 @@
-//! The typeface: San Francisco, the system font of macOS, in four weights.
+//! The typeface: the system's own, in four weights. San Francisco on macOS; on
+//! Windows 11 Segoe UI Variable, which has the same kind of weight axis.
 //!
 //! The file is memory-mapped by `fontique` (the crate egui's own font provider
 //! uses), so the 7.8 MB variable font costs address space, not memory: only the
@@ -19,7 +20,13 @@ use eframe::egui::{Context, FontData, FontDefinitions, FontFamily, FontId, FontT
 use fontique::{SourceCache, SourceCacheOptions, SourceId, SourceInfo, SourceKind};
 
 /// The system font on macOS 11 and later: San Francisco, with its weight axis.
+#[cfg(not(windows))]
 const SYSTEM_FONT: &str = "/System/Library/Fonts/SFNS.ttf";
+
+/// The system font on Windows 11: Segoe UI Variable, with its weight axis. Windows 10
+/// has no variable Segoe, so it gets egui's own fonts.
+#[cfg(windows)]
+const SYSTEM_FONT: &str = r"C:\Windows\Fonts\SegUIVar.ttf";
 
 /// Shared bytes of a font file, as epaint wants them.
 type Bytes = Arc<dyn AsRef<[u8]> + Send + Sync>;
@@ -118,7 +125,7 @@ mod tests {
     #[test]
     fn the_system_font_has_the_weights_we_ask_of_it() {
         if !Path::new(SYSTEM_FONT).exists() {
-            return; // Not a Mac that has it: the window falls back to egui's fonts.
+            return; // Not a system that has it: the window falls back to egui's fonts.
         }
         let bytes = map_system_font().expect("the file exists, so it maps");
         let axes = FontData::from_blob(bytes, 0).variation_axes();

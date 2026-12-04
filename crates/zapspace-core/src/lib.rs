@@ -38,8 +38,12 @@ pub use backoff::{Backoff, BackoffConfig};
 pub use dirs::default_data_dir;
 pub use error::CoreError;
 pub use event::{Event, Focus, Problem};
+#[cfg(windows)]
+pub use keys::CredentialManagerKeys;
 #[cfg(target_os = "macos")]
 pub use keys::KeychainKeys;
+#[cfg(any(target_os = "macos", windows))]
+pub use keys::SystemKeys;
 pub use keys::{KeyError, KeyProvider, Purpose, StaticKeys, derive as derive_key};
 pub use registry::AccountRecord;
 pub use status::{StatusReach, StatusRule};

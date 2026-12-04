@@ -856,8 +856,14 @@ fn playable_sound(path: &Path) -> Option<PathBuf> {
     // Written whole under another name first: a file half written is never played.
     let partial = path.with_extension("caf.part");
     let written = (|| {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        let mut out = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&partial)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut out = options.open(&partial)?;
         out.write_all(&sound)?;
         std::fs::rename(&partial, &wrapped)
     })();

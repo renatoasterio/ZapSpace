@@ -218,6 +218,10 @@ impl Notifier {
     }
 
     fn start() -> Option<Self> {
+        // The helper, its pipes and `open` are macOS's; elsewhere banners are not there yet.
+        if !cfg!(target_os = "macos") {
+            return None;
+        }
         let helper = Self::helper()?;
         let folder = pipes_folder()?;
         let (to, from) = (folder.join("in"), folder.join("out"));
@@ -324,6 +328,7 @@ impl Drop for Notifier {
 }
 
 /// A new folder for the two pipes, which only this user can enter.
+#[cfg(unix)]
 fn pipes_folder() -> Option<PathBuf> {
     use std::os::unix::fs::DirBuilderExt as _;
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
@@ -331,6 +336,11 @@ fn pipes_folder() -> Option<PathBuf> {
         Path::new(&std::env::temp_dir()).join(format!("zapspace-avisos-{}-{stamp}", std::process::id()));
     std::fs::DirBuilder::new().mode(0o700).create(&folder).ok()?;
     Some(folder)
+}
+
+#[cfg(not(unix))]
+fn pipes_folder() -> Option<PathBuf> {
+    None
 }
 
 /// One line the helper said.
@@ -419,6 +429,9 @@ fn banner_script(alert: &Alert) -> String {
 
 /// Hands the script to the system's runner and does not wait for it.
 fn banner(script: &str) {
+    if !cfg!(target_os = "macos") {
+        return;
+    }
     let spawned = Command::new("/usr/bin/osascript")
         .arg("-")
         .stdin(Stdio::piped())

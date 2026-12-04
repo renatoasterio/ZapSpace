@@ -25,6 +25,12 @@ sha2 = "0.11"
 # The master key lives in the login Keychain.
 security-framework = "3"
 
+[target.'cfg(windows)'.dependencies]
+# The master key lives in the Credential Manager. The store crate of the keyring
+# project, without its search feature (and the regex it brings).
+keyring-core = "1.1"
+windows-native-keyring-store = { version = "1.1", default-features = false }
+
 [dev-dependencies]
 tempfile.workspace = true
 async-channel.workspace = true

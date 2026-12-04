@@ -44,15 +44,15 @@ pub fn init_logging(verbose: bool, quiet: bool) {
 /// Where a real installation keeps its files. The window uses the same folder.
 pub use zapspace_core::default_data_dir;
 
-/// The key store for real accounts. The window asks for the same Keychain item.
-#[cfg(target_os = "macos")]
+/// The key store for real accounts. The window asks for the same item.
+#[cfg(any(target_os = "macos", windows))]
 pub fn real_keys() -> Result<Box<dyn KeyProvider>, String> {
-    Ok(Box::new(zapspace_core::KeychainKeys::for_app()))
+    Ok(Box::new(zapspace_core::SystemKeys::for_app()))
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 pub fn real_keys() -> Result<Box<dyn KeyProvider>, String> {
-    Err("o armazenamento de chaves do sistema só existe para macOS por enquanto".into())
+    Err("o armazenamento de chaves do sistema só existe para macOS e Windows por enquanto".into())
 }
 
 /// The resident memory of this process in MiB, as `ps` reports it. It counts
