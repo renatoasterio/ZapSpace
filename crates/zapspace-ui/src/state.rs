@@ -1330,6 +1330,7 @@ impl Model {
         // What was playing or on show belonged to the chat that is leaving the screen.
         self.opened.hush();
         self.opened.viewer = None;
+        self.opened.stepped = None;
         // A search is about the chat it was made in.
         self.find = None;
         self.find_goal = None;
@@ -1720,6 +1721,39 @@ impl Model {
         if self.opened.ask(key, want, message) {
             tab.handle.fetch_media(&target.chat, &message.id, part);
         }
+    }
+
+    /// Where the picture or video on show stands among the ones of its chat (1 is the
+    /// oldest) and how many there are.
+    pub fn viewed_place(&self) -> Option<(u64, u64)> {
+        let key = &self.opened.viewer.as_ref()?.key;
+        let tab = self.tabs.iter().find(|tab| tab.handle.id() == key.account)?;
+        tab.handle.archive().picture_place(&key.chat, &key.id).ok()
+    }
+
+    /// Takes the viewer to the picture or video beside the one on show, the way the chat
+    /// is read: the one before, or with `newer` the one after. Returns whether there is one.
+    pub fn step_viewer(&mut self, newer: bool) -> bool {
+        let Some(viewer) = self.opened.viewer.as_ref() else {
+            return false;
+        };
+        let (account, chat) = (viewer.key.account, viewer.key.chat.clone());
+        let from = self.opened.stepped.clone().unwrap_or_else(|| viewer.key.id.clone());
+        let Some(tab) = self.tabs.iter().find(|tab| tab.handle.id() == account) else {
+            return false;
+        };
+        let Ok(Some((found, ..))) = tab.handle.archive().picture_beside(&chat, &from, newer) else {
+            return false;
+        };
+        let Some((want, part)) = Want::by_default(&found.message) else {
+            return false;
+        };
+        let key = MediaKey { account, chat: chat.clone(), id: found.message.id.clone(), part };
+        self.opened.stepped = Some(found.message.id.clone());
+        if self.opened.ask(key, want, &found.message) {
+            tab.handle.fetch_media(&chat, &found.message.id, part);
+        }
+        true
     }
 
     // -- statuses ("stories") ---------------------------------------------------

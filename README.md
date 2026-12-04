@@ -40,7 +40,7 @@ O ZapSpace é um cliente de WhatsApp para Mac feito para quem atende por mais de
 | **Conversas** | Lista unificada, que **encolhe para só as fotos** (privacidade ao compartilhar a tela), filtros Tudo / Não lidas / Grupos, fixar sem limite, silenciar, rascunho por conversa, iniciar conversa por número |
 | **Busca** | Pesquisa na lista de conversas e **busca dentro da conversa (⌘F)** pelo histórico inteiro, sem diferenciar acentos nem maiúsculas |
 | **Mensagens** | Texto, **responder citando uma mensagem** (dois cliques ou arrastar para a direita), reações (lista completa de emojis com busca), editar, apagar, encaminhar uma ou **várias de uma vez**, menções com **@** em grupos, links clicáveis |
-| **Mídia** | Fotos, vídeos, áudios e documentos, com arrastar e colar; **editor de fotos** (cortar, girar, desenhar, seta, texto, borrar); galeria de mídias da conversa |
+| **Mídia** | Fotos, vídeos, áudios e documentos, com arrastar e colar; visualizador que **passa de uma mídia para outra com as setas**; **editor de fotos** (cortar, girar, desenhar, seta, texto, borrar); galeria de mídias da conversa |
 | **Voz e vídeo** | Nota de voz gravada no microfone, com escuta antes de enviar; áudios e vídeos tocam dentro da janela, e o vídeo tem **pausa e linha do tempo** para ir a qualquer ponto |
 | **Figurinhas** | Biblioteca única para todas as contas, criar figurinha de qualquer imagem, guardar as que você recebe |
 | **Ligações** | Voz e vídeo pela webcam e pelo microfone do Mac, uma por vez, **também em grupo** (até oito vídeos lado a lado) |

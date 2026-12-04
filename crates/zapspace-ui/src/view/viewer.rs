@@ -2,7 +2,11 @@
 //! playing. A click on a film (or the space bar) holds it or lets it go on; at its end, a
 //! click plays it again. Under a film are its button, its line of time, which a click or a
 //! drag moves the film along, and where it is of how long; the arrows go five seconds
-//! back and on.
+//! back and on with Shift held.
+//!
+//! The arrows alone, or the round buttons at the sides, go to the picture or video before
+//! and after it in the chat, without closing the viewer; the top says which one of how
+//! many is on show.
 //!
 //! It covers the window until it is closed: with Escape, with its button, or with a click
 //! beside the picture. The picture is one texture, made when the file is opened and dropped
@@ -13,6 +17,7 @@ use eframe::egui::{
     pos2, vec2,
 };
 
+use super::icons::{self, Icon};
 use super::paint;
 use crate::film::Film;
 use crate::fonts;
@@ -38,6 +43,8 @@ pub struct State {
     resume_at: u32,
     /// Where the film was last sent to, so that a drag does not ask for the same point twice.
     sent_to: Option<u32>,
+    /// Where what is on show stands among the pictures and videos of its chat.
+    place: Option<(MediaKey, (u64, u64))>,
 }
 
 enum Outcome {
@@ -48,10 +55,18 @@ enum Outcome {
 
 pub fn show(ctx: &Context, model: &mut Model, state: &mut State) {
     let quiet = model.opened.quiet;
+    let on_show = model.opened.viewer.as_ref().map(|viewer| viewer.key.clone());
+    if state.place.as_ref().map(|(key, _)| key) != on_show.as_ref() {
+        state.place = on_show.zip(model.viewed_place());
+    }
+    let (place, total) = state.place.as_ref().map_or((0, 0), |(_, place)| *place);
+    let (has_older, has_newer) = (place > 1, place < total);
+    let mut step: Option<bool> = None;
     let Some(viewer) = model.opened.viewer.as_mut() else {
         state.shown = None;
         state.film = None;
         state.resume_at = 0;
+        state.place = None;
         return;
     };
     if state.film.as_ref().is_some_and(|(key, _)| *key != viewer.key) {
@@ -212,6 +227,36 @@ pub fn show(ctx: &Context, model: &mut Model, state: &mut State) {
             if beside.clicked() {
                 outcome = Outcome::Close;
             }
+            // To the one before and the one after, over whatever is under them.
+            for (newer, there) in [(false, has_older), (true, has_newer)] {
+                if !there {
+                    continue;
+                }
+                let x = if newer { full.right() - 40.0 } else { full.left() + 40.0 };
+                let button = Rect::from_center_size(pos2(x, room.center().y), vec2(44.0, 44.0));
+                let press = ui
+                    .interact(button, ui.scope_id().with(("step", newer)), Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                press.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::Role::Button,
+                        true,
+                        if newer { "Próxima mídia" } else { "Mídia anterior" },
+                    )
+                });
+                let ground = if press.hovered() { 210 } else { 140 };
+                ui.painter().circle_filled(button.center(), 22.0, Color32::from_black_alpha(ground));
+                ui.painter().circle_stroke(
+                    button.center(),
+                    22.0,
+                    egui::Stroke::new(1.0, Color32::from_white_alpha(36)),
+                );
+                let icon = if newer { Icon::ChevronRight } else { Icon::ChevronLeft };
+                icons::draw(ui.painter(), button.center(), 20.0, icon, INK);
+                if press.on_hover_text(if newer { "Próxima (→)" } else { "Anterior (←)" }).clicked() {
+                    step = Some(newer);
+                }
+            }
 
             let mut bar = ui.new_child(UiBuilder::new().max_rect(top.shrink2(vec2(16.0, 10.0))));
             *bar.visuals_mut() = egui::Visuals::dark();
@@ -222,22 +267,38 @@ pub fn show(ctx: &Context, model: &mut Model, state: &mut State) {
                 if ui.add_enabled(!failed || is_film, egui::Button::new("Salvar em Downloads")).clicked() {
                     outcome = Outcome::Save;
                 }
-                ui.with_layout(Layout::left_to_right(Align::Center), |ui| title(ui, &name));
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    if total > 1 && place > 0 {
+                        ui.label(
+                            egui::RichText::new(format!("{place} de {total}")).font(fonts::regular(13.0)).color(WEAK),
+                        );
+                        ui.add_space(6.0);
+                    }
+                    title(ui, &name);
+                });
             });
             if ui.input(|input| input.key_pressed(Key::Escape)) {
                 outcome = Outcome::Close;
             }
-            if is_film {
+            // The arrows go from one to the next; with Shift, along a film.
+            let (left, right, along) = ui.input(|input| {
+                (input.key_pressed(Key::ArrowLeft), input.key_pressed(Key::ArrowRight), input.modifiers.shift)
+            });
+            if is_film && along {
                 let (at, lasts) = film_times;
-                ui.input(|input| {
-                    film_click |= input.key_pressed(Key::Space);
-                    if lasts > 0 && input.key_pressed(Key::ArrowRight) {
-                        seek_to = Some(at.saturating_add(STEP_MS).min(lasts));
-                    }
-                    if lasts > 0 && input.key_pressed(Key::ArrowLeft) {
-                        seek_to = Some(at.saturating_sub(STEP_MS));
-                    }
-                });
+                if lasts > 0 && right {
+                    seek_to = Some(at.saturating_add(STEP_MS).min(lasts));
+                }
+                if lasts > 0 && left {
+                    seek_to = Some(at.saturating_sub(STEP_MS));
+                }
+            } else if right && has_newer {
+                step = Some(true);
+            } else if left && has_older {
+                step = Some(false);
+            }
+            if is_film {
+                film_click |= ui.input(|input| input.key_pressed(Key::Space));
             }
         });
     if let Some(to) = seek_to
@@ -263,9 +324,15 @@ pub fn show(ctx: &Context, model: &mut Model, state: &mut State) {
         }
     }
     match outcome {
-        Outcome::Stay => {}
+        Outcome::Stay => {
+            if let Some(newer) = step {
+                model.step_viewer(newer);
+            }
+        }
         Outcome::Close => {
             model.opened.viewer = None;
+            model.opened.stepped = None;
+            state.place = None;
             state.shown = None;
             state.film = None;
         }

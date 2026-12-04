@@ -104,6 +104,9 @@ pub struct Viewer {
 pub struct Opened {
     waiting: HashMap<MediaKey, Waiting>,
     pub viewer: Option<Viewer>,
+    /// The message the viewer was last sent to from the one beside it, until it is on
+    /// show: the next step goes on from there, and one that arrives late is not shown.
+    pub stepped: Option<MessageId>,
     player: Player,
     look: Option<Child>,
     /// Play without sound and open no window of the system: a script is at the controls.
@@ -168,8 +171,16 @@ impl Opened {
             Ok(path) => path,
             Err(reason) => return Next::Notice(fetch_error_text(reason).to_owned()),
         };
+        // The viewer went on to another one while this was on its way.
+        let passed = matches!(waiting.want, Want::View | Want::Look)
+            && self.viewer.is_some()
+            && self.stepped.as_ref().is_some_and(|stepped| *stepped != key.id);
+        if passed {
+            return Next::Nothing;
+        }
         match waiting.want {
             Want::View => {
+                self.stepped = None;
                 self.viewer = Some(Viewer {
                     key: key.clone(),
                     path: path.clone(),
@@ -191,6 +202,7 @@ impl Opened {
                 if key.chat == Jid::new(Jid::STATUS) {
                     self.story_reel = Some((key, path));
                 } else {
+                    self.stepped = None;
                     self.viewer =
                         Some(Viewer { key, path, name: waiting.name, image: None, failed: false, film: true });
                 }
@@ -491,6 +503,33 @@ mod tests {
         assert_eq!(by(MessageKind::Sticker, &plain), Some((Want::View, MediaPart::Main)));
         assert_eq!(by(MessageKind::Sticker, &loud), Some((Want::Play, MediaPart::StickerSound)));
         assert_eq!(by(MessageKind::Text, &plain), None);
+    }
+
+    #[test]
+    fn going_on_from_one_picture_to_the_next_shows_only_the_last_one_asked_for() {
+        let mut opened = quiet();
+        let photo = message(MessageKind::Image, MediaInfo::default());
+        let of = |id: &str| MediaKey { id: MessageId::new(id), ..key(MediaPart::Main) };
+        assert!(opened.ask(of("a"), Want::View, &photo));
+        opened.arrived(of("a"), Ok(PathBuf::from("/tmp/viewing/a.jpg")));
+        // Two steps in a row: the first is still on its way when the second is asked.
+        for id in ["b", "c"] {
+            opened.stepped = Some(MessageId::new(id));
+            assert!(opened.ask(of(id), Want::View, &photo));
+        }
+        assert_eq!(opened.arrived(of("b"), Ok(PathBuf::from("/tmp/viewing/b.jpg"))), Next::Nothing);
+        assert_eq!(opened.viewer.as_ref().unwrap().key, of("a"), "what was passed by is not shown");
+        let next = opened.arrived(of("c"), Ok(PathBuf::from("/tmp/viewing/c.jpg")));
+        assert!(matches!(next, Next::LoadPicture { .. }));
+        assert_eq!(opened.viewer.as_ref().unwrap().key, of("c"));
+        assert!(opened.stepped.is_none(), "it is on show: the next step goes on from it");
+
+        // One that cannot be had leaves the viewer as it is, and the next step goes past it.
+        opened.stepped = Some(MessageId::new("d"));
+        assert!(opened.ask(of("d"), Want::View, &photo));
+        assert!(matches!(opened.arrived(of("d"), Err(FetchError::Gone)), Next::Notice(_)));
+        assert_eq!(opened.viewer.as_ref().unwrap().key, of("c"));
+        assert_eq!(opened.stepped, Some(MessageId::new("d")));
     }
 
     #[test]

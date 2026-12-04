@@ -230,6 +230,8 @@ A conversa guarda só a miniatura. O arquivo de verdade é buscado **quando voc�
 
 ### Vídeo toca dentro da janela (2026-12-03)
 
+O visualizador passa de uma foto ou vídeo para o vizinho na conversa com as setas ou os botões laterais (`Model::step_viewer` → `Archive::picture_beside`, que anda pela ordem da conversa só entre fotos e vídeos e diz a posição e o total). O arquivo seguinte é pedido como num clique; enquanto não chega, o atual continua na tela, e um que chegue depois de o usuário já ter seguido adiante não é mostrado (`Opened::stepped`). Dentro de um vídeo, as setas sozinhas trocam de mídia e Shift+setas andam 5 segundos.
+
 No macOS 27.2 a Visualização Rápida (`qlmanage -p`) encerra sozinha ao abrir um vídeo, e abrir o QuickTime Player tirava a pessoa do aplicativo. Agora os vídeos (`mp4`, `m4v`, `mov`, `3gp`) tocam dentro da janela: no visualizador, quando abertos de uma conversa (um clique pausa ou continua; depois do fim, um clique toca de novo; "Salvar em Downloads" continua lá), e dentro do próprio cartão, no status. Quem decodifica é o macOS, por um ajudante próprio (`zapspace-film`, AVFoundation) que entrega os quadros à janela; os detalhes estão em [ARQUITETURA.md](ARQUITETURA.md), em "Filmes". Documentos continuam na Visualização Rápida, que só mostra e nunca executa o que o arquivo traz. O visualizador tem uma barra com pausa, linha do tempo (clique ou arrasto leva a qualquer ponto; ← e → andam 5 segundos) e o tempo atual e total. Ainda não há controle de volume, e o vídeo dentro do status não tem linha do tempo.
 
 ### Publicar foto e vídeo no status (2026-12-03)

@@ -1154,6 +1154,67 @@ impl Archive {
         Ok(MessagePage { messages, older })
     }
 
+    /// The picture or video of a chat next to the message `id`, the way the chat is read:
+    /// the one before it, or with `newer` the one after it. With it, where it stands among
+    /// the pictures and videos of the chat (1 is the oldest) and how many there are. `None`
+    /// when there is no such message or it is the last one that way.
+    pub fn picture_beside(
+        &self,
+        chat: &Jid,
+        id: &MessageId,
+        newer: bool,
+    ) -> Result<Option<(StoredMessage, u64, u64)>, StoreError> {
+        let conn = self.read();
+        let at = conn
+            .prepare_cached("SELECT ts, seq FROM message WHERE chat = ?1 AND id = ?2")?
+            .query_row((chat.as_str(), id.as_str()), |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))
+            .optional()?;
+        let Some((ts, seq)) = at else {
+            return Ok(None);
+        };
+        let pictures = "WHERE m.chat = :chat AND m.kind IN (1, 2)";
+        let query = if newer {
+            PAGE.replace("WHERE m.chat = :chat", pictures)
+                .replace("(m.ts, m.seq) < (:ts, :seq)", "(m.ts, m.seq) > (:ts, :seq)")
+                .replace("ORDER BY m.ts DESC, m.seq DESC", "ORDER BY m.ts ASC, m.seq ASC")
+        } else {
+            PAGE.replace("WHERE m.chat = :chat", pictures)
+        };
+        let found = conn
+            .prepare_cached(&query)?
+            .query_row(named_params! { ":chat": chat.as_str(), ":ts": ts, ":seq": seq, ":limit": 1 }, |row| {
+                message_from_row(row, chat)
+            })
+            .optional()?;
+        let Some(found) = found else {
+            return Ok(None);
+        };
+        let (place, total) = conn
+            .prepare_cached(
+                "SELECT COALESCE(SUM((m.ts, m.seq) <= (?2, ?3)), 0), COUNT(*)
+                 FROM message AS m WHERE m.chat = ?1 AND m.kind IN (1, 2)",
+            )?
+            .query_row((chat.as_str(), found.message.timestamp.as_millis(), found.seq), |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+            })?;
+        Ok(Some((found, place.max(0) as u64, total.max(0) as u64)))
+    }
+
+    /// Where the message `id` stands among the pictures and videos of its chat (1 is the
+    /// oldest; a message that is neither counts as after the ones before it) and how many
+    /// there are.
+    pub fn picture_place(&self, chat: &Jid, id: &MessageId) -> Result<(u64, u64), StoreError> {
+        let conn = self.read();
+        let counts = conn
+            .prepare_cached(
+                "SELECT COALESCE(SUM((m.ts, m.seq) <= (SELECT ts, seq FROM message WHERE chat = ?1 AND id = ?2)), 0),
+                        COUNT(*)
+                 FROM message AS m WHERE m.chat = ?1 AND m.kind IN (1, 2)",
+            )?
+            .query_row((chat.as_str(), id.as_str()), |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))?;
+        Ok((counts.0.max(0) as u64, counts.1.max(0) as u64))
+    }
+
     /// Deletes a chat and all that is kept of it: its messages, their small pictures,
     /// what they were made of, the answers to them and their place in the search. `None`
     /// when there is no such chat. The files are for the caller to remove.
@@ -1874,6 +1935,21 @@ mod tests {
         assert_eq!(ids(MediaShelf::Pictures), ["w", "m1", "m0"], "newest first");
         assert_eq!(ids(MediaShelf::Sounds), ["m2"]);
         assert_eq!(ids(MediaShelf::Documents), ["m3"]);
+        // From one picture to the next, the way the chat is read, skipping what is not one.
+        let beside = |id: &str, newer| {
+            archive
+                .picture_beside(&alice, &MessageId::from(id), newer)
+                .unwrap()
+                .map(|(found, place, total)| (found.message.id.as_str().to_owned(), place, total))
+        };
+        assert_eq!(beside("m0", true), Some(("m1".to_owned(), 2, 3)));
+        assert_eq!(beside("m1", true), Some(("w".to_owned(), 3, 3)));
+        assert_eq!(beside("w", true), None, "nothing after the newest");
+        assert_eq!(beside("w", false), Some(("m1".to_owned(), 2, 3)));
+        assert_eq!(beside("m0", false), None, "nothing before the oldest");
+        assert_eq!(beside("m2", false).map(|found| found.0), Some("m1".to_owned()), "from a sound, the picture before");
+        assert_eq!(beside("nope", true), None);
+        assert_eq!(archive.picture_place(&alice, &MessageId::from("m1")).unwrap(), (2, 3));
         let first = archive.media_of(&alice, MediaShelf::Pictures, None, 2).unwrap();
         let rest = archive.media_of(&alice, MediaShelf::Pictures, first.older, 2).unwrap();
         assert_eq!((first.messages.len(), rest.messages.len(), rest.older), (2, 1, None));
