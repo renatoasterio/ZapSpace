@@ -207,7 +207,8 @@ fn parse_args() -> Result<Option<Args>, String> {
 }
 
 /// Logs go to stderr and, when the window runs on real accounts, to a file as well
-/// (`~/Library/Logs/ZapSpace/zapspace.log`): started from the Finder there is no stderr to
+/// (`~/Library/Logs/ZapSpace/zapspace.log` on macOS, `%LOCALAPPDATA%\ZapSpace\Logs\zapspace.log`
+/// on Windows): started from the Finder or the Start menu there is no stderr to
 /// read, and "it gave an error" has to be answerable. Our own crates log warnings and
 /// everything else too, so a dependency does not get to print identifiers unless the user
 /// asks for `--verbose`. No log line carries what a message says.
@@ -233,7 +234,11 @@ fn init_logging(verbose: bool, to_file: bool) {
 
 /// The log file, started afresh once it has grown past a megabyte.
 fn log_file() -> Option<std::fs::File> {
-    let folder = PathBuf::from(std::env::var_os("HOME")?).join("Library/Logs/ZapSpace");
+    let folder = if cfg!(windows) {
+        PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("ZapSpace").join("Logs")
+    } else {
+        PathBuf::from(std::env::var_os("HOME")?).join("Library/Logs/ZapSpace")
+    };
     std::fs::create_dir_all(&folder).ok()?;
     let path = folder.join("zapspace.log");
     let grown = std::fs::metadata(&path).is_ok_and(|meta| meta.len() > 1024 * 1024);

@@ -116,13 +116,14 @@ impl Review {
             let sound = zapspace_media::voice::wav::write(self.recording.rate, &self.recording.samples);
             let written = {
                 use std::io::Write as _;
-                use std::os::unix::fs::OpenOptionsExt as _;
-                std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .open(&path)
-                    .and_then(|mut file| file.write_all(&sound))
+                let mut options = std::fs::OpenOptions::new();
+                options.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt as _;
+                    options.mode(0o600);
+                }
+                options.open(&path).and_then(|mut file| file.write_all(&sound))
             };
             if written.is_err() {
                 let _ = std::fs::remove_file(&path);

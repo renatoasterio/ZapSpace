@@ -98,6 +98,17 @@ impl KeyProvider for StaticKeys {
 #[cfg(target_os = "macos")]
 pub use keychain::KeychainKeys;
 
+/// The key store of the system the program runs on, the one every ZapSpace program
+/// shares: the Keychain on macOS, the Credential Manager on Windows.
+#[cfg(target_os = "macos")]
+pub type SystemKeys = KeychainKeys;
+
+#[cfg(windows)]
+pub use credentials::CredentialManagerKeys;
+
+#[cfg(windows)]
+pub type SystemKeys = CredentialManagerKeys;
+
 #[cfg(target_os = "macos")]
 mod keychain {
     use security_framework::passwords::{get_generic_password, set_generic_password};
@@ -141,6 +152,64 @@ mod keychain {
                     Ok(fresh)
                 }
                 Err(error) => Err(KeyError::SecretStore(error.to_string())),
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+mod credentials {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use keyring_core::{CredentialStore, Entry, Error};
+
+    use super::*;
+
+    /// Keeps the master key in the Windows Credential Manager, as a generic credential
+    /// of the signed-in user. It stays on this computer: `Local` persistence, so a
+    /// roaming domain profile never carries it to another machine.
+    pub struct CredentialManagerKeys {
+        service: String,
+        account: String,
+    }
+
+    impl CredentialManagerKeys {
+        pub fn new(service: &str, account: &str) -> Self {
+            Self { service: service.to_owned(), account: account.to_owned() }
+        }
+
+        /// The item every ZapSpace program shares: the command line and the
+        /// window must open the same data, so they must ask for the same key.
+        pub fn for_app() -> Self {
+            Self::new("ZapSpace", "master-key")
+        }
+
+        fn entry(&self) -> Result<Entry, KeyError> {
+            let store: Arc<CredentialStore> = windows_native_keyring_store::Store::new().map_err(refused)?;
+            let local = HashMap::from([("persistence", "Local")]);
+            Entry::new_in_store_with_modifiers(&store, &self.service, &self.account, &local).map_err(refused)
+        }
+    }
+
+    fn refused(error: Error) -> KeyError {
+        KeyError::SecretStore(error.to_string())
+    }
+
+    impl KeyProvider for CredentialManagerKeys {
+        fn master_key(&self) -> Result<SecretKey, KeyError> {
+            let entry = self.entry()?;
+            match entry.get_secret() {
+                Ok(bytes) => {
+                    let bytes: [u8; 32] = bytes.try_into().map_err(|_| KeyError::Damaged)?;
+                    Ok(SecretKey::from_bytes(bytes))
+                }
+                Err(Error::NoEntry) => {
+                    let fresh = StaticKeys::ephemeral().0;
+                    entry.set_secret(fresh.as_bytes()).map_err(refused)?;
+                    Ok(fresh)
+                }
+                Err(error) => Err(refused(error)),
             }
         }
     }

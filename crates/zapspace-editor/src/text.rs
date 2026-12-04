@@ -179,6 +179,7 @@ pub(crate) fn test_font() -> Option<Fonts> {
         "/System/Library/Fonts/Supplemental/Tahoma.ttf",
         "/Library/Fonts/Arial.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        r"C:\Windows\Fonts\arial.ttf",
     ];
     CANDIDATES.iter().find_map(|path| std::fs::read(path).ok()).and_then(|data| Fonts::from_bytes(data, 0).ok())
 }

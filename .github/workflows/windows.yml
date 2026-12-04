@@ -1,0 +1,62 @@
+# Builds and tests ZapSpace on Windows. The project is developed on a Mac, so this is
+# where the Windows port is compiled at all: every push checks that it still builds,
+# that the tests pass there, and leaves the window's .exe to download and try.
+name: Windows
+
+on:
+  push:
+    branches: [main, feature/windows-support]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # OpenSSL (for SQLCipher) is configured by a Perl script that needs a native Windows
+  # Perl, not the one Git for Windows brings along.
+  OPENSSL_SRC_PERL: C:\Strawberry\perl\bin\perl.exe
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      # libopus (voice calls) is compiled with CMake, which the runner already has.
+      - name: Tools
+        run: |
+          cmake --version
+          & $env:OPENSSL_SRC_PERL --version
+
+      - name: Build
+        run: cargo build --workspace --all-targets --locked
+
+      - name: Test
+        run: cargo test --workspace --locked
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Release build of the window
+        run: cargo build --release --locked -p zapspace-ui -p zapspace-cli
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zapspace-windows-x64
+          path: |
+            target/release/*.exe
+          if-no-files-found: error
+          retention-days: 14

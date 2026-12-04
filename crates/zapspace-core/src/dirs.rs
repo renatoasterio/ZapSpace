@@ -5,6 +5,11 @@ use std::path::PathBuf;
 /// The data folder of a real installation, shared by every ZapSpace program
 /// (the command line and the window), so they always see the same accounts.
 pub fn default_data_dir() -> PathBuf {
+    if cfg!(windows) {
+        // `%APPDATA%\ZapSpace`, beside every other program's settings.
+        let base = std::env::var_os("APPDATA").map_or_else(|| PathBuf::from("."), PathBuf::from);
+        return base.join("ZapSpace");
+    }
     let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("."), PathBuf::from);
     if cfg!(target_os = "macos") {
         home.join("Library/Application Support/ZapSpace")

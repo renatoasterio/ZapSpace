@@ -67,8 +67,13 @@ const MIN_CROP: f32 = 24.0;
 const GRIP: f32 = 14.0;
 
 /// Where the system keeps a font to write on pictures with: its own, set to bold, or else a plain one.
-const TEXT_FONTS: [(&str, bool); 2] =
-    [("/System/Library/Fonts/SFNS.ttf", true), ("/System/Library/Fonts/Supplemental/Arial Bold.ttf", false)];
+const TEXT_FONTS: &[(&str, bool)] = &[
+    ("/System/Library/Fonts/SFNS.ttf", true),
+    ("/System/Library/Fonts/Supplemental/Arial Bold.ttf", false),
+    (r"C:\Windows\Fonts\SegUIVar.ttf", true),
+    (r"C:\Windows\Fonts\segoeuib.ttf", false),
+    (r"C:\Windows\Fonts\arialbd.ttf", false),
+];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Tool {
