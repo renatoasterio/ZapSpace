@@ -7,7 +7,9 @@
 //! the user does, so call [`choose_files`] from a thread that can wait.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+#[cfg(not(windows))]
+use std::process::Command;
+use std::process::Stdio;
 
 /// Asks for files (as many as the user likes) and prints their paths, one per line.
 /// Closing the window with "Cancelar" prints nothing.
@@ -88,40 +90,37 @@ fn parse(output: &str) -> Vec<PathBuf> {
 mod windows {
     #[cfg(windows)]
     use super::*;
+    use crate::powershell;
 
     /// What the sound of a sticker can be.
     pub const SOUNDS: &str = "Áudio|*.mp3;*.m4a;*.aac;*.wav;*.ogg;*.opus;*.flac;*.aif;*.aiff|Todos os arquivos|*.*";
 
     /// The script that shows the dialog and prints the chosen paths, one per line, in
     /// UTF-8. The dialog belongs to an invisible window kept on top, so that it opens in
-    /// front of ZapSpace and not behind it. The texts are ours and hold no `'`.
+    /// front of ZapSpace and not behind it.
     pub fn script(title: &str, filter: Option<&str>, many: bool) -> String {
-        let filter = filter.map(|filter| format!("$dialog.Filter = '{filter}'\n")).unwrap_or_default();
+        let filter =
+            filter.map(|filter| format!("$dialog.Filter = {}\n", powershell::quoted(filter))).unwrap_or_default();
         format!(
             "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n\
              Add-Type -AssemblyName System.Windows.Forms\n\
              $owner = New-Object System.Windows.Forms.Form -Property @{{ TopMost = $true; ShowInTaskbar = $false }}\n\
              $dialog = New-Object System.Windows.Forms.OpenFileDialog\n\
-             $dialog.Title = '{title}'\n\
+             $dialog.Title = {title}\n\
              $dialog.Multiselect = ${many}\n\
              {filter}\
              if ($dialog.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {{\n\
              \x20   foreach ($name in $dialog.FileNames) {{ [Console]::Out.WriteLine($name) }}\n\
              }}\n\
-             $owner.Dispose()\n"
+             $owner.Dispose()\n",
+            title = powershell::quoted(title),
         )
     }
 
     /// Runs the script and waits for the user.
     #[cfg(windows)]
     pub fn choose(script: &str) -> Result<Vec<PathBuf>, String> {
-        use std::os::windows::process::CommandExt as _;
-        /// `CREATE_NO_WINDOW`: PowerShell is a console program, and ours has no console.
-        const NO_WINDOW: u32 = 0x0800_0000;
-        let output = Command::new("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-STA", "-WindowStyle", "Hidden", "-EncodedCommand"])
-            .arg(encoded(script))
-            .creation_flags(NO_WINDOW)
+        let output = powershell::command(script, true)
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .output()
@@ -132,48 +131,9 @@ mod windows {
         Ok(parse(&String::from_utf8_lossy(&output.stdout)))
     }
 
-    /// The script as `-EncodedCommand` wants it: UTF-16 (little-endian) in Base64. Nothing
-    /// in it has to be quoted for the command line this way.
-    pub fn encoded(script: &str) -> String {
-        let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
-        base64(&bytes)
-    }
-
-    fn base64(bytes: &[u8]) -> String {
-        const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-        for chunk in bytes.chunks(3) {
-            let group =
-                chunk.iter().enumerate().fold(0_u32, |group, (at, &byte)| group | (u32::from(byte) << (16 - 8 * at)));
-            for at in 0..4 {
-                if at <= chunk.len() {
-                    out.push(char::from(ALPHABET[((group >> (18 - 6 * at)) & 63) as usize]));
-                } else {
-                    out.push('=');
-                }
-            }
-        }
-        out
-    }
-
     #[cfg(test)]
     mod tests {
         use super::*;
-
-        #[test]
-        fn base64_is_the_standard_one() {
-            assert_eq!(base64(b""), "");
-            assert_eq!(base64(b"M"), "TQ==");
-            assert_eq!(base64(b"Ma"), "TWE=");
-            assert_eq!(base64(b"Man"), "TWFu");
-            assert_eq!(base64(b"any carnal pleasure."), "YW55IGNhcm5hbCBwbGVhc3VyZS4=");
-        }
-
-        #[test]
-        fn the_command_is_utf16_in_base64() {
-            // "é" is U+00E9: E9 00 in UTF-16 little-endian.
-            assert_eq!(encoded("é"), "6QA=");
-        }
 
         #[test]
         fn the_script_asks_for_what_it_was_told() {
@@ -186,21 +146,11 @@ mod windows {
             assert!(!many.contains("Filter"));
         }
 
-        /// The script has to be valid PowerShell: parsed, never run (nothing is shown).
         #[cfg(windows)]
         #[test]
         fn the_scripts_parse() {
-            let check = "$errors = $null; \
-                [void][System.Management.Automation.Language.Parser]::ParseInput($env:ZAPSPACE_SCRIPT, [ref]$null, [ref]$errors); \
-                if ($errors.Count) { $errors | ForEach-Object { $_.Message }; exit 1 }";
-            for script in [script("Escolha o que enviar", None, true), script("Som", Some(SOUNDS), false)] {
-                let result = Command::new("powershell.exe")
-                    .args(["-NoProfile", "-NonInteractive", "-Command", check])
-                    .env("ZAPSPACE_SCRIPT", &script)
-                    .output()
-                    .unwrap();
-                assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stdout));
-            }
+            powershell::assert_parses(&script("Escolha o que enviar", None, true));
+            powershell::assert_parses(&script("Som", Some(SOUNDS), false));
         }
     }
 }
