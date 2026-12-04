@@ -15,6 +15,7 @@ mod pairing;
 mod play;
 mod post;
 mod rail;
+mod share;
 mod status;
 mod stickers;
 mod viewer;
@@ -90,6 +91,7 @@ pub struct ZapApp {
     post: post::State,
     emoji: emoji::State,
     forward: forward::State,
+    share: share::State,
     /// The Dock icon, the menu bar item and the system's banners.
     desk: Desk,
     /// Looks at files and makes them ready, off the window's thread.
@@ -143,6 +145,7 @@ impl ZapApp {
             post: post::State::default(),
             emoji: emoji::State::default(),
             forward: forward::State::default(),
+            share: share::State::default(),
             worker,
             drop_hover: false,
             title: String::new(),
@@ -309,8 +312,11 @@ impl ZapApp {
             || self.model.status_draft.is_some()
             || self.emoji.is_open()
             || self.forward.is_open()
+            || self.share.is_open()
             // The key first leaves what is being done in the conversation.
             || self.model.picked.is_some()
+            || self.model.revoke_asked.is_some()
+            || self.model.reached.is_some()
             || self.model.replying.is_some()
             || self.model.editing.is_some();
         if !typing && !covered && ctx.input(|input| input.key_pressed(Key::Escape)) {
@@ -472,6 +478,7 @@ impl eframe::App for ZapApp {
                     self.start_picker(target, false);
                 }
             }
+            Some(conversation::Action::ShareContact) => self.share.open(self.model.cards_to_share()),
             Some(conversation::Action::Stickers) => self.model.toggle_stickers(),
             Some(conversation::Action::Contact) => self.dialogs.contact(&mut self.model),
             Some(conversation::Action::Call) => self.model.call_current(false),
@@ -513,6 +520,7 @@ impl eframe::App for ZapApp {
             None => {}
         }
         forward::show(&ctx, &mut self.model, &mut self.forward);
+        share::show(&ctx, &mut self.model, &mut self.share);
         if let Some((message, emoji)) = emoji::show(&ctx, &mut self.emoji) {
             self.model.react(&message, Some(emoji));
         }

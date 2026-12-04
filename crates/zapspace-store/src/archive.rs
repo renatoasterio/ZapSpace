@@ -96,7 +96,7 @@ const UPSERT_CHAT_FROM_MESSAGES: &str = "
         last_from_me = CASE WHEN excluded.last_ts >= chat.last_ts
                             THEN excluded.last_from_me ELSE chat.last_from_me END,
         last_ts      = max(chat.last_ts, excluded.last_ts),
-        unread       = chat.unread + excluded.unread";
+        unread       = CASE WHEN :reset THEN excluded.unread ELSE chat.unread + excluded.unread END";
 
 /// Applies a partial update: a `NULL` parameter means "leave as it is", except
 /// for the mute, which is told apart by `:mute_set`.
@@ -264,8 +264,8 @@ const UNREAD: &str = "
       AND jid != 'status@broadcast'";
 
 const PENDING: &str = "
-    SELECT chat, id, body, ts, seq, quote FROM message
-    WHERE from_me = 1 AND status = 0 AND kind = 0 AND body IS NOT NULL
+    SELECT chat, id, body, ts, seq, quote, kind FROM message
+    WHERE from_me = 1 AND status = 0 AND kind IN (0, 8) AND body IS NOT NULL
     ORDER BY ts, seq
     LIMIT :limit";
 
@@ -302,6 +302,21 @@ pub struct PendingText {
     pub seq: i64,
     /// The message it answers.
     pub quote: Option<Quote>,
+    /// Whether it is a contact card (see `zapspace_model::card_text`), not words.
+    pub card: bool,
+}
+
+/// Somebody a message sent from here reached, and when.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reached {
+    pub who: Jid,
+    /// The best name known for them.
+    pub name: Option<String>,
+    /// Their phone number, digits only, when their address hides it.
+    pub phone: Option<String>,
+    pub delivered: Option<Timestamp>,
+    pub read: Option<Timestamp>,
+    pub played: Option<Timestamp>,
 }
 
 impl fmt::Debug for PendingText {
@@ -485,8 +500,12 @@ impl Archive {
                 }
                 outcome.new_indices.push(index);
 
-                let delta =
-                    deltas.entry(&message.chat).or_insert(ChatDelta { newest: message, unread: 0, name_hint: None });
+                let delta = deltas.entry(&message.chat).or_insert(ChatDelta {
+                    newest: message,
+                    unread: 0,
+                    reset: false,
+                    name_hint: None,
+                });
                 if message.timestamp >= delta.newest.timestamp {
                     delta.newest = message;
                 }
@@ -495,6 +514,11 @@ impl Archive {
                 if !message.from_me && origin != Origin::History && !status {
                     delta.unread += 1;
                     outcome.unread_added += 1;
+                } else if message.from_me && origin != Origin::History && !status {
+                    // Who answers has read: on the phone too, which is how this gets here.
+                    outcome.unread_added -= delta.unread;
+                    delta.unread = 0;
+                    delta.reset = true;
                 }
                 // A person's own "push name" is a fine title for a chat we know
                 // nothing else about. Groups are named by their subject instead.
@@ -530,6 +554,7 @@ impl Archive {
                     ":text": newest.text.as_deref().map(excerpt),
                     ":from_me": newest.from_me,
                     ":unread": delta.unread,
+                    ":reset": delta.reset,
                 })?;
                 outcome.chats.push((*jid).clone());
             }
@@ -655,6 +680,7 @@ impl Archive {
                 timestamp: Timestamp::from_millis(row.get(3)?),
                 seq: row.get(4)?,
                 quote: row.get::<_, Option<String>>(5)?.as_deref().and_then(quote_from),
+                card: row.get::<_, i64>(6)? == i64::from(MessageKind::Contact.code()),
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -1057,7 +1083,80 @@ impl Archive {
         let gone = conn
             .prepare_cached("DELETE FROM message WHERE chat = 'status@broadcast' AND ts < ?1")?
             .execute([before.as_millis()])?;
+        conn.prepare_cached("DELETE FROM story_seen WHERE ts < ?1")?.execute([before.as_millis()])?;
         Ok(gone)
+    }
+
+    /// Remembers that messages sent from here reached somebody: their device, their eyes
+    /// or their ears, by `status`. The first time of each is the one kept.
+    pub fn note_receipts(
+        &self,
+        chat: &Jid,
+        ids: &[MessageId],
+        who: &Jid,
+        status: DeliveryStatus,
+        at: Timestamp,
+    ) -> Result<(), StoreError> {
+        let column = match status {
+            DeliveryStatus::Delivered => "delivered",
+            DeliveryStatus::Read => "read",
+            DeliveryStatus::Played => "played",
+            _ => return Ok(()),
+        };
+        let mut conn = self.write();
+        let tx = conn.transaction()?;
+        {
+            let mut statement = tx.prepare_cached(&format!(
+                "INSERT INTO receipt (chat, id, who, {column}) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (chat, id, who) DO UPDATE SET {column} = COALESCE(receipt.{column}, excluded.{column})"
+            ))?;
+            for id in ids {
+                statement.execute(rusqlite::params![chat.as_str(), id.as_str(), who.as_str(), at.as_millis()])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Who a message sent from here reached, as far as was told: the latest first.
+    pub fn receipts(&self, chat: &Jid, id: &MessageId) -> Result<Vec<Reached>, StoreError> {
+        let conn = self.read();
+        let mut statement = conn.prepare_cached(
+            "SELECT r.who, COALESCE(k.name, p.name, k.push_name, p.push_name), k.phone, r.delivered, r.read, r.played
+             FROM receipt AS r
+                 LEFT JOIN contact AS k ON k.jid = r.who
+                 LEFT JOIN contact AS p ON p.jid = k.phone || '@s.whatsapp.net'
+             WHERE r.chat = ?1 AND r.id = ?2
+             ORDER BY COALESCE(r.played, r.read, r.delivered) DESC",
+        )?;
+        let moment = |value: Option<i64>| value.map(Timestamp::from_millis);
+        let rows = statement.query_map([chat.as_str(), id.as_str()], |row| {
+            Ok(Reached {
+                who: Jid::from(row.get::<_, String>(0)?),
+                name: row.get(1)?,
+                phone: row.get(2)?,
+                delivered: moment(row.get(3)?),
+                read: moment(row.get(4)?),
+                played: moment(row.get(5)?),
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Remembers that the user looked at a status, posted at `posted`.
+    pub fn see_story(&self, id: &MessageId, posted: Timestamp) -> Result<(), StoreError> {
+        self.write()
+            .prepare_cached("INSERT OR IGNORE INTO story_seen (id, ts) VALUES (?1, ?2)")?
+            .execute(rusqlite::params![id.as_str(), posted.as_millis()])?;
+        Ok(())
+    }
+
+    /// The statuses the user has looked at.
+    pub fn stories_seen(&self) -> Result<Vec<MessageId>, StoreError> {
+        let conn = self.read();
+        let mut statement = conn.prepare_cached("SELECT id FROM story_seen")?;
+        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+        Ok(rows.map(|id| id.map(MessageId::new)).collect::<Result<_, _>>()?)
     }
 
     /// Everybody saved in the phone's address book, under every address they are
@@ -1236,6 +1335,7 @@ impl Archive {
             }
         }
         gone.messages = tx.prepare_cached("DELETE FROM message WHERE chat = ?1")?.execute([chat.as_str()])?;
+        tx.prepare_cached("DELETE FROM receipt WHERE chat = ?1")?.execute([chat.as_str()])?;
         let chats = tx.prepare_cached("DELETE FROM chat WHERE jid = ?1")?.execute([chat.as_str()])?;
         tx.commit()?;
         Ok((chats > 0 || gone.messages > 0).then_some(gone))
@@ -1405,6 +1505,9 @@ impl Archive {
 struct ChatDelta<'a> {
     newest: &'a Message,
     unread: u32,
+    /// The account itself wrote in the chat, from whichever device: what came before
+    /// that was read, so the count starts over.
+    reset: bool,
     name_hint: Option<&'a str>,
 }
 
@@ -1691,9 +1794,10 @@ mod tests {
         let (_dir, archive) = open_temp();
         let alice = Jid::new(ALICE);
         let batch = [
+            // Ours comes first: what arrives after an answer is what is unread.
+            text(ALICE, "A3", 9, true, "tudo"),
             text(ALICE, "A1", 10, false, "oi"),
             text(ALICE, "A2", 11, false, "tudo bem?"),
-            text(ALICE, "A3", 12, true, "tudo"),
             text(ALICE, "A1", 10, false, "oi"),
         ];
 
@@ -1737,6 +1841,28 @@ mod tests {
         assert_eq!(chat.last_timestamp, Timestamp::from_secs(100));
         assert_eq!(chat.last_text.as_deref(), Some("o mais novo"));
         assert!(!chat.last_from_me);
+    }
+
+    #[test]
+    fn what_the_account_writes_from_any_device_means_the_chat_was_read() {
+        let (_dir, archive) = open_temp();
+        let alice = Jid::new(ALICE);
+        let unread = || archive.chat(&alice).unwrap().unwrap().unread;
+        archive
+            .ingest(Origin::Live, &[text(ALICE, "1", 10, false, "oi"), text(ALICE, "2", 11, false, "tudo bem?")])
+            .unwrap();
+        assert_eq!(unread(), 2);
+        // Answered on the phone: it comes here as ours, and nothing is unread any more.
+        let answered = archive.ingest(Origin::Live, &[text(ALICE, "3", 12, true, "tudo, e você?")]).unwrap();
+        assert_eq!((unread(), answered.unread_added), (0, 0));
+        // In one batch: only what came after our own counts.
+        let batch =
+            [text(ALICE, "4", 13, false, "a"), text(ALICE, "5", 14, true, "b"), text(ALICE, "6", 15, false, "c")];
+        let mixed = archive.ingest(Origin::Live, &batch).unwrap();
+        assert_eq!((unread(), mixed.unread_added), (1, 1));
+        // Old history does not touch the count.
+        archive.ingest(Origin::History, &[text(ALICE, "0", 5, true, "antiga")]).unwrap();
+        assert_eq!(unread(), 1);
     }
 
     #[test]
@@ -1893,7 +2019,26 @@ mod tests {
         };
         assert!(archive.apply_change(&back).unwrap());
         assert_eq!(archive.stories(Timestamp::from_secs(0)).unwrap().len(), 1);
+        // Who a message reached: the first time of each step stays.
+        let (chat, sent, bia) = (Jid::new(ALICE), MessageId::new("m1"), Jid::new("5511988880002@s.whatsapp.net"));
+        let at = Timestamp::from_secs;
+        let ids = [sent.clone()];
+        archive.note_receipts(&chat, &ids, &bia, DeliveryStatus::Delivered, at(50)).unwrap();
+        archive.note_receipts(&chat, &ids, &bia, DeliveryStatus::Read, at(60)).unwrap();
+        archive.note_receipts(&chat, &ids, &bia, DeliveryStatus::Read, at(70)).unwrap();
+        archive.note_receipts(&chat, &ids, &chat, DeliveryStatus::Delivered, at(55)).unwrap();
+        archive.note_receipts(&chat, &ids, &chat, DeliveryStatus::Sent, at(56)).unwrap();
+        let reached = archive.receipts(&chat, &sent).unwrap();
+        assert_eq!(reached.len(), 2);
+        assert_eq!((reached[0].who.clone(), reached[0].delivered, reached[0].read), (bia, Some(at(50)), Some(at(60))));
+        assert_eq!((reached[1].delivered, reached[1].read), (Some(at(55)), None));
+        // What was looked at is remembered once, and forgotten with the status itself.
+        archive.see_story(&MessageId::new("visto"), Timestamp::from_secs(20)).unwrap();
+        archive.see_story(&MessageId::new("visto"), Timestamp::from_secs(20)).unwrap();
+        archive.see_story(&MessageId::new("novo"), Timestamp::from_secs(200)).unwrap();
+        assert_eq!(archive.stories_seen().unwrap().len(), 2);
         assert_eq!(archive.expire_stories(Timestamp::from_secs(100)).unwrap(), 2);
+        assert_eq!(archive.stories_seen().unwrap(), vec![MessageId::new("novo")]);
         assert!(archive.stories(Timestamp::from_secs(0)).unwrap().is_empty());
         assert_eq!(archive.page(&Jid::new(ALICE), None, 10).unwrap().messages.len(), 1);
     }
@@ -2389,8 +2534,9 @@ mod tests {
             .ingest(
                 Origin::Live,
                 &[
-                    text(ALICE, "1", 1, false, "a"),
+                    // Ours arrives first, though it was written between the others.
                     text(ALICE, "2", 2, true, "minha"),
+                    text(ALICE, "1", 1, false, "a"),
                     text(ALICE, "3", 3, false, "b"),
                     text(ALICE, "4", 4, false, "c"),
                 ],

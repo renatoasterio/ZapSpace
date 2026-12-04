@@ -21,6 +21,8 @@ pub use chat::{
 };
 pub use ids::{AccountId, Jid, MessageId, Timestamp};
 pub use media::{FetchError, MediaInfo, MediaPart, OutgoingMedia, sticker_sound_path};
-pub use message::{Change, DeliveryStatus, Message, MessageChange, MessageKind, Quote, Reaction, ReadTarget};
+pub use message::{
+    Change, DeliveryStatus, Message, MessageChange, MessageKind, Quote, Reaction, ReadTarget, card_parts, card_text,
+};
 pub use paths::AccountDirs;
 pub use secret::SecretKey;

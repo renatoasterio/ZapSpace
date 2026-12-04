@@ -696,7 +696,9 @@ async fn on_inject(server: &Arc<MockServer>, events: &mpsc::Sender<Event>, what:
         }
         Inject::Chats(metas) => events.send(Event::Chats(metas)).await.ok()?,
         Inject::Receipt(chat, ids, status) => {
-            events.send(Event::Receipt { chat, ids, status }).await.ok()?;
+            // In a chat of two it is the other one; a group does not say who here.
+            let by = (!chat.is_group()).then(|| chat.clone());
+            events.send(Event::Receipt { chat, ids, status, by, at: Timestamp::now() }).await.ok()?;
         }
         Inject::CallPeople(id, people) => {
             events.send(Event::CallPeople { id, people }).await.ok()?;
@@ -878,6 +880,28 @@ async fn on_command(
                 let answers_status = reply.as_ref().is_some_and(|reply| reply.from_status);
                 let answers = reply.map(|reply| reply.quote.id);
                 inner.sent.push(SentText { chat: chat.clone(), id: id.clone(), text, answers, answers_status });
+                (inner.fail_sends, inner.latency)
+            };
+            sleep(latency).await;
+            let reply = if fail {
+                Event::Rejected { chat, id }
+            } else {
+                Event::Accepted { chat, id, timestamp: Timestamp::now(), raw: None }
+            };
+            events.send(reply).await.ok()?;
+        }
+        Command::SendContact { chat, id, name, phone } => {
+            let (fail, latency) = {
+                let mut inner = server.lock();
+                inner.send_order.push(id.clone());
+                let text = zapspace_model::card_text(&name, &phone);
+                inner.sent.push(SentText {
+                    chat: chat.clone(),
+                    id: id.clone(),
+                    text,
+                    answers: None,
+                    answers_status: false,
+                });
                 (inner.fail_sends, inner.latency)
             };
             sleep(latency).await;

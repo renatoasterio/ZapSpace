@@ -721,7 +721,10 @@ impl Bridge {
             WaEvent::Messages(batch) => self.recovered(batch).await,
             WaEvent::Receipt(receipt) => {
                 if let Some((chat, ids, status)) = convert::receipt(receipt) {
-                    self.emit(Event::Receipt { chat, ids, status }).await;
+                    let (by, at) = convert::receipt_by(receipt);
+                    self.emit(Event::Receipt { chat, ids, status, by, at }).await;
+                } else if let Some(meta) = convert::read_elsewhere(receipt) {
+                    self.emit(Event::Chats(vec![meta])).await;
                 }
             }
             WaEvent::HistorySync(history) => self.history(history, client),
@@ -963,6 +966,13 @@ enum Outgoing {
         text: String,
         reply: Option<Reply>,
     },
+    /// Somebody's contact card.
+    Contact {
+        chat: Jid,
+        id: MessageId,
+        name: String,
+        phone: String,
+    },
     /// A message kept here, sent on to another chat.
     Forward {
         chat: Jid,
@@ -994,7 +1004,10 @@ enum Outgoing {
 impl Outgoing {
     fn into_target(self) -> (Jid, MessageId) {
         match self {
-            Self::Text { chat, id, .. } | Self::Media { chat, id, .. } | Self::Forward { chat, id, .. } => (chat, id),
+            Self::Text { chat, id, .. }
+            | Self::Contact { chat, id, .. }
+            | Self::Media { chat, id, .. }
+            | Self::Forward { chat, id, .. } => (chat, id),
             Self::Status { id, .. } | Self::StatusText { id, .. } => (Jid::new(Jid::STATUS), id),
         }
     }
@@ -1080,6 +1093,9 @@ async fn session(context: AccountContext, mut commands: mpsc::Receiver<Command>,
                 Some(Command::Logout) => break Exit::Logout,
                 Some(Command::SendText { chat, id, text, reply }) => {
                     queue(&texts, &bridge, Outgoing::Text { chat, id, text, reply }).await;
+                }
+                Some(Command::SendContact { chat, id, name, phone }) => {
+                    queue(&texts, &bridge, Outgoing::Contact { chat, id, name, phone }).await;
                 }
                 Some(Command::SendMedia { chat, id, media }) => {
                     queue(&texts, &bridge, Outgoing::Media { chat, id, media }).await;
@@ -1324,6 +1340,15 @@ async fn send_loop(client: Arc<Client>, bridge: Arc<Bridge>, mut jobs: mpsc::Rec
                     Event::Rejected { chat, id }
                 }
             }
+            Outgoing::Contact { chat, id, name, phone } => {
+                let message = outgoing::contact(&name, &phone);
+                let sent = whatsapp_rust::waproto::codec::message_to_vec(&message);
+                if deliver(&client, &bridge, &chat, &id, message).await {
+                    Event::Accepted { chat, id, timestamp: Timestamp::now(), raw: Some(sent) }
+                } else {
+                    Event::Rejected { chat, id }
+                }
+            }
             Outgoing::Forward { chat, id, text, raw } => match forwarded_message(text.as_deref(), raw.as_deref()) {
                 Some(message) => {
                     let sent = whatsapp_rust::waproto::codec::message_to_vec(&message);
@@ -1545,6 +1570,11 @@ async fn deliver_media(
         },
     };
     let mut sound: Option<outgoing::Uploaded> = None;
+    // Who the caption points at, in a group: asked once, not at every attempt.
+    let pointed = match media.caption.as_deref() {
+        Some(caption) if audience.is_none() => pointed_members(client, chat, caption).await,
+        _ => Vec::new(),
+    };
 
     let mut uploaded: Option<outgoing::Uploaded> = None;
     for attempt in 1..=SEND_ATTEMPTS {
@@ -1606,7 +1636,8 @@ async fn deliver_media(
             }
         }
 
-        let message = outgoing::message(uploaded.clone()?, sound.clone(), media)?;
+        let mut message = outgoing::message(uploaded.clone()?, sound.clone(), media)?;
+        outgoing::point_at(&mut message, &pointed);
         let sending = async {
             match &audience {
                 Some(people) => {
@@ -2061,17 +2092,23 @@ async fn group_members(client: &Client, chat: &Jid) -> Result<Vec<crate::GroupMe
         .await
         .map_err(|_| debug!("asking who is in a group took too long"))?
         .map_err(|error| debug!(%error, "who is in a group could not be asked"))?;
+    let own = own_addresses(client);
+    let is_own = |address: &whatsapp_rust::Jid| own.iter().any(|mine| mine.user == address.user);
     Ok(known
         .participants
         .iter()
         .map(|member| {
+            let me = is_own(&member.jid)
+                || member.phone_number.as_ref().is_some_and(&is_own)
+                || member.lid.as_ref().is_some_and(&is_own);
+            let hushed = me && known.is_announcement && !member.is_admin();
             let jid = convert::jid(&member.jid);
             let phone = member
                 .phone_number
                 .as_ref()
                 .map(|number| number.user.to_string())
                 .or_else(|| jid.as_str().ends_with("@s.whatsapp.net").then(|| jid.user().to_owned()));
-            crate::GroupMember { jid, phone }
+            crate::GroupMember { jid, phone, hushed }
         })
         .collect())
 }
@@ -2096,11 +2133,10 @@ fn pointed_digits(text: &str) -> Vec<&str> {
     found
 }
 
-/// What a text goes out as: plain, or, in a group, with the list of the members it
-/// points at, so that their phones tell them and show their names.
-async fn text_message(client: &Client, chat: &Jid, text: String, reply: Option<Reply>) -> wa::Message {
-    use whatsapp_rust::waproto::protobuf::MessageField;
-    let digits = if chat.is_group() { pointed_digits(&text) } else { Vec::new() };
+/// The addresses of the members of a group that a text points at with "@" and their digits.
+/// Empty out of a group, and when the text points at nobody who is in it.
+async fn pointed_members(client: &Client, chat: &Jid, text: &str) -> Vec<String> {
+    let digits = if chat.is_group() { pointed_digits(text) } else { Vec::new() };
     let mut pointed: Vec<String> = Vec::new();
     if !digits.is_empty() {
         let members = group_members(client, chat).await.unwrap_or_default();
@@ -2111,6 +2147,14 @@ async fn text_message(client: &Client, chat: &Jid, text: String, reply: Option<R
             }
         }
     }
+    pointed
+}
+
+/// What a text goes out as: plain, or, in a group, with the list of the members it
+/// points at, so that their phones tell them and show their names.
+async fn text_message(client: &Client, chat: &Jid, text: String, reply: Option<Reply>) -> wa::Message {
+    use whatsapp_rust::waproto::protobuf::MessageField;
+    let pointed = pointed_members(client, chat, &text).await;
     if pointed.is_empty() && reply.is_none() {
         return wa::Message::text(text);
     }

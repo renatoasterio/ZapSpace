@@ -101,6 +101,7 @@ pub fn show(ctx: &Context, model: &mut Model, state: &mut State) {
     let seq = post.seq;
     let key = (account, message.id.clone());
     let (name, initials, tint, sender) = (story.name.clone(), story.initials.clone(), story.tint, story.sender.clone());
+    model.see_story_post(account, &message);
     let Some(tab) = model.tabs.iter().find(|tab| tab.handle.id() == account) else {
         model.stop_watching();
         return;

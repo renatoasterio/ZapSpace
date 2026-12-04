@@ -18,7 +18,7 @@ use super::paint;
 use crate::attach::{Item, Load, MAX_ITEMS, Sheet, Source};
 use crate::fonts;
 use crate::format;
-use crate::state::Model;
+use crate::state::{Model, Person};
 use crate::theme::{AVATARS, Palette, account_color, on_color};
 
 /// Width of what is inside the sheet.
@@ -44,13 +44,36 @@ pub struct State {
     textures: HashMap<u64, TextureHandle>,
     /// The file whose caption has had the cursor put in it.
     focused_for: Option<u64>,
+    /// The list of people open over the caption, while an "@" word is written for a group.
+    point: Option<Pointing>,
+    /// The "@" whose list the user closed: it stays closed while that word is written.
+    point_closed: Option<usize>,
+    /// Where the cursor goes on the next frame, in characters: after a name just written.
+    point_cursor: Option<usize>,
 }
+
+/// The people an "@" word being written in a caption may be about.
+struct Pointing {
+    /// Where the word starts (its "@") and where the cursor is, in bytes.
+    at: usize,
+    end: usize,
+    /// Empty while the group has not said yet who is in it.
+    people: Vec<Person>,
+    chosen: usize,
+    /// Where the list was drawn.
+    rect: Option<egui::Rect>,
+}
+
+/// How many people the list over the caption shows.
+const POINT_MOST: usize = 6;
 
 pub fn show(ctx: &Context, model: &mut Model, state: &mut State) -> Outcome {
     match model.attach.sheet.as_mut() {
         None => {
             state.textures.clear();
             state.focused_for = None;
+            state.point = None;
+            state.point_closed = None;
             return Outcome::Stay;
         }
         Some(sheet) => {
@@ -125,6 +148,13 @@ fn content(
     header(ui, palette, if status.is_some() { "Publicar em " } else { "Enviar para " }, title, &who.label, accent);
 
     let mut chosen = Chosen::default();
+    // Who a caption can point at: asked only once an "@" is in one, for a group.
+    let people =
+        if model.attach.sheet.as_ref().is_some_and(|sheet| sheet.items.iter().any(|item| item.caption.contains('@'))) {
+            model.people_for_sheet()
+        } else {
+            None
+        };
     if let Some(sheet) = model.attach.sheet.as_mut() {
         let current = sheet.current.min(sheet.items.len().saturating_sub(1));
         if let Some(item) = sheet.items.get(current) {
@@ -142,7 +172,11 @@ fn content(
             if let Some(on) = chosen.sticker {
                 item.set_sticker(on);
             }
-            chosen.send |= caption_field(ui, item, state, palette);
+            if let Some(who) = caption_field(ui, item, state, palette, accent, people.as_deref(), &mut chosen.send)
+                && !sheet.pointed.contains(&who)
+            {
+                sheet.pointed.push(who);
+            }
             if item.is_sticker() && item.is_ready() {
                 match sound_row(ui, item, palette) {
                     SoundAsk::Nothing => {}
@@ -602,13 +636,52 @@ fn strip(
     (select, remove)
 }
 
-/// The line of text that goes under the picture. Returns whether the user pressed Enter in it.
-fn caption_field(ui: &mut Ui, item: &mut Item, state: &mut State, palette: &Palette) -> bool {
+/// The line of text that goes under the picture. Sets `send` when the user pressed Enter in
+/// it. With `people` (a group), an "@" word opens the list of who is in it; returns the
+/// person whose name was just written.
+fn caption_field(
+    ui: &mut Ui,
+    item: &mut Item,
+    state: &mut State,
+    palette: &Palette,
+    accent: Color32,
+    people: Option<&[Person]>,
+    send: &mut bool,
+) -> Option<Person> {
     if !item.can_have_caption() {
-        return false;
+        state.point = None;
+        return None;
     }
-    let mut send = false;
-    egui::Frame::new()
+    // The keys that work the list of people are taken before the box sees them.
+    let mut pick = None;
+    if let Some(point) = state.point.as_mut().filter(|point| !point.people.is_empty()) {
+        let last = point.people.len() - 1;
+        let (down, up, take, leave) = ui.input_mut(|input| {
+            (
+                input.consume_key(Modifiers::NONE, Key::ArrowDown),
+                input.consume_key(Modifiers::NONE, Key::ArrowUp),
+                input.consume_key(Modifiers::NONE, Key::Enter) | input.consume_key(Modifiers::NONE, Key::Tab),
+                input.consume_key(Modifiers::NONE, Key::Escape),
+            )
+        });
+        if down {
+            point.chosen = if point.chosen >= last { 0 } else { point.chosen + 1 };
+        }
+        if up {
+            point.chosen = if point.chosen == 0 { last } else { point.chosen - 1 };
+        }
+        if take {
+            pick = point.people.get(point.chosen).cloned().map(|who| (point.at, point.end, who));
+        } else if leave {
+            state.point_closed = Some(point.at);
+            state.point = None;
+        }
+    }
+    let mut written = None;
+    if let Some((at, end, who)) = pick {
+        written = write_name(&mut item.caption, at, end, who, state);
+    }
+    let frame = egui::Frame::new()
         .fill(palette.raised)
         .stroke(Stroke::new(1.0, palette.line))
         .corner_radius(20)
@@ -624,17 +697,159 @@ fn caption_field(ui: &mut Ui, item: &mut Item, state: &mut State, palette: &Pale
                     .desired_width(f32::INFINITY)
                     .frame(egui::Frame::NONE)
                     .return_key(Some(KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter)));
-                let response = ui.add(edit);
+                let output = edit.show(ui);
+                let response = output.response.response;
                 if state.focused_for != Some(item.id) {
                     state.focused_for = Some(item.id);
+                    state.point = None;
+                    state.point_closed = None;
                     response.request_focus();
                 }
+                if let Some(index) = state.point_cursor.take() {
+                    let cursor = egui::text::CCursor::new(index);
+                    let mut edit_state = output.state;
+                    edit_state.cursor.set_char_range(Some(egui::text::CCursorRange::one(cursor)));
+                    edit_state.store(ui.ctx(), response.id);
+                    response.request_focus();
+                    ui.ctx().request_repaint();
+                } else if response.has_focus() {
+                    // The word under the cursor says whether the list is open, and of whom.
+                    let caption = item.caption.as_str();
+                    let cursor = output.cursor_range.map(|range| range.primary.index.0);
+                    let end =
+                        cursor.map(|cursor| caption.char_indices().nth(cursor).map_or(caption.len(), |(byte, _)| byte));
+                    let word = end.and_then(|end| Some((end, format::pointing_word(caption, end)?)));
+                    state.point = match (word, people) {
+                        (Some((end, (at, word))), Some(people)) if state.point_closed != Some(at) => {
+                            let wanted = format::fold(word);
+                            let mut found: Vec<Person> = people
+                                .iter()
+                                .filter(|person| {
+                                    let name = format::fold(&person.name);
+                                    name.split_whitespace().any(|part| part.starts_with(&wanted))
+                                        || name.starts_with(&wanted)
+                                })
+                                .take(POINT_MOST)
+                                .cloned()
+                                .collect();
+                            found.dedup();
+                            let before = state.point.take().filter(|before| before.at == at);
+                            let chosen = before.as_ref().map_or(0, |before| before.chosen);
+                            (people.is_empty() || !found.is_empty()).then(|| Pointing {
+                                at,
+                                end,
+                                chosen: chosen.min(found.len().saturating_sub(1)),
+                                people: found,
+                                rect: before.and_then(|before| before.rect),
+                            })
+                        }
+                        (Some(_), Some(_)) => None,
+                        _ => {
+                            state.point_closed = None;
+                            None
+                        }
+                    };
+                } else if !state
+                    .point
+                    .as_ref()
+                    .and_then(|point| point.rect)
+                    .zip(ui.input(|input| input.pointer.latest_pos()))
+                    .is_some_and(|(rect, pointer)| rect.contains(pointer))
+                {
+                    // The box lost the cursor, and not to a click on the list.
+                    state.point = None;
+                }
                 if response.has_focus() && ui.input(|input| input.key_pressed(Key::Enter) && !input.modifiers.shift) {
-                    send = true;
+                    *send = true;
                 }
             });
         });
-    send
+    if let Some((at, end, who)) = point_list(ui, state, palette, accent, frame.response.rect) {
+        written = write_name(&mut item.caption, at, end, who, state);
+    }
+    written
+}
+
+/// Writes the name of who was chosen where the "@" word was, and puts the cursor after it.
+fn write_name(caption: &mut String, at: usize, end: usize, who: Person, state: &mut State) -> Option<Person> {
+    caption.get(at..end)?;
+    caption.replace_range(at..end, &format!("@{} ", who.name));
+    state.point_cursor = Some(caption[..at].chars().count() + who.name.chars().count() + 2);
+    state.point = None;
+    Some(who)
+}
+
+/// The list of people over the caption. Returns the one clicked, with the place of the
+/// word their name goes in.
+fn point_list(
+    ui: &Ui,
+    state: &mut State,
+    palette: &Palette,
+    accent: Color32,
+    field: egui::Rect,
+) -> Option<(usize, usize, Person)> {
+    let point = state.point.as_mut()?;
+    const LINE: f32 = 40.0;
+    let lines = point.people.len().max(1) as f32;
+    let size = vec2(field.width().min(320.0), lines * LINE + 12.0);
+    let rect = egui::Rect::from_min_size(pos2(field.left(), field.top() - size.y - 8.0), size);
+    point.rect = Some(rect);
+    let mut clicked = None;
+    // Over the sheet, which is a modal: only what is drawn above it can be clicked.
+    egui::Area::new(egui::Id::unique("attach-point-list")).order(egui::Order::Tooltip).fixed_pos(rect.min).show(
+        ui.ctx(),
+        |ui| {
+            let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+            let painter = ui.painter();
+            painter.rect_filled(rect.expand(1.0), 13.0, palette.line);
+            painter.rect_filled(rect, 12.0, palette.panel);
+            if point.people.is_empty() {
+                painter.text(
+                    pos2(rect.left() + 16.0, rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    "Buscando quem está no grupo…",
+                    fonts::regular(13.5),
+                    palette.weak,
+                );
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(300));
+                return;
+            }
+            for (index, person) in point.people.iter().enumerate() {
+                let line = egui::Rect::from_min_size(
+                    pos2(rect.left() + 6.0, rect.top() + 6.0 + index as f32 * LINE),
+                    vec2(size.x - 12.0, LINE),
+                );
+                let response = ui.interact(line, egui::Id::unique(("attach-point-line", index)), Sense::click());
+                if response.hovered() && ui.input(|input| input.pointer.delta() != egui::Vec2::ZERO) {
+                    point.chosen = index;
+                }
+                if index == point.chosen {
+                    painter.rect_filled(line, 9.0, palette.chip_fill(accent));
+                }
+                let badge = pos2(line.left() + 20.0, line.center().y);
+                painter.circle_filled(badge, 13.0, palette.raised);
+                painter.text(
+                    badge,
+                    egui::Align2::CENTER_CENTER,
+                    format::first_letter(&person.name),
+                    fonts::semibold(12.5),
+                    palette.text,
+                );
+                paint::ellipsized(
+                    painter,
+                    pos2(line.left() + 42.0, line.center().y),
+                    &person.name,
+                    fonts::medium(14.0),
+                    palette.text,
+                    line.width() - 52.0,
+                );
+                if response.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                    clicked = Some((point.at, point.end, person.clone()));
+                }
+            }
+        },
+    );
+    clicked
 }
 
 /// Add more, send as a document, cancel, send.
