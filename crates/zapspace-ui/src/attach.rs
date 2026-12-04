@@ -832,11 +832,20 @@ fn open_for_viewer(path: &Path) -> Option<Arc<ColorImage>> {
 }
 
 /// The longest voice note rewrapped for playing: far more than WhatsApp lets one be.
+#[cfg(not(windows))]
 const PLAYABLE_LIMIT: u64 = 64 * 1024 * 1024;
+
+/// The file the player is given for the sound at `path`: on Windows the file itself, since
+/// [`crate::speaker`] decodes voice notes there.
+#[cfg(windows)]
+fn playable_sound(path: &Path) -> Option<PathBuf> {
+    path.is_file().then(|| path.to_owned())
+}
 
 /// The file the system's player is given for the sound at `path`. A voice note travels as Opus in
 /// an Ogg file, which the system does not play: it is rewrapped, beside the original, in the
 /// account's private viewing folder. Anything else is played as it is.
+#[cfg(not(windows))]
 fn playable_sound(path: &Path) -> Option<PathBuf> {
     use std::io::{Read as _, Write as _};
 
@@ -1124,6 +1133,15 @@ pub fn media_error_text(error: &MediaError) -> String {
         MediaError::Unsupported(what) if what.contains("too short") => "a gravação ficou curta demais".to_owned(),
         MediaError::Unsupported(what) if what.contains("15 minutes") => {
             "uma nota de voz pode ter até 15 minutos".to_owned()
+        }
+        MediaError::Unsupported(what) if what.contains("cut into parts") => {
+            "no Windows não dá para dividir um vídeo longo; envie como documento".to_owned()
+        }
+        MediaError::Unsupported(what) if what.contains("on Windows") && what.contains("video") => {
+            "no Windows só vídeos MP4 (H.264) vão como vídeo; envie como documento".to_owned()
+        }
+        MediaError::Unsupported(what) if what.contains("on Windows") => {
+            "no Windows este arquivo só pode ir como documento".to_owned()
         }
         MediaError::Unsupported(_) => "este tipo de arquivo não pode ser enviado assim".to_owned(),
         MediaError::Picture(_) => "não consegui abrir a imagem".to_owned(),
@@ -1648,6 +1666,18 @@ mod tests {
         assert_eq!(
             media_error_text(&MediaError::Unsupported("the recording is too short")),
             "a gravação ficou curta demais"
+        );
+        assert_eq!(
+            media_error_text(&MediaError::Unsupported("on Windows a long video cannot be cut into parts")),
+            "no Windows não dá para dividir um vídeo longo; envie como documento"
+        );
+        assert_eq!(
+            media_error_text(&MediaError::Unsupported("on Windows only H.264 videos can be sent as video")),
+            "no Windows só vídeos MP4 (H.264) vão como vídeo; envie como documento"
+        );
+        assert_eq!(
+            media_error_text(&MediaError::Unsupported("on Windows this kind of audio can only go as a document")),
+            "no Windows este arquivo só pode ir como documento"
         );
     }
 

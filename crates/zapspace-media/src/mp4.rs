@@ -25,6 +25,25 @@ pub(crate) struct VideoFacts {
 }
 
 pub(crate) fn probe(path: &Path) -> Result<VideoFacts, MediaError> {
+    facts(&moov(path)?).ok_or(MediaError::Unsupported("the video header could not be understood"))
+}
+
+/// How long any MP4 plays, a song in an `.m4a` as much as a film. `None` when the header
+/// says nothing of it.
+#[cfg_attr(not(windows), allow(dead_code, reason = "the Mac asks `afinfo`; tested everywhere"))]
+pub(crate) fn duration_ms(path: &Path) -> Option<u32> {
+    length(&moov(path).ok()?)
+}
+
+/// Whether the first video track is H.264, the one video every WhatsApp plays. Windows
+/// sends a video as it is (it has nothing to convert one with), so it has to be this.
+#[cfg_attr(not(windows), allow(dead_code, reason = "the Mac converts every video; tested everywhere"))]
+pub(crate) fn is_h264(path: &Path) -> bool {
+    moov(path).ok().is_some_and(|moov| video_format(&moov) == Some(*b"avc1"))
+}
+
+/// The `moov` box: the header, wherever in the file it is.
+fn moov(path: &Path) -> Result<Vec<u8>, MediaError> {
     let mut file = File::open(path)?;
     let end = file.metadata()?.len();
     let mut at = 0u64;
@@ -53,7 +72,7 @@ pub(crate) fn probe(path: &Path) -> Result<VideoFacts, MediaError> {
             }
             let mut moov = vec![0u8; len as usize];
             file.read_exact(&mut moov)?;
-            return facts(&moov).ok_or(MediaError::Unsupported("the video header could not be understood"));
+            return Ok(moov);
         }
         at += size;
     }
@@ -95,6 +114,37 @@ fn be32(data: &[u8], at: usize) -> Option<u32> {
 
 fn be64(data: &[u8], at: usize) -> Option<u64> {
     Some(u64::from_be_bytes(data.get(at..at + 8)?.try_into().ok()?))
+}
+
+/// The length the movie header (`mvhd`) gives, in milliseconds.
+fn length(moov: &[u8]) -> Option<u32> {
+    let header = child(moov, b"mvhd")?;
+    let (timescale, duration) = if *header.first()? == 1 {
+        (be32(header, 20)?, be64(header, 24)?)
+    } else {
+        (be32(header, 12)?, u64::from(be32(header, 16)?))
+    };
+    Some(if timescale == 0 {
+        0
+    } else {
+        u32::try_from(duration.saturating_mul(1000) / u64::from(timescale)).unwrap_or(u32::MAX)
+    })
+}
+
+/// The coding of the first video track's first sample description (`avc1`, `hvc1`...).
+fn video_format(moov: &[u8]) -> Option<[u8; 4]> {
+    for (kind, track) in children(moov) {
+        let media = child(track, b"mdia");
+        if &kind != b"trak"
+            || media.and_then(|media| child(media, b"hdlr")).and_then(|hdlr| hdlr.get(8..12)) != Some(b"vide")
+        {
+            continue;
+        }
+        let stsd = child(child(child(media?, b"minf")?, b"stbl")?, b"stsd")?;
+        // Version and flags, the number of entries, then the first entry's size and kind.
+        return stsd.get(12..16)?.try_into().ok();
+    }
+    None
 }
 
 fn facts(moov: &[u8]) -> Option<VideoFacts> {
@@ -232,6 +282,30 @@ pub(crate) mod tests {
         // ffprobe: 2.000 s, 160x120 (and a 90° rotation tag on `tiny-rotated.mp4`).
         assert_eq!((facts.width, facts.height), (160, 120));
         assert!((1900..=2100).contains(&facts.duration_ms), "{facts:?}");
+    }
+
+    #[test]
+    fn a_song_in_an_mp4_has_a_length_but_no_picture() {
+        let dir = tempfile::tempdir().unwrap();
+        let song = dir.path().join("musica.m4a");
+        std::fs::write(&song, mp4(&[mvhd_v0(44_100, 44_100 * 3), trak(b"soun", 0, 0, false)])).unwrap();
+        assert_eq!(duration_ms(&song), Some(3000));
+        assert!(probe(&song).is_err(), "not a video");
+        assert!(!is_h264(&song));
+        assert_eq!(duration_ms(&dir.path().join("sumiu.m4a")), None);
+    }
+
+    #[test]
+    fn the_video_coding_is_read_from_the_sample_description() {
+        let path = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/tiny.mp4"));
+        assert!(is_h264(path), "ffmpeg's default is H.264");
+        // A made-up HEVC track: the same boxes, another coding.
+        let stsd = boxed(b"stsd", &[&[0u8; 4][..], &1u32.to_be_bytes(), &boxed(b"hvc1", &[0; 8])].concat());
+        let mut hdlr = vec![0u8; 8];
+        hdlr.extend_from_slice(b"vide");
+        let mdia = boxed(b"mdia", &[boxed(b"hdlr", &hdlr), boxed(b"minf", &boxed(b"stbl", &stsd))].concat());
+        let moov = [mvhd_v0(1000, 1000), boxed(b"trak", &mdia)].concat();
+        assert_eq!(video_format(&moov), Some(*b"hvc1"));
     }
 
     #[test]

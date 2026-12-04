@@ -25,6 +25,7 @@
 #![forbid(unsafe_code)]
 
 mod audio;
+pub mod codec;
 mod document;
 mod error;
 mod gif;

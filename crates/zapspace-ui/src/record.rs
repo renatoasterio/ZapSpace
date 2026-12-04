@@ -9,12 +9,13 @@
 //! reported as such instead of being sent.
 
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+
+use crate::speaker::Playing;
 
 /// The rate a recording is thinned towards.
 const TARGET_RATE: u32 = 16_000;
@@ -70,7 +71,7 @@ pub struct Review {
     recording: Recording,
     levels: Vec<u8>,
     file: Option<PathBuf>,
-    playing: Option<(Child, Instant)>,
+    playing: Option<(Playing, Instant)>,
     /// Play without sound (a script is at the controls).
     quiet: bool,
 }
@@ -92,8 +93,8 @@ impl Review {
 
     /// How far the playing is, from 0 to 1; `None` when nothing plays. Notices the end of the sound.
     pub fn progress(&mut self) -> Option<f32> {
-        let (child, started) = self.playing.as_mut()?;
-        if !matches!(child.try_wait(), Ok(None)) {
+        let (sound, started) = self.playing.as_mut()?;
+        if sound.is_over() {
             self.playing = None;
             return None;
         }
@@ -134,24 +135,17 @@ impl Review {
         let Some(path) = &self.file else {
             return false;
         };
-        let mut command = Command::new("afplay");
-        if self.quiet {
-            command.args(["-v", "0"]);
-        }
-        match command.arg(path).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
-            Ok(child) => {
-                self.playing = Some((child, Instant::now()));
+        match Playing::start(path, self.quiet) {
+            Some(sound) => {
+                self.playing = Some((sound, Instant::now()));
                 true
             }
-            Err(_) => false,
+            None => false,
         }
     }
 
     fn stop(&mut self) {
-        if let Some((mut child, _)) = self.playing.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        self.playing = None;
     }
 
     /// The recording, to be sent. The file it was heard from goes away.
