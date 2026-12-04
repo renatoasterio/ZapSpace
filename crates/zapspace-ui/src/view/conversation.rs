@@ -188,6 +188,8 @@ pub enum Action {
     Stickers,
     /// Show what is known of who the chat is with.
     Contact,
+    /// Open the list of people whose contact card can be sent.
+    ShareContact,
     /// Call who the chat is with.
     Call,
     /// The same, with the camera.
@@ -276,6 +278,7 @@ pub fn show(ui: &mut Ui, model: &mut Model, view: &mut View) -> Option<Action> {
     }
     messages(ui, model, view, &palette, &who);
     revoke_question(ui.ctx(), model, &palette);
+    reached_sheet(ui.ctx(), model, &palette);
     action
 }
 
@@ -316,6 +319,69 @@ fn revoke_question(ctx: &egui::Context, model: &mut Model, palette: &Palette) {
         model.confirm_revoke();
     } else if leave {
         model.revoke_asked = None;
+    }
+}
+
+/// Who a message sent from here reached: who read it, and who only received it.
+fn reached_sheet(ctx: &egui::Context, model: &mut Model, palette: &Palette) {
+    let Some(info) = model.reached.as_ref() else {
+        return;
+    };
+    let mut leave = false;
+    let frame = egui::Frame::popup(&ctx.global_style()).inner_margin(22);
+    let shown = egui::Modal::new(egui::Id::unique("reached-sheet")).frame(frame).show(ctx, |ui| {
+        ui.set_width(380.0);
+        ui.label(egui::RichText::new("Dados da mensagem").font(fonts::semibold(16.0)).color(palette.text));
+        ui.add_space(2.0);
+        ui.label(
+            egui::RichText::new(format!("Enviada em {}", info.sent)).font(fonts::regular(12.5)).color(palette.weak),
+        );
+        ui.add_space(10.0);
+        let read: Vec<&crate::state::ReachedLine> =
+            info.people.iter().filter(|line| line.read.is_some() || line.played.is_some()).collect();
+        let delivered: Vec<&crate::state::ReachedLine> =
+            info.people.iter().filter(|line| line.read.is_none() && line.played.is_none()).collect();
+        let part = |ui: &mut Ui, title: &str, lines: &[&crate::state::ReachedLine], seen: bool| {
+            if lines.is_empty() {
+                return;
+            }
+            ui.label(egui::RichText::new(title).font(fonts::semibold(13.0)).color(palette.weak));
+            ui.add_space(2.0);
+            for line in lines {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(&line.name).font(fonts::medium(14.0)).color(palette.text));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let when =
+                            if seen { line.played.as_ref().or(line.read.as_ref()) } else { line.delivered.as_ref() };
+                        let when = when.map_or("", String::as_str);
+                        ui.label(egui::RichText::new(when).font(fonts::regular(12.5)).color(palette.weak));
+                    });
+                });
+            }
+            ui.add_space(10.0);
+        };
+        egui::ScrollArea::vertical().max_height(340.0).auto_shrink([false, true]).show(ui, |ui| {
+            part(ui, if info.group { "Lida por" } else { "Lida" }, &read, true);
+            part(ui, if info.group { "Entregue a" } else { "Entregue" }, &delivered, false);
+            if info.people.is_empty() {
+                ui.label(
+                    egui::RichText::new(
+                        "Ainda sem confirmações guardadas para esta mensagem. Elas passam a ser guardadas \
+                         quando chegam com o ZapSpace aberto; quem desligou as confirmações de leitura \
+                         aparece só como entregue.",
+                    )
+                    .font(fonts::regular(13.5))
+                    .color(palette.weak),
+                );
+                ui.add_space(10.0);
+            }
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            leave = super::dialogs::secondary(ui, "Fechar").clicked();
+        });
+    });
+    if leave || shown.should_close() {
+        model.reached = None;
     }
 }
 
@@ -780,6 +846,20 @@ fn point_list(
 }
 
 fn composer(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, who: &Who) -> Option<Action> {
+    if model.hushed_here() {
+        // Nothing can be written here: the box gives way to a line that says why.
+        egui::Frame::new().fill(palette.panel).inner_margin(Margin::symmetric(16, 18)).show(ui, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.label(
+                    egui::RichText::new("Só os administradores podem enviar mensagens neste grupo.")
+                        .font(fonts::regular(13.5))
+                        .color(palette.weak),
+                );
+            });
+        });
+        view.point = None;
+        return None;
+    }
     let online = who.link.is_online();
     let mut send = false;
     let mut action = None;
@@ -1029,8 +1109,16 @@ fn composer(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, 
             let response = response
                 .on_hover_text("Anexar fotos, vídeos, áudios e arquivos")
                 .on_hover_cursor(if picking { egui::CursorIcon::Default } else { egui::CursorIcon::PointingHand });
-            if response.clicked() && !picking {
-                action = Some(Action::Attach);
+            if !picking {
+                egui::Popup::menu(&response).show(|ui| {
+                    ui.set_min_width(190.0);
+                    if ui.button("Fotos, vídeos e arquivos…").clicked() {
+                        action = Some(Action::Attach);
+                    }
+                    if ui.button("Contato…").clicked() {
+                        action = Some(Action::ShareContact);
+                    }
+                });
             }
 
             // The sticker button, between the attach button and the box.
@@ -1750,6 +1838,8 @@ fn messages(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, 
             }
             RowAct::Jump(id) => model.show_message(&id),
             RowAct::Pick(id) => model.toggle_pick(&id),
+            RowAct::ChatWith(phone) => model.chat_with_card(&phone),
+            RowAct::Reached(id) => model.ask_reached(&id),
         }
     }
     if wants_older {
@@ -1927,6 +2017,10 @@ enum RowAct {
     Jump(MessageId),
     /// Pick it to be sent on with others, or let go of it.
     Pick(MessageId),
+    /// Open the chat with the person of a contact card, by the digits of their number.
+    ChatWith(String),
+    /// Show who a message sent from here reached.
+    Reached(MessageId),
 }
 
 /// What a message asks the window to open a sheet for.
@@ -2241,6 +2335,13 @@ fn draw_rows(
                 ui.ctx().copy_text(text.clone());
                 ui.close();
             }
+            if message.kind == MessageKind::Contact
+                && let Some((_, Some(phone))) = message.text.as_deref().map(zapspace_model::card_parts)
+                && menu_item(ui, palette, Icon::Send, "Conversar com o contato", false)
+            {
+                acts.push(RowAct::ChatWith(phone.to_owned()));
+                ui.close();
+            }
             if there && plain && menu_item(ui, palette, Icon::Check, "Selecionar", false) {
                 acts.push(RowAct::Pick(message.id.clone()));
                 ui.close();
@@ -2303,6 +2404,13 @@ fn draw_rows(
                 // It cannot be undone: the user is asked before anything is sent.
                 if menu_item(ui, palette, Icon::Trash, "Apagar para todos…", true) {
                     acts.push(RowAct::Revoke(message.id.clone()));
+                    ui.close();
+                }
+            }
+            if message.from_me && there && plain {
+                menu_rule(ui, palette);
+                if menu_item(ui, palette, Icon::Check, "Dados da mensagem", false) {
+                    acts.push(RowAct::Reached(message.id.clone()));
                     ui.close();
                 }
             }

@@ -56,6 +56,43 @@ const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n";
 /// The MIME type of the sound a sticker carries (what `zapspace-media` makes).
 const STICKER_SOUND_MIME: &str = "audio/mp4";
 
+/// Somebody's contact card: a name and a phone number, as the card other WhatsApp apps
+/// open a chat from.
+pub fn contact(name: &str, phone: &str) -> wa::Message {
+    use whatsapp_rust::waproto::protobuf::MessageField;
+
+    // A card is lines: nothing of the name may start one, or end a field.
+    let name: String = name.chars().map(|c| if c.is_control() || c == ';' { ' ' } else { c }).collect();
+    let name = name.trim();
+    let digits: String = phone.chars().filter(char::is_ascii_digit).collect();
+    let vcard =
+        format!("BEGIN:VCARD\nVERSION:3.0\nN:;{name};;;\nFN:{name}\nTEL;type=CELL;waid={digits}:+{digits}\nEND:VCARD");
+    let mut card = wa::message::ContactMessage::default();
+    card.display_name = Some(name.to_owned());
+    card.vcard = Some(vcard);
+    let mut message = wa::Message::default();
+    message.contact_message = MessageField::some(card);
+    message
+}
+
+/// Says who the caption of an attachment points at, so that their phones tell them.
+pub fn point_at(message: &mut wa::Message, pointed: &[String]) {
+    use whatsapp_rust::waproto::protobuf::MessageField;
+
+    if pointed.is_empty() {
+        return;
+    }
+    let mut context = wa::ContextInfo::default();
+    context.mentioned_jid = pointed.to_vec();
+    if let Some(image) = message.image_message.as_option_mut() {
+        image.context_info = MessageField::some(context);
+    } else if let Some(video) = message.video_message.as_option_mut() {
+        video.context_info = MessageField::some(context);
+    } else if let Some(document) = message.document_message.as_option_mut() {
+        document.context_info = MessageField::some(context);
+    }
+}
+
 /// The message to send for an uploaded attachment, or `None` for a kind that is
 /// not an attachment (a text, a place, a contact).
 ///

@@ -1476,7 +1476,7 @@ async fn a_call_to_a_group_rings_everybody_and_tells_who_came_in_with_their_pict
     let group = Jid::new("120363000000000009@g.us");
     let (ana, bia) = (Jid::new("196847041777911@lid"), Jid::new("196847041777912@lid"));
     let caio = Jid::new("196847041777913@lid");
-    let member = |jid: &Jid| GroupMember { jid: jid.clone(), phone: None };
+    let member = |jid: &Jid| GroupMember { jid: jid.clone(), phone: None, hushed: false };
     server.set_group_members(&group, vec![member(&ana), member(&bia), member(&caio)]);
     server.answer_calls_after(Some(Duration::from_millis(30)));
 
@@ -1568,7 +1568,11 @@ async fn a_call_with_pictures_carries_them_both_ways_and_a_group_says_who_is_in_
     assert_eq!(server.camera_switches(), vec![(calling.id, false)]);
 
     let group = Jid::new("120363000000000001@g.us");
-    let member = zapspace_wa::GroupMember { jid: Jid::new("196847041777902@lid"), phone: Some("5511999990001".into()) };
+    let member = zapspace_wa::GroupMember {
+        jid: Jid::new("196847041777902@lid"),
+        phone: Some("5511999990001".into()),
+        hushed: false,
+    };
     server.set_group_members(&group, vec![member.clone()]);
     account.ask_group_members(&group);
     let told = wait_for(&mut h.events, |event| match event {

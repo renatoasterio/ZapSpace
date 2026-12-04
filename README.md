@@ -39,12 +39,12 @@ O ZapSpace é um cliente de WhatsApp para Mac feito para quem atende por mais de
 | **Contas** | Várias contas conectadas ao mesmo tempo, vinculadas por QR code ou por código; nome e cor por conta; pausar, reconectar e remover |
 | **Conversas** | Lista unificada, que **encolhe para só as fotos** (privacidade ao compartilhar a tela), filtros Tudo / Não lidas / Grupos, fixar sem limite, silenciar, rascunho por conversa, iniciar conversa por número |
 | **Busca** | Pesquisa na lista de conversas e **busca dentro da conversa (⌘F)** pelo histórico inteiro, sem diferenciar acentos nem maiúsculas |
-| **Mensagens** | Texto, **responder citando uma mensagem** (dois cliques ou arrastar para a direita), reações (lista completa de emojis com busca), editar, encaminhar ou **apagar para todos várias de uma vez**, menções com **@** em grupos, links clicáveis |
+| **Mensagens** | Texto, **responder citando uma mensagem** (dois cliques ou arrastar para a direita), reações (lista completa de emojis com busca), editar, encaminhar ou **apagar para todos várias de uma vez**, menções com **@** em grupos (também na legenda de um anexo), **enviar um contato**, ver **quem leu** uma mensagem sua, links clicáveis |
 | **Mídia** | Fotos, vídeos, áudios e documentos, com arrastar e colar; visualizador que **passa de uma mídia para outra com as setas**; **editor de fotos** (cortar, girar, desenhar, seta, texto, borrar); galeria de mídias da conversa |
 | **Voz e vídeo** | Nota de voz gravada no microfone, com escuta antes de enviar; áudios e vídeos tocam dentro da janela, e o vídeo tem **pausa e linha do tempo** para ir a qualquer ponto |
 | **Figurinhas** | Biblioteca única para todas as contas, criar figurinha de qualquer imagem, guardar as que você recebe |
 | **Ligações** | Voz e vídeo pela webcam e pelo microfone do Mac, uma por vez, **também em grupo** (até oito vídeos lado a lado) |
-| **Status** | Ver o status dos contatos, **responder ou curtir** um status, publicar foto, vídeo ou texto com prévia de link, remover o que publicou |
+| **Status** | Ver o status dos contatos (o que já foi visto sai da faixa), **responder ou curtir** um status, publicar foto, vídeo ou texto com prévia de link, remover o que publicou |
 | **Configurações** | Privacidade da conta (visto por último, online, foto, recado, grupos, confirmações de leitura, ligações), nome, recado e contatos bloqueados |
 | **macOS** | Selo de não lidas no Dock, item na barra de menus, notificações do sistema que abrem a conversa ao clicar |
 | **Temas** | Claro, escuro, igual ao sistema e um **futurista** com luzes de neon animadas |
@@ -142,6 +142,7 @@ O autor usa o aplicativo com contas reais no dia a dia, mas nem tudo passou por 
 
 - **Ligações de voz** funcionam com conta real. As de **vídeo** conectam com conta real; a correção do giro da imagem recebida e o envio a 30 quadros por segundo ainda não foram conferidos numa ligação de verdade. As **ligações em grupo** foram testadas só contra o simulado, nunca com conta real. Não há cancelamento de eco (use fone de ouvido).
 - **Responder citando**, **responder a um status** e o **clique na notificação** foram testados só contra o simulado. A resposta citada vale para texto: um anexo ainda sai sem a citação. A curtida num status é uma resposta com 💚 na conversa da pessoa, não a curtida própria do WhatsApp, que a biblioteca ainda não oferece.
+- **Enviar contato**, **menção na legenda de um anexo**, **Dados da mensagem** (quem leu), o aviso de **grupo só de administradores** e o acerto de **não lidas ao responder pelo celular** foram testados só contra o simulado.
 - As **configurações da conta** (privacidade, bloqueados, nome e recado) foram testadas só contra o simulado. Apagar conversa no WhatsApp funciona com conta real.
 - **Macs Intel** e versões antigas do macOS não foram testados.
 - A busca dentro da conversa acha palavras inteiras ou o começo da última palavra, não trechos no meio de uma palavra.

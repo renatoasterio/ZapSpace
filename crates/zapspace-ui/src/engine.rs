@@ -690,7 +690,11 @@ async fn open_demo(
         server.queue_history(group_history(&group, &members, history, 3));
         let in_group = members
             .iter()
-            .map(|(jid, _)| zapspace_wa::GroupMember { phone: Some(jid.user().to_owned()), jid: jid.clone() })
+            .map(|(jid, _)| zapspace_wa::GroupMember {
+                phone: Some(jid.user().to_owned()),
+                jid: jid.clone(),
+                hushed: false,
+            })
             .collect();
         server.set_group_members(&group, in_group);
         // Some have a picture and some do not, as in life.
