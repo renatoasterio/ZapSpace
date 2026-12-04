@@ -4,7 +4,7 @@
 //!
 //! It speaks exactly what `helper/camera.swift` speaks on the Mac (see there, and
 //! `sight.rs` in the window), so the window runs one or the other the same way: it opens
-//! the camera (Video4Linux2), encodes what it sees as H.264 with OpenH264, writes each
+//! the camera (Video4Linux2 on Linux, Media Foundation on Windows), encodes what it sees as H.264 with OpenH264, writes each
 //! encoded picture out with a small mirrored copy for the user, and decodes the other
 //! side's pictures it is given.
 //!

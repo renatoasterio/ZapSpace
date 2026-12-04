@@ -5,7 +5,8 @@
 
 It counts what the helper says (see crates/zapspace-webcam/src/main.rs) and fails unless
 encoded pictures came out, the first of them whole and in Annex-B, with the user's own
-small picture beside them. Used by the Linux workflow against a virtual camera.
+small picture beside them. Used by the Linux workflow against a virtual camera, and by
+the Linux and Windows workflows with --pretend.
 """
 import struct
 import subprocess

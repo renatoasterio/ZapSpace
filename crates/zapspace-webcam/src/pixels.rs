@@ -63,7 +63,10 @@ pub fn bgr(y: u8, u: u8, v: u8) -> [u8; 3] {
 
 /// A packed YUYV picture (Y0 U Y1 V for each two pixels), as most webcams give it, made
 /// planar. `stride` is the length of one of its rows in bytes.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "Linux cameras; tested everywhere"))]
+#[cfg_attr(
+    not(any(target_os = "linux", windows)),
+    allow(dead_code, reason = "Linux and Windows cameras; tested everywhere")
+)]
 pub fn from_yuyv(data: &[u8], width: usize, height: usize, stride: usize) -> Option<Planar> {
     let mut out = Planar::new(width, height);
     let (w, h) = (out.width, out.height);
@@ -86,8 +89,36 @@ pub fn from_yuyv(data: &[u8], width: usize, height: usize, stride: usize) -> Opt
     Some(out)
 }
 
+/// An NV12 picture (the Y plane, then U and V interleaved at a quarter of the size), as
+/// most webcams give it on Windows, made planar. `stride` is the length of one of its rows
+/// in bytes, in both planes.
+#[cfg_attr(not(windows), allow(dead_code, reason = "Windows cameras; tested everywhere"))]
+pub fn from_nv12(data: &[u8], width: usize, height: usize, stride: usize) -> Option<Planar> {
+    let mut out = Planar::new(width, height);
+    let (w, h) = (out.width, out.height);
+    if w == 0 || h == 0 || stride < w || data.len() < stride * (h + h / 2 - 1) + w {
+        return None;
+    }
+    let (ys, us, vs) = out.planes_mut();
+    for row in 0..h {
+        ys[row * w..(row + 1) * w].copy_from_slice(&data[row * stride..row * stride + w]);
+    }
+    let (half, chroma) = (w / 2, &data[stride * h..]);
+    for row in 0..h / 2 {
+        let line = &chroma[row * stride..row * stride + w];
+        for (x, pair) in line.as_chunks::<2>().0.iter().enumerate() {
+            us[row * half + x] = pair[0];
+            vs[row * half + x] = pair[1];
+        }
+    }
+    Some(out)
+}
+
 /// A picture in red-green-blue, three bytes a pixel, made planar.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "Linux cameras; tested everywhere"))]
+#[cfg_attr(
+    not(any(target_os = "linux", windows)),
+    allow(dead_code, reason = "Linux and Windows cameras; tested everywhere")
+)]
 pub fn from_rgb(data: &[u8], width: usize, height: usize) -> Option<Planar> {
     let mut out = Planar::new(width, height);
     let (w, h) = (out.width, out.height);
@@ -187,6 +218,23 @@ mod tests {
         assert_eq!(&pixels[12..16], &[0, 0, 0, 255]);
         let (_, _, plain) = to_bgra(planar.planes(), 8, 4, 8, false).unwrap();
         assert_eq!(&plain[..4], &[0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn an_nv12_picture_is_split_into_its_planes() {
+        // 4 by 2 pixels, rows padded to 6 bytes: two rows of Y, one of U and V in turn.
+        let data = [
+            10, 11, 12, 13, 0, 0, //
+            20, 21, 22, 23, 0, 0, //
+            100, 200, 101, 201, 0, 0,
+        ];
+        let planar = from_nv12(&data, 4, 2, 6).unwrap();
+        let ((y, _), (u, _), (v, _)) = planar.planes();
+        assert_eq!(y, [10, 11, 12, 13, 20, 21, 22, 23]);
+        assert_eq!(u, [100, 101]);
+        assert_eq!(v, [200, 201]);
+        assert!(from_nv12(&data[..15], 4, 2, 6).is_none(), "too short for what it says it is");
+        assert!(from_nv12(&data, 4, 2, 3).is_none(), "a row shorter than its pixels");
     }
 
     #[test]
