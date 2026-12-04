@@ -1,6 +1,7 @@
 # Builds and tests ZapSpace on Windows. The project is developed on a Mac, so this is
 # where the Windows port is compiled at all: every push checks that it still builds,
-# that the tests pass there, and leaves the window's .exe to download and try.
+# that the tests pass there, and leaves the window's .exe and its installer to download
+# and try.
 name: Windows
 
 on:
@@ -58,5 +59,26 @@ jobs:
           name: zapspace-windows-x64
           path: |
             target/release/*.exe
+          if-no-files-found: error
+          retention-days: 14
+
+      # The installer (packaging/windows/ZapSpace.iss), with Inno Setup: the runner image
+      # may or may not carry it, so it is installed when missing.
+      - name: Installer
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup --no-progress -y
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          $version = (cargo metadata --no-deps --format-version 1 --locked | ConvertFrom-Json).packages |
+            Where-Object name -eq 'zapspace-ui' | Select-Object -ExpandProperty version
+          & $iscc /Qp "/DAppVersion=$version" "/DSource=$PWD\target\release" packaging\windows\ZapSpace.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zapspace-windows-setup
+          path: target/installer/*.exe
           if-no-files-found: error
           retention-days: 14

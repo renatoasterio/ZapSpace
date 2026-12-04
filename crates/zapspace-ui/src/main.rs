@@ -286,6 +286,21 @@ fn only_copy(data: &std::path::Path) -> Result<Option<std::fs::File>, ()> {
     }
 }
 
+/// No icon is set on the Mac: the Dock shows the one of the app bundle. The one eframe
+/// sets otherwise is its own, and it costs some 7 MiB (decoded, drawn at 1024 pixels and
+/// colour matched), for as long as the app runs.
+#[cfg(not(windows))]
+fn window_icon() -> egui::IconData {
+    egui::IconData::default()
+}
+
+/// Windows takes the taskbar button's and the title bar's icon from the window: a small
+/// one, already decoded (64 by 64, red-green-blue-alpha), weighs 16 KiB.
+#[cfg(windows)]
+fn window_icon() -> egui::IconData {
+    egui::IconData { rgba: include_bytes!("../assets/icon-64.rgba").to_vec(), width: 64, height: 64 }
+}
+
 fn main() -> ExitCode {
     let args = match parse_args() {
         Ok(Some(args)) => args,
@@ -349,10 +364,7 @@ fn main() -> ExitCode {
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("ZapSpace")
-        // No icon is set while running: the Dock shows the one of the app bundle. The one eframe
-        // sets otherwise is its own, and it costs some 7 MiB (decoded, drawn at 1024 pixels and
-        // colour matched), for as long as the app runs.
-        .with_icon(egui::IconData::default())
+        .with_icon(window_icon())
         .with_inner_size(args.size.unwrap_or([1180.0, 760.0]))
         .with_min_inner_size([760.0, 480.0]);
     if args.float {
