@@ -379,11 +379,19 @@ fn placeholder(ui: &mut Ui, model: &Model, palette: &Palette) {
     );
 
     // The keys, as a short list: a key cap and what it does.
-    let rows = [("⌘0", "Todas as contas"), ("⌘1 a ⌘9", "Uma conta"), ("⌘F", "Pesquisar"), ("Esc", "Fechar a conversa")];
+    let key = |key: &str| format::shortcut(false, key);
+    let rows = [
+        (key("0"), "Todas as contas"),
+        (format!("{} a {}", key("1"), key("9")), "Uma conta"),
+        (key("F"), "Pesquisar"),
+        ("Esc".to_owned(), "Fechar a conversa"),
+    ];
     let mut y = center.y + 20.0 + detail_height + 44.0;
     for (keys, what) in rows {
-        let galley = painter.layout_no_wrap(keys.to_owned(), fonts::medium(12.0), palette.weak);
-        let cap = Rect::from_min_size(pos2(center.x - 92.0, y - 12.0), vec2(66.0, 24.0));
+        let galley = painter.layout_no_wrap(keys, fonts::medium(12.0), palette.weak);
+        // "Ctrl+1 a Ctrl+9" is wider than the Mac's "⌘1 a ⌘9": the cap grows to the left.
+        let width = (galley.size().x + 16.0).max(66.0);
+        let cap = Rect::from_min_size(pos2(center.x - 26.0 - width, y - 12.0), vec2(width, 24.0));
         painter.rect_filled(cap, 7.0, palette.raised);
         painter.galley(cap.center() - galley.size() / 2.0, galley, palette.weak);
         painter.text(pos2(cap.right() + 12.0, y), Align2::LEFT_CENTER, what, fonts::regular(13.0), palette.weak);
@@ -484,7 +492,7 @@ fn header(ui: &mut Ui, model: &Model, palette: &Palette, who: &Who) -> Header {
             let color = if response.hovered() { palette.text } else { palette.weak };
             icons::draw(painter, glass.center(), 17.0, Icon::Search, color);
             find = response
-                .on_hover_text("Buscar nesta conversa (⌘F)")
+                .on_hover_text(format!("Buscar nesta conversa ({})", format::shortcut(false, "F")))
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .clicked();
 

@@ -16,9 +16,9 @@ use zapspace_editor::{Align, Annotation, Color, Editor, Fonts, History, Point, R
 
 use super::icons::{self, Icon};
 use super::paint;
-use crate::fonts;
 use crate::state::Model;
 use crate::theme::{account_color, mix, on_color};
+use crate::{fonts, format};
 
 // The editor is dark whatever the theme: a picture is judged best against a quiet, dark wall.
 const BACKDROP: Color32 = Color32::from_rgb(0x0a, 0x0f, 0x12);
@@ -451,10 +451,14 @@ impl State {
         let redo = Rect::from_center_size(pos2(finish.left() - 16.0 - BUTTON / 2.0, middle), vec2(BUTTON, BUTTON));
         let undo = redo.translate(vec2(-(BUTTON + GAP), 0.0));
         let look = |can: bool| if can { Look::Plain } else { Look::Off };
-        if icon_button(ui, undo, Icon::Undo, "Desfazer (⌘Z)", look(editor.can_undo()), accent) {
+        let (undo_tip, redo_tip) = (
+            format!("Desfazer ({})", format::shortcut(false, "Z")),
+            format!("Refazer ({})", format::shortcut(true, "Z")),
+        );
+        if icon_button(ui, undo, Icon::Undo, &undo_tip, look(editor.can_undo()), accent) {
             self.step(editor, false);
         }
-        if icon_button(ui, redo, Icon::Redo, "Refazer (⇧⌘Z)", look(editor.can_redo()), accent) {
+        if icon_button(ui, redo, Icon::Redo, &redo_tip, look(editor.can_redo()), accent) {
             self.step(editor, true);
         }
 

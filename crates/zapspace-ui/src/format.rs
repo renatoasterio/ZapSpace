@@ -323,6 +323,22 @@ pub fn first_letter(label: &str) -> String {
     label.chars().find(|ch| ch.is_alphanumeric()).map_or_else(|| "#".to_owned(), |ch| ch.to_uppercase().collect())
 }
 
+/// A keyboard shortcut the way the system writes it: "⌘F" and "⇧⌘Z" on the Mac,
+/// "Ctrl+F" and "Ctrl+Shift+Z" elsewhere. egui's `Modifiers::COMMAND`, which every
+/// shortcut of the window uses, is the Command key on the Mac and Ctrl elsewhere.
+pub fn shortcut(shift: bool, key: &str) -> String {
+    shortcut_for(cfg!(target_os = "macos"), shift, key)
+}
+
+fn shortcut_for(mac: bool, shift: bool, key: &str) -> String {
+    match (mac, shift) {
+        (true, false) => format!("⌘{key}"),
+        (true, true) => format!("⇧⌘{key}"),
+        (false, false) => format!("Ctrl+{key}"),
+        (false, true) => format!("Ctrl+Shift+{key}"),
+    }
+}
+
 /// How many unread chats a badge shows: "99+" past two digits.
 pub fn badge_text(count: u32) -> String {
     if count > 99 { "99+".to_owned() } else { count.to_string() }
@@ -431,6 +447,14 @@ mod tests {
 
     const HOUR: i64 = 3_600_000;
     const DAY: i64 = 24 * HOUR;
+
+    #[test]
+    fn a_shortcut_is_written_the_way_each_system_writes_it() {
+        assert_eq!(shortcut_for(true, false, "F"), "⌘F");
+        assert_eq!(shortcut_for(true, true, "Z"), "⇧⌘Z");
+        assert_eq!(shortcut_for(false, false, "F"), "Ctrl+F");
+        assert_eq!(shortcut_for(false, true, "Z"), "Ctrl+Shift+Z");
+    }
 
     /// 2026-12-02 15:00 UTC, a Wednesday.
     fn now() -> Timestamp {

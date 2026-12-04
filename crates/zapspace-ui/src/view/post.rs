@@ -14,9 +14,9 @@ use zapspace_model::LinkPreview;
 use super::dialogs::{primary, secondary};
 use super::icons::{self, Icon};
 use super::paint;
-use crate::fonts;
 use crate::state::{Model, Page, STATUS_TEXT_MAX};
 use crate::theme::{Palette, account_color, status_card};
+use crate::{fonts, format};
 
 const WIDTH: f32 = 440.0;
 const CARD_HEIGHT: f32 = 280.0;
@@ -118,7 +118,7 @@ pub fn show(ctx: &Context, model: &mut Model, state: &mut State) {
             ui.label(counter.color(if near { palette.text } else { palette.weak }));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let publish = primary(ui, "Publicar", accent, length > 0 && can_go);
-                if publish.on_hover_text("Publicar (⌘ Enter)").clicked() {
+                if publish.on_hover_text(format!("Publicar ({})", format::shortcut(false, "Enter"))).clicked() {
                     chosen.publish = true;
                 }
                 if secondary(ui, "Cancelar").clicked() {

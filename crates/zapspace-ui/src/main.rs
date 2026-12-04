@@ -5,6 +5,10 @@
 //! pretend accounts and chats, with no network and no real account, to try it.
 
 #![forbid(unsafe_code)]
+// On Windows a program is a console program unless it says otherwise, and opening it
+// would bring a black terminal window along with ours. Debug builds keep the console,
+// so that the log can be read there.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod attach;
 mod desk;
@@ -49,7 +53,8 @@ Uso: zapspace-ui [opções]
   --history N          no modo --demo, quantas mensagens cada conversa tem (padrão 80; no máximo 20000)
   --demo-qr            no modo --demo, acrescenta uma conta que ainda espera a leitura do QR
   --demo-vazio         no modo --demo, começa sem conta nenhuma, como na primeira vez de quem instala
-  --data PASTA         onde ficam os dados (padrão: Library/Application Support/ZapSpace)
+  --data PASTA         onde ficam os dados (padrão: Library/Application Support/ZapSpace no Mac,
+                       %APPDATA%\\ZapSpace no Windows)
   --verbose            mais detalhes no terminal
   --help               esta ajuda
 
