@@ -458,6 +458,7 @@ mod tests {
     }
 
     /// A plan that sends everything bigger than a postage stamp through the system.
+    #[cfg(target_os = "macos")]
     const EAGER: Plan = Plan { direct_pixels: 1_000, shrink_side: 300 };
 
     #[cfg(target_os = "macos")]
