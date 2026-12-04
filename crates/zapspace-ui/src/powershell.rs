@@ -52,6 +52,9 @@ fn base64(bytes: &[u8]) -> String {
     out
 }
 
+#[cfg(all(test, windows))]
+pub use tests::assert_parses;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -91,6 +94,3 @@ mod tests {
         assert!(result.status.success(), "{}\n{script}", String::from_utf8_lossy(&result.stdout));
     }
 }
-
-#[cfg(all(test, windows))]
-pub use tests::assert_parses;
