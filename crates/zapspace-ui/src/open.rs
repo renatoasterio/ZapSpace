@@ -272,15 +272,7 @@ impl Opened {
         if self.quiet {
             return;
         }
-        // Quick Look only shows: unlike opening the file, it never runs what a document carries.
-        self.look = Command::new("qlmanage")
-            .arg("-p")
-            .arg(path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok();
+        self.look = show(path);
     }
 
     /// The status on show moved on or was closed: a film that came for it is not played.
@@ -294,6 +286,37 @@ impl Opened {
             let _ = child.wait();
         }
     }
+}
+
+/// Shows a document without opening it. Quick Look only shows: unlike opening the file,
+/// it never runs what a document carries.
+#[cfg(not(windows))]
+fn show(path: &Path) -> Option<Child> {
+    Command::new("qlmanage")
+        .arg("-p")
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()
+}
+
+/// Windows has no Quick Look, and opening the file would run what it carries: it is
+/// shown selected in Explorer instead, and opening it is the user's own choice. Explorer
+/// hands the window to the one already running and goes, so nothing is kept to close.
+#[cfg(windows)]
+fn show(path: &Path) -> Option<Child> {
+    use std::os::windows::process::CommandExt as _;
+    // Explorer reads `/select,` and the quoted path as one word, which Rust's own
+    // quoting of arguments would not give it.
+    let spawned = Command::new("explorer.exe").raw_arg(format!("/select,\"{}\"", path.display())).spawn();
+    if let Ok(mut child) = spawned {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+    None
 }
 
 /// Whether a file is a film, by the ending the engine gave it when it was fetched.
