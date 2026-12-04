@@ -92,7 +92,11 @@ fn load_with(source: &Path, work: &Path, cancel: &Cancel, plan: Plan) -> Result<
             Ok(image) => Ok(image),
             Err(from_here) if known.is_some() => Err(from_here),
             Err(_) => Err(match from_system {
-                MediaError::Tool { .. } => MediaError::Picture("this is not a picture the system can read".into()),
+                // `sips` could not read it, or there is no `sips` at all (Windows): either
+                // way neither the system nor this program reads it as a picture.
+                MediaError::Tool { .. } | MediaError::ToolMissing(_) => {
+                    MediaError::Picture("this is not a picture the system can read".into())
+                }
                 other => other,
             }),
         },
