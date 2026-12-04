@@ -46,8 +46,8 @@ Name: "en"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
+; The window alone: the command-line tool (zapspace.exe) is for development.
 Source: "{#Source}\zapspace-ui.exe"; DestDir: "{app}"; DestName: "ZapSpace.exe"; Flags: ignoreversion
-Source: "{#Source}\zapspace-cli.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "ZapSpace.ico"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
