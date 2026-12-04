@@ -412,6 +412,7 @@ pub(crate) struct Opus<'a> {
 }
 
 /// Reading Opus out of Apple's Core Audio Format, as `afconvert` writes it.
+#[cfg_attr(windows, allow(dead_code, reason = "afconvert is the Mac's; tested everywhere"))]
 mod caf {
     use super::Opus;
 
@@ -864,7 +865,7 @@ mod tests {
         assert_eq!(wav::samples(b"not a wav at all"), None);
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     fn tone(seconds: u32) -> Vec<u8> {
         let rate = 16_000u32;
         let samples: Vec<i16> = (0..rate * seconds)
