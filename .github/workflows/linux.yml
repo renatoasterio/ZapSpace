@@ -108,15 +108,26 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      # The video of a call with a real Video4Linux2 camera: a virtual one (v4l2loopback),
-      # fed a moving test picture by ffmpeg in the shape most webcams give (YUYV, 640 by
-      # 480), and the installed helper must take, encode and show its pictures.
+      # The video of a call with a real Video4Linux2 camera: the kernel's own test camera
+      # (vivid), which draws a moving test picture in YUYV, the shape most webcams give.
+      # Without it in this kernel, a virtual one (v4l2loopback, built from its source: the
+      # package of Ubuntu 22.04 is too old for this kernel) is fed the same by ffmpeg. The
+      # installed helper must take, encode and show its pictures.
       - name: Camera
         run: |
-          sudo apt-get install -y --no-install-recommends v4l2loopback-dkms "linux-headers-$(uname -r)" ffmpeg
-          sudo modprobe v4l2loopback devices=1 video_nr=0 card_label=ZapSpaceTeste exclusive_caps=1
-          sudo chmod a+rw /dev/video0
-          ffmpeg -loglevel error -re -f lavfi -i testsrc=size=640x480:rate=30 -pix_fmt yuyv422 -f v4l2 /dev/video0 &
-          sleep 3
+          if sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)" &&
+             sudo modprobe vivid n_devs=1 node_types=0x1 num_inputs=1 input_types=0x0; then
+            echo "camera: vivid"
+          else
+            sudo apt-get install -y --no-install-recommends "linux-headers-$(uname -r)" ffmpeg
+            git clone --depth 1 --branch v0.13.2 https://github.com/umlaeute/v4l2loopback.git "$RUNNER_TEMP/v4l2loopback"
+            make -C "$RUNNER_TEMP/v4l2loopback"
+            sudo insmod "$RUNNER_TEMP/v4l2loopback/v4l2loopback.ko" devices=1 video_nr=0 exclusive_caps=1
+            sudo chmod a+rw /dev/video0
+            ffmpeg -loglevel error -re -f lavfi -i testsrc=size=640x480:rate=30 -pix_fmt yuyv422 -f v4l2 /dev/video0 &
+            sleep 3
+            echo "camera: v4l2loopback"
+          fi
+          sudo chmod a+rw /dev/video*
+          ls -l /dev/video*
           scripts/check-webcam.py /usr/bin/zapspace-webcam
-          kill %1
