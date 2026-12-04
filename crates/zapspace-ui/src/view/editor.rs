@@ -73,6 +73,9 @@ const TEXT_FONTS: &[(&str, bool)] = &[
     (r"C:\Windows\Fonts\SegUIVar.ttf", true),
     (r"C:\Windows\Fonts\segoeuib.ttf", false),
     (r"C:\Windows\Fonts\arialbd.ttf", false),
+    ("/usr/share/fonts/truetype/ubuntu/UbuntuSans[wdth,wght].ttf", true),
+    ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", false),
+    ("/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf", false),
 ];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

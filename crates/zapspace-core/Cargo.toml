@@ -25,11 +25,19 @@ sha2 = "0.11"
 # The master key lives in the login Keychain.
 security-framework = "3"
 
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+keyring-core = "1.1"
+
 [target.'cfg(windows)'.dependencies]
 # The master key lives in the Credential Manager. The store crate of the keyring
 # project, without its search feature (and the regex it brings).
-keyring-core = "1.1"
 windows-native-keyring-store = { version = "1.1", default-features = false }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# The master key lives in the desktop's keyring (GNOME Keyring, KWallet) through the
+# Secret Service. libdbus is on every Linux desktop; the session's encryption is done
+# in Rust, so OpenSSL is not needed for it.
+dbus-secret-service-keyring-store = { version = "1.1", features = ["crypto-rust"] }
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -92,7 +92,7 @@ fn load_with(source: &Path, work: &Path, cancel: &Cancel, plan: Plan) -> Result<
             Ok(image) => Ok(image),
             Err(from_here) if known.is_some() => Err(from_here),
             Err(_) => Err(match from_system {
-                // `sips` could not read it, or there is no `sips` at all (Windows): either
+                // `sips` could not read it, or there is no `sips` at all (Windows, Linux): either
                 // way neither the system nor this program reads it as a picture.
                 MediaError::Tool { .. } | MediaError::ToolMissing(_) => {
                     MediaError::Picture("this is not a picture the system can read".into())
@@ -137,7 +137,7 @@ pub(crate) fn decode(path: &Path) -> Result<DynamicImage, MediaError> {
 }
 
 /// A WebP picture, decoded by libwebp (built for stickers already): this program's own
-/// decoders read only PNG, JPEG and GIF, and Windows has no `sips` to ask. `None` when the
+/// decoders read only PNG, JPEG and GIF, and Windows and Linux have no `sips` to ask. `None` when the
 /// file is not a WebP; an animated one gives its first frame.
 fn decode_webp(path: &Path) -> Result<Option<DynamicImage>, MediaError> {
     use std::io::Read as _;

@@ -50,5 +50,11 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSView",
 ] }
 
+# The notifications, the count in the dock and showing a file in its folder, over the
+# session's D-Bus. libdbus is on every Linux desktop; the crate is the one the keyring
+# of zapspace-core already builds.
+[target.'cfg(target_os = "linux")'.dependencies]
+dbus = "0.9"
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

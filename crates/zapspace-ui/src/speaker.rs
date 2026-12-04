@@ -4,10 +4,11 @@
 //! such program: there the sound is decoded here (Opus with libopus, a WAV as it is) and
 //! played on the default speakers through `cpal`, the library calls already use. What
 //! this program does not decode (an MP3, an `.m4a`) is handed to the player Windows
-//! has for it.
+//! has for it. Linux is played the same way, and hands what it does not decode to the
+//! program the desktop opens it with.
 
 use std::path::Path;
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 use std::process::{Child, Command, Stdio};
 
 /// A sound that is playing. Dropping it stops it.
@@ -16,20 +17,20 @@ pub struct Playing {
 }
 
 enum Inner {
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     Process(Child),
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     Device { _stream: cpal::Stream, over: std::sync::Arc<std::sync::atomic::AtomicBool> },
     /// Played by another program, or not at all (the quiet window of the tests): over at once
     /// for this one.
-    #[cfg_attr(not(windows), allow(dead_code, reason = "the Mac hands nothing over"))]
+    #[cfg_attr(target_os = "macos", allow(dead_code, reason = "the Mac hands nothing over"))]
     Elsewhere,
 }
 
 impl Playing {
     /// Starts playing the file at `path`. `quiet` plays it without a sound (the window
     /// on show for tests). `None` when it cannot be played.
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     pub fn start(path: &Path, quiet: bool) -> Option<Self> {
         let mut command = Command::new("afplay");
         if quiet {
@@ -39,25 +40,25 @@ impl Playing {
         Some(Self { inner: Inner::Process(child) })
     }
 
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     pub fn start(path: &Path, quiet: bool) -> Option<Self> {
         let Some((rate, samples)) = decode(path) else {
-            // Not a sound this program decodes: the player Windows has for it plays it.
-            return windows::open_elsewhere(path).then_some(Self { inner: Inner::Elsewhere });
+            // Not a sound this program decodes: the system's player for it plays it.
+            return device::open_elsewhere(path).then_some(Self { inner: Inner::Elsewhere });
         };
         if quiet {
             return Some(Self { inner: Inner::Elsewhere });
         }
-        let (stream, over) = windows::play(rate, samples)?;
+        let (stream, over) = device::play(rate, samples)?;
         Some(Self { inner: Inner::Device { _stream: stream, over } })
     }
 
     /// Whether the sound has come to its end.
     pub fn is_over(&mut self) -> bool {
         match &mut self.inner {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "macos")]
             Inner::Process(child) => !matches!(child.try_wait(), Ok(None)),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "macos"))]
             Inner::Device { over, .. } => over.load(std::sync::atomic::Ordering::Relaxed),
             Inner::Elsewhere => true,
         }
@@ -66,18 +67,18 @@ impl Playing {
 
 impl Drop for Playing {
     fn drop(&mut self) {
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
         if let Inner::Process(child) = &mut self.inner {
             let _ = child.kill();
             let _ = child.wait();
         }
-        // On Windows the stream stops when it is dropped.
+        // Off the Mac the stream stops when it is dropped.
     }
 }
 
 /// The samples of a sound file this program decodes, one channel: a voice note or another
 /// Ogg Opus file (at 48 kHz), or a 16-bit WAV (at its own rate). `None` for anything else.
-#[cfg_attr(not(windows), allow(dead_code, reason = "the Mac's afplay decodes; tested everywhere"))]
+#[cfg_attr(target_os = "macos", allow(dead_code, reason = "the Mac's afplay decodes; tested everywhere"))]
 pub fn decode(path: &Path) -> Option<(u32, Vec<i16>)> {
     let bytes = std::fs::read(path).ok()?;
     if zapspace_media::voice::is_ogg(&bytes) {
@@ -86,8 +87,8 @@ pub fn decode(path: &Path) -> Option<(u32, Vec<i16>)> {
     zapspace_media::voice::wav::samples(&bytes)
 }
 
-#[cfg(windows)]
-mod windows {
+#[cfg(not(target_os = "macos"))]
+mod device {
     use std::path::Path;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -166,8 +167,16 @@ mod windows {
         }
     }
 
+    /// Hands the file to the program Linux opens it with. A sound file carries nothing
+    /// that runs, unlike a document, so it is opened, not only shown.
+    #[cfg(target_os = "linux")]
+    pub fn open_elsewhere(path: &Path) -> bool {
+        crate::xdg::open_elsewhere(path)
+    }
+
     /// Hands the file to the program Windows opens it with. A sound file carries nothing
     /// that runs, unlike a document, so it is opened, not only shown.
+    #[cfg(windows)]
     pub fn open_elsewhere(path: &Path) -> bool {
         use std::os::windows::process::CommandExt as _;
         std::process::Command::new("explorer.exe")
