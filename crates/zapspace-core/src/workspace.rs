@@ -211,6 +211,9 @@ impl Workspace {
             if timeout(patience, running.task).await.is_err() {
                 warn!(account = ?id, "account task did not finish in time");
             }
+            // Every copy of the handle (the window keeps some) shares the archive, and
+            // Windows refuses to delete a folder with an open file in it.
+            running.handle.archive().release();
         }
 
         lock(&self.inner.state).registry.remove(id)?;

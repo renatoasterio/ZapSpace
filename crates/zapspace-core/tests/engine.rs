@@ -1030,12 +1030,12 @@ async fn the_outbox_is_swept_when_an_account_starts() {
     let old_scratch = outbox.join(".work-velha");
     std::fs::create_dir(&old_scratch).unwrap();
     std::fs::write(old_scratch.join("converted.jpg"), b"x").unwrap();
-    File::open(&old_scratch).unwrap().set_modified(SystemTime::now() - Duration::from_secs(3600)).unwrap();
+    folder_handle(&old_scratch).set_modified(SystemTime::now() - Duration::from_secs(3600)).unwrap();
     let live_scratch = outbox.join(".work-agora");
     std::fs::create_dir(&live_scratch).unwrap();
     let strangers = outbox.join("pasta-de-outro");
     std::fs::create_dir(&strangers).unwrap();
-    File::open(&strangers).unwrap().set_modified(SystemTime::now() - Duration::from_secs(3600)).unwrap();
+    folder_handle(&strangers).set_modified(SystemTime::now() - Duration::from_secs(3600)).unwrap();
     // What the archive refers to, in each state it can be in.
     let waiting = prepared(&account, "esperando.jpg", b"x");
     let failed_long_ago = prepared(&account, "falhou-faz-tempo.jpg", b"x");
@@ -1833,4 +1833,18 @@ async fn a_message_is_sent_on_to_other_chats_and_not_while_away() {
     account.forward(&alice, &first, std::slice::from_ref(&bob));
     wait_for(&mut h.events, |event| matches!(event, Event::ForwardRefused { .. }).then_some(())).await;
     assert_eq!(server.forwarded().len(), 3);
+}
+
+/// A folder opened so that its dates can be changed. Windows opens a folder only with
+/// `FILE_FLAG_BACKUP_SEMANTICS`, and changes its dates only with `FILE_WRITE_ATTRIBUTES`.
+fn folder_handle(path: &Path) -> File {
+    let mut options = File::options();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        options.access_mode(0x0100).custom_flags(0x0200_0000);
+    }
+    #[cfg(not(windows))]
+    options.read(true);
+    options.open(path).unwrap()
 }

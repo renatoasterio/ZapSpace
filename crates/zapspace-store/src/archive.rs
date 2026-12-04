@@ -1376,6 +1376,20 @@ impl Archive {
         })
     }
 
+    /// Lets go of the file for good: both connections are swapped for empty ones in
+    /// memory, so every later call fails instead of touching the disk. Windows does not
+    /// delete a file that is still open, and the window may still hold this archive
+    /// when its account is removed, so the account's folder can only go after this.
+    pub fn release(&self) {
+        // The reader first: the writer, closing last, folds the WAL back into the file.
+        for slot in [&self.reader, &self.writer] {
+            if let Ok(empty) = Connection::open_in_memory() {
+                let open = std::mem::replace(&mut *slot.lock().unwrap_or_else(PoisonError::into_inner), empty);
+                drop(open);
+            }
+        }
+    }
+
     fn write(&self) -> MutexGuard<'_, Connection> {
         // A panic while holding the lock rolls the transaction back when it
         // unwinds, so the connection is still consistent.
@@ -1632,6 +1646,18 @@ mod tests {
         let page = reopened.page(&Jid::new(ALICE), None, 10).unwrap();
         assert_eq!(page.messages.len(), 1);
         assert_eq!(page.messages[0].message.text.as_deref(), Some(secret));
+    }
+
+    #[test]
+    fn a_released_archive_lets_its_folder_go_and_refuses_what_comes_after() {
+        let (dir, archive) = open_temp();
+        archive.ingest(Origin::Live, &[text(ALICE, "M1", 100, false, "Oi")]).unwrap();
+        archive.release();
+        archive.release();
+        // On Windows this is what failed while the archive was still open.
+        fs::remove_dir_all(dir.path()).unwrap();
+        assert!(archive.page(&Jid::new(ALICE), None, 10).is_err());
+        assert!(archive.ingest(Origin::Live, &[text(ALICE, "M2", 200, false, "Tchau")]).is_err());
     }
 
     #[cfg(unix)]
