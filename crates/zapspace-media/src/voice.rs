@@ -10,13 +10,16 @@
 use std::fs;
 use std::io::Write;
 use std::path::Path;
+#[cfg(not(windows))]
 use std::time::Duration;
 
 use zapspace_model::{MediaInfo, MessageKind, OutgoingMedia};
 
 use crate::error::MediaError;
 use crate::outbox::{self, Fresh};
-use crate::tools::{self, Cancel};
+#[cfg(not(windows))]
+use crate::tools;
+use crate::tools::Cancel;
 
 /// The longest voice note: a quarter of an hour.
 pub const MAX_MS: u32 = 15 * 60 * 1000;
@@ -27,9 +30,14 @@ pub const LEVELS: usize = 64;
 pub const MIME: &str = "audio/ogg; codecs=opus";
 
 /// Speech needs little: this is about 4 KiB a second.
+#[cfg(not(windows))]
 const BITRATE: &str = "32000";
+#[cfg(windows)]
+const BITRATE: i32 = 32_000;
 /// The rate of the samples the waveform is measured on.
+#[cfg(not(windows))]
 const MEASURE_RATE: &str = "LEI16@8000";
+#[cfg(not(windows))]
 const CONVERSION_LIMIT: Duration = Duration::from_secs(5 * 60);
 /// The biggest WAV that can still be shorter than [`MIN_MS`]: 300 ms of 48 kHz stereo
 /// in 32-bit samples is 113 KiB.
@@ -53,7 +61,49 @@ pub fn prepare(source: &Path, outbox: &Path, cancel: &Cancel) -> Result<Outgoing
     {
         return Err(MediaError::Unsupported("the recording is too short"));
     }
+    convert(source, outbox, cancel)
+}
 
+/// Encodes the recording here, with libopus: Windows has no `afconvert`. A WAV (what the
+/// microphone records) is encoded; an Ogg Opus file already is a voice note, and is only
+/// read, for its length and waveform.
+#[cfg(windows)]
+fn convert(source: &Path, outbox: &Path, _cancel: &Cancel) -> Result<OutgoingMedia, MediaError> {
+    let file = fs::read(source)?;
+    let (samples, ogg) = if is_ogg(&file) {
+        let samples = crate::codec::decode(&file).ok_or(MediaError::Unsupported("the voice note could not be read"))?;
+        (samples, file)
+    } else {
+        let (rate, samples) =
+            wav::samples(&file).ok_or(MediaError::Unsupported("on Windows only WAV recordings become voice notes"))?;
+        let samples = crate::codec::resample(rate, &samples);
+        let ogg = crate::codec::encode(&samples, crate::codec::Purpose::Speech, BITRATE)
+            .ok_or(MediaError::Unsupported("the recording could not be encoded"))?;
+        (samples, ogg)
+    };
+    let duration_ms = crate::codec::duration_ms(&samples);
+    if duration_ms < MIN_MS {
+        return Err(MediaError::Unsupported("the recording is too short"));
+    }
+    if duration_ms > MAX_MS {
+        return Err(MediaError::Unsupported("a voice note is at most 15 minutes long"));
+    }
+    let (fresh, mut file) = Fresh::create(outbox, ".ogg")?;
+    file.write_all(&ogg)?;
+    file.flush()?;
+    let info = MediaInfo {
+        mime: MIME.into(),
+        size: ogg.len() as u64,
+        duration_ms,
+        waveform: Some(levels(&samples, LEVELS)),
+        ..MediaInfo::default()
+    };
+    Ok(OutgoingMedia { kind: MessageKind::Voice, caption: None, info, path: fresh.keep() })
+}
+
+/// Has the system's `afconvert` encode the recording to Opus, and measure it.
+#[cfg(not(windows))]
+fn convert(source: &Path, outbox: &Path, cancel: &Cancel) -> Result<OutgoingMedia, MediaError> {
     let work = outbox::scratch(outbox)?;
     let caf_path = work.path().join("voice.caf");
     let wav_path = work.path().join("levels.wav");
@@ -827,7 +877,7 @@ mod tests {
         wav::write(rate, &samples)
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     #[test]
     fn a_recording_becomes_an_ogg_voice_note_with_its_length_and_waveform() {
         let dir = tempfile::tempdir().unwrap();
@@ -856,6 +906,10 @@ mod tests {
         assert_eq!(last.1 - pre_skip, 3 * 48_000, "three seconds, to the sample");
         let packets: usize = pages[2..].iter().map(|page| page.3.len()).sum();
         assert!((150..=153).contains(&packets), "{packets} packets of 20 ms");
+        // libopus reads it back whole, whichever encoder made it: a note made on the Mac
+        // plays on Windows, and the other way round.
+        let back = crate::codec::decode(&file).expect("libopus decodes it");
+        assert_eq!(back.len(), 3 * 48_000);
     }
 
     #[cfg(target_os = "macos")]

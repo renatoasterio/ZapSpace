@@ -21,6 +21,7 @@ mod open;
 mod picker;
 mod record;
 mod sight;
+mod speaker;
 mod state;
 mod talk;
 mod theme;

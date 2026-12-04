@@ -82,6 +82,10 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 # `img` feature it does not pull a second configuration of `image` in.
 webp = { version = "0.3", default-features = false }
 
+# libopus, through the crate and at the version whatsapp-rust's voice calls already build.
+# Voice notes are encoded and decoded with it where the system has no `afconvert` (Windows).
+opus = "0.4"
+
 # The microphone, for voice notes. Only the window uses it; on the Mac it goes straight to
 # Core Audio. Nothing else in the build records sound.
 cpal = "0.16"

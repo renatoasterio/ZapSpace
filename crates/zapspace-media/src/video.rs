@@ -14,16 +14,21 @@ use zapspace_model::{MediaInfo, MessageKind, OutgoingMedia};
 use crate::error::MediaError;
 use crate::mp4;
 use crate::outbox::{self, Fresh};
+#[cfg(not(windows))]
 use crate::preview;
-use crate::tools::{self, Cancel};
+#[cfg(not(windows))]
+use crate::tools;
+use crate::tools::Cancel;
 
 /// The biggest video sent as a video. Bigger ones can still go as a document.
 pub const MAX_BYTES: u64 = 16 * 1024 * 1024;
 
 /// From the best picture to the smallest: the first that fits the limit wins.
+#[cfg(not(windows))]
 const PRESETS: [&str; 3] = ["Preset1280x720", "Preset960x540", "Preset640x480"];
 
 /// A conversion that runs longer than this is given up on.
+#[cfg(not(windows))]
 const CONVERSION_LIMIT: Duration = Duration::from_secs(20 * 60);
 
 pub fn prepare(source: &Path, outbox: &Path, cancel: &Cancel) -> Result<OutgoingMedia, MediaError> {
@@ -96,7 +101,50 @@ pub(crate) fn convert(source: &Path, outbox: &Path, cancel: &Cancel) -> Result<O
     convert_span(source, outbox, cancel, None)
 }
 
+/// Windows has nothing to convert a video with: an H.264 MP4 within the limit goes as it
+/// is, and anything else can still go as a document. Nor can it cut one into parts.
+#[cfg(windows)]
+fn convert_span(
+    source: &Path,
+    outbox: &Path,
+    _cancel: &Cancel,
+    span: Option<(Duration, Duration)>,
+) -> Result<OutgoingMedia, MediaError> {
+    let meta = fs::metadata(source)?;
+    if !meta.is_file() {
+        return Err(MediaError::Unsupported("only files can be sent, not folders"));
+    }
+    if meta.len() == 0 {
+        return Err(MediaError::Empty);
+    }
+    if span.is_some() {
+        return Err(MediaError::Unsupported("on Windows a long video cannot be cut into parts"));
+    }
+    let facts =
+        mp4::probe(source).map_err(|_| MediaError::Unsupported("on Windows only MP4 videos can be sent as video"))?;
+    if !mp4::is_h264(source) {
+        return Err(MediaError::Unsupported("on Windows only H.264 videos can be sent as video"));
+    }
+    let size = meta.len();
+    if size > MAX_BYTES {
+        return Err(MediaError::TooBig { size, limit: MAX_BYTES });
+    }
+    let fresh = Fresh::name(outbox, ".mp4")?;
+    fs::copy(source, fresh.path())?;
+    outbox::make_private(fresh.path())?;
+    let info = MediaInfo {
+        mime: "video/mp4".into(),
+        size,
+        width: facts.width,
+        height: facts.height,
+        duration_ms: facts.duration_ms,
+        ..MediaInfo::default()
+    };
+    Ok(OutgoingMedia { kind: MessageKind::Video, caption: None, info, path: fresh.keep() })
+}
+
 /// As [`convert`], of only a stretch of the movie: from where, and for how long.
+#[cfg(not(windows))]
 fn convert_span(
     source: &Path,
     outbox: &Path,
@@ -153,6 +201,27 @@ fn convert_span(
         ..MediaInfo::default()
     };
     Ok(OutgoingMedia { kind: MessageKind::Video, caption: None, info, path: fresh.keep() })
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    fn fixture(name: &str) -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name)
+    }
+
+    #[test]
+    fn an_h264_video_goes_as_it_is_and_a_long_one_cannot_be_cut() {
+        let outbox = tempfile::tempdir().unwrap();
+        let media = prepare(&fixture("tiny.mp4"), outbox.path(), &Cancel::new()).unwrap();
+        assert_eq!((media.kind, media.info.width, media.info.height), (MessageKind::Video, 160, 120));
+        assert_eq!(fs::read(&media.path).unwrap(), fs::read(fixture("tiny.mp4")).unwrap());
+        let whole = prepare_parts(&fixture("tiny.mp4"), outbox.path(), &Cancel::new(), STATUS_PART).unwrap();
+        assert_eq!(whole.len(), 1, "short enough for one status");
+        let cut = prepare_parts(&fixture("tiny.mp4"), outbox.path(), &Cancel::new(), Duration::from_millis(700));
+        assert!(matches!(cut, Err(MediaError::Unsupported(_))));
+    }
 }
 
 #[cfg(all(test, target_os = "macos"))]

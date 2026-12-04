@@ -124,6 +124,9 @@ fn system_size(path: &Path, cancel: &Cancel) -> Option<(u32, u32)> {
 }
 
 pub(crate) fn decode(path: &Path) -> Result<DynamicImage, MediaError> {
+    if let Some(image) = decode_webp(path)? {
+        return Ok(image);
+    }
     let file = File::open(path)?;
     let reader = ImageReader::new(BufReader::new(file)).with_guessed_format()?;
     let mut decoder = reader.into_decoder().map_err(picture)?;
@@ -131,6 +134,28 @@ pub(crate) fn decode(path: &Path) -> Result<DynamicImage, MediaError> {
     let mut image = DynamicImage::from_decoder(decoder).map_err(picture)?;
     image.apply_orientation(orientation);
     Ok(image)
+}
+
+/// A WebP picture, decoded by libwebp (built for stickers already): this program's own
+/// decoders read only PNG, JPEG and GIF, and Windows has no `sips` to ask. `None` when the
+/// file is not a WebP; an animated one gives its first frame.
+fn decode_webp(path: &Path) -> Result<Option<DynamicImage>, MediaError> {
+    use std::io::Read as _;
+    let mut head = [0u8; 12];
+    let mut file = File::open(path)?;
+    if file.read_exact(&mut head).is_err() || &head[..4] != b"RIFF" || &head[8..] != b"WEBP" {
+        return Ok(None);
+    }
+    let bytes = std::fs::read(path)?;
+    let unreadable = || MediaError::Picture("the WebP picture could not be decoded".into());
+    let decoded = webp::Decoder::new(&bytes).decode().ok_or_else(unreadable)?;
+    let (width, height, pixels) = (decoded.width(), decoded.height(), decoded.to_vec());
+    let image = if decoded.is_alpha() {
+        image::RgbaImage::from_raw(width, height, pixels).map(DynamicImage::ImageRgba8)
+    } else {
+        image::RgbImage::from_raw(width, height, pixels).map(DynamicImage::ImageRgb8)
+    };
+    image.map(Some).ok_or_else(unreadable)
 }
 
 /// Has the system convert the picture to a JPEG, shrinking it to `shrink_to`
@@ -488,6 +513,24 @@ mod tests {
         let plan = Plan { direct_pixels: 1_000, shrink_side: 2400 };
         let image = load_with(&source, dir.path(), &Cancel::new(), plan).unwrap();
         assert_eq!((image.width(), image.height()), (120, 80));
+    }
+
+    #[test]
+    fn a_webp_is_read_here_with_its_transparency() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut pixels = image::RgbaImage::from_pixel(64, 48, image::Rgba([200, 30, 30, 255]));
+        pixels.put_pixel(0, 0, image::Rgba([0, 0, 0, 0]));
+        let encoded = webp::Encoder::from_rgba(pixels.as_raw(), 64, 48).encode_lossless();
+        let path = dir.path().join("figura.webp");
+        std::fs::write(&path, &*encoded).unwrap();
+        let image = decode(&path).unwrap();
+        assert_eq!((image.width(), image.height()), (64, 48));
+        let rgba = image.to_rgba8();
+        assert_eq!(rgba.get_pixel(0, 0)[3], 0);
+        assert_eq!(rgba.get_pixel(10, 10), &image::Rgba([200, 30, 30, 255]));
+        let broken = dir.path().join("quebrada.webp");
+        std::fs::write(&broken, b"RIFF\0\0\0\0WEBPnothing").unwrap();
+        assert!(matches!(decode(&broken), Err(MediaError::Picture(_))));
     }
 
     #[test]

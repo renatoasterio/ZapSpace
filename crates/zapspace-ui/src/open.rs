@@ -6,17 +6,22 @@
 //! video or a document is shown by the system's Quick Look, and anything can be copied to the
 //! Downloads folder.
 //!
-//! Playing and Quick Look are done by the system's own tools (`afplay`, `qlmanage`), as child
-//! processes: no codec of ours, and no memory of ours either.
+//! On the Mac, playing and Quick Look are done by the system's own tools (`afplay`, `qlmanage`),
+//! as child processes: no codec of ours, and no memory of ours either. Windows has neither:
+//! see [`crate::speaker`] for sound, and [`show`] for documents.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+#[cfg(not(windows))]
+use std::process::Stdio;
+use std::process::{Child, Command};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui::ColorImage;
 use zapspace_model::{AccountId, FetchError, Jid, MediaPart, Message, MessageId, MessageKind};
+
+use crate::speaker::Playing;
 
 /// One file of one message.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -197,8 +202,9 @@ impl Opened {
                 Next::PrepareSound { key, path }
             }
             // A film plays inside the window, never in a program of the system: in the status
-            // it belongs to, or in the viewer.
-            Want::Look if is_film(&path) => {
+            // it belongs to, or in the viewer. Windows has no helper that plays one in the
+            // window: there the film player of the system has it (see `show`).
+            Want::Look if is_film(&path) && !cfg!(windows) => {
                 if key.chat == Jid::new(Jid::STATUS) {
                     self.story_reel = Some((key, path));
                 } else {
@@ -302,15 +308,18 @@ fn show(path: &Path) -> Option<Child> {
         .ok()
 }
 
-/// Windows has no Quick Look, and opening the file would run what it carries: it is
-/// shown selected in Explorer instead, and opening it is the user's own choice. Explorer
-/// hands the window to the one already running and goes, so nothing is kept to close.
+/// Windows has no Quick Look, and opening a document would run what it carries: it is
+/// shown selected in Explorer instead, and opening it is the user's own choice. A film
+/// carries nothing that runs, and is opened in the system's player. Explorer hands the
+/// window to the one already running and goes, so nothing is kept to close.
 #[cfg(windows)]
 fn show(path: &Path) -> Option<Child> {
     use std::os::windows::process::CommandExt as _;
     // Explorer reads `/select,` and the quoted path as one word, which Rust's own
     // quoting of arguments would not give it.
-    let spawned = Command::new("explorer.exe").raw_arg(format!("/select,\"{}\"", path.display())).spawn();
+    let what =
+        if is_film(path) { format!("\"{}\"", path.display()) } else { format!("/select,\"{}\"", path.display()) };
+    let spawned = Command::new("explorer.exe").raw_arg(what).spawn();
     if let Ok(mut child) = spawned {
         std::thread::spawn(move || {
             let _ = child.wait();
@@ -332,34 +341,26 @@ impl Drop for Opened {
     }
 }
 
-/// A sound that is playing, through the system's `afplay`.
+/// A sound that is playing (see [`crate::speaker`]).
 #[derive(Default)]
 struct Player {
-    playing: Option<(MediaKey, Child, Instant, Duration)>,
+    playing: Option<(MediaKey, Playing, Instant, Duration)>,
 }
 
 impl Player {
     fn play(&mut self, path: &Path, key: MediaKey, duration: Duration, quiet: bool) -> bool {
         self.stop();
-        let mut command = Command::new("afplay");
-        if quiet {
-            command.args(["-v", "0"]);
-        }
-        let child = command.arg(path).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
-        match child {
-            Ok(child) => {
-                self.playing = Some((key, child, Instant::now(), duration));
+        match Playing::start(path, quiet) {
+            Some(sound) => {
+                self.playing = Some((key, sound, Instant::now(), duration));
                 true
             }
-            Err(_) => false,
+            None => false,
         }
     }
 
     fn stop(&mut self) {
-        if let Some((_, mut child, ..)) = self.playing.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        self.playing = None;
     }
 
     fn is_playing(&self, key: &MediaKey) -> bool {
@@ -372,8 +373,8 @@ impl Player {
 
     /// Notices the end of the sound. Returns whether one is still playing.
     fn tick(&mut self) -> bool {
-        if let Some((_, child, ..)) = &mut self.playing
-            && !matches!(child.try_wait(), Ok(None))
+        if let Some((_, sound, ..)) = &mut self.playing
+            && sound.is_over()
         {
             self.playing = None;
         }
