@@ -6,23 +6,23 @@
 
 use std::fs;
 use std::path::Path;
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 use std::time::Duration;
 
 use zapspace_model::{MediaInfo, MessageKind, OutgoingMedia};
 
 use crate::error::MediaError;
 use crate::outbox::{self, Fresh};
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 use crate::tools;
 use crate::tools::Cancel;
 
 /// The biggest audio sent as audio. Bigger ones can still go as a document.
 pub const MAX_BYTES: u64 = 16 * 1024 * 1024;
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 const BITRATE: &str = "96000";
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 const CONVERSION_LIMIT: Duration = Duration::from_secs(10 * 60);
 
 pub fn prepare(source: &Path, outbox: &Path, cancel: &Cancel) -> Result<OutgoingMedia, MediaError> {
@@ -36,10 +36,10 @@ pub fn prepare(source: &Path, outbox: &Path, cancel: &Cancel) -> Result<Outgoing
     convert(source, outbox, cancel)
 }
 
-/// Windows has no converter: what every WhatsApp already plays (MP3, AAC in an `.m4a`,
+/// Windows and Linux have no converter of the system to ask: what every WhatsApp already plays (MP3, AAC in an `.m4a`,
 /// Opus in an `.ogg`) goes as it is, and a WAV is encoded to Opus here. Anything else
 /// can still go as a document.
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 fn convert(source: &Path, outbox: &Path, _cancel: &Cancel) -> Result<OutgoingMedia, MediaError> {
     let ending = source.extension().and_then(|ending| ending.to_str()).map(str::to_ascii_lowercase);
     let head = read_head(source)?;
@@ -49,7 +49,7 @@ fn convert(source: &Path, outbox: &Path, _cancel: &Cancel) -> Result<OutgoingMed
         ("audio/ogg; codecs=opus", None, crate::codec::duration_ms(&samples))
     } else if head.starts_with(b"RIFF") {
         let (rate, samples) = crate::voice::wav::samples(&fs::read(source)?)
-            .ok_or(MediaError::Unsupported("only plain 16-bit WAV can be converted on Windows"))?;
+            .ok_or(MediaError::Unsupported("only plain 16-bit WAV can be converted off the Mac"))?;
         let samples = crate::codec::resample(rate, &samples);
         let ogg = crate::codec::encode(&samples, crate::codec::Purpose::Music, 64_000)
             .ok_or(MediaError::Unsupported("the audio could not be encoded"))?;
@@ -58,7 +58,7 @@ fn convert(source: &Path, outbox: &Path, _cancel: &Cancel) -> Result<OutgoingMed
         match ending.as_deref() {
             Some("mp3") => ("audio/mpeg", None, mp3_duration_ms(source).unwrap_or(0)),
             Some("m4a" | "mp4" | "aac") => ("audio/mp4", None, crate::mp4::duration_ms(source).unwrap_or(0)),
-            _ => return Err(MediaError::Unsupported("on Windows this kind of audio can only go as a document")),
+            _ => return Err(MediaError::Unsupported("off the Mac this kind of audio can only go as a document")),
         }
     };
     let extension = if mime == "audio/mpeg" {
@@ -88,7 +88,7 @@ fn convert(source: &Path, outbox: &Path, _cancel: &Cancel) -> Result<OutgoingMed
 }
 
 /// The first bytes of a file, enough to tell what it is.
-#[cfg_attr(not(windows), allow(dead_code, reason = "Windows only; tested everywhere"))]
+#[cfg_attr(target_os = "macos", allow(dead_code, reason = "Windows and Linux only; tested everywhere"))]
 fn read_head(path: &Path) -> Result<Vec<u8>, MediaError> {
     use std::io::Read as _;
     let mut head = Vec::with_capacity(64);
@@ -98,7 +98,7 @@ fn read_head(path: &Path) -> Result<Vec<u8>, MediaError> {
 
 /// How long an MP3 plays, from the size of the file and the bitrate of its first frame.
 /// Right for the usual constant bitrate, near enough for a variable one.
-#[cfg_attr(not(windows), allow(dead_code, reason = "Windows only; tested everywhere"))]
+#[cfg_attr(target_os = "macos", allow(dead_code, reason = "Windows and Linux only; tested everywhere"))]
 fn mp3_duration_ms(path: &Path) -> Option<u32> {
     use std::io::Read as _;
     let mut start = Vec::with_capacity(16 * 1024);
@@ -131,7 +131,7 @@ fn mp3_duration_from(start: &[u8], size: u64) -> Option<u32> {
 }
 
 /// Has the system's `afconvert` make an AAC `.m4a` of it, and measures it.
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 fn convert(source: &Path, outbox: &Path, cancel: &Cancel) -> Result<OutgoingMedia, MediaError> {
     let fresh = Fresh::name(outbox, ".m4a")?;
     tools::run(
@@ -161,13 +161,13 @@ fn convert(source: &Path, outbox: &Path, cancel: &Cancel) -> Result<OutgoingMedi
 }
 
 /// How long the audio plays, asked of the system's `afinfo`.
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 fn duration_ms(path: &Path, cancel: &Cancel) -> Result<u32, MediaError> {
     let report = tools::capture("afinfo", &[path.as_os_str()], Duration::from_secs(30), cancel)?;
     parse_duration_ms(&report).ok_or(MediaError::Unsupported("the length of the audio is unknown"))
 }
 
-#[cfg_attr(windows, allow(dead_code, reason = "the Mac's `afinfo` report; tested everywhere"))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "the Mac's `afinfo` report; tested everywhere"))]
 fn parse_duration_ms(report: &str) -> Option<u32> {
     let line = report.lines().find_map(|line| line.trim().strip_prefix("estimated duration:"))?;
     let seconds: f64 = line.trim().trim_end_matches("sec").trim().parse().ok()?;
@@ -178,9 +178,9 @@ fn parse_duration_ms(report: &str) -> Option<u32> {
 mod tests {
     use super::*;
 
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     #[test]
-    fn on_windows_a_wav_is_encoded_and_an_mp3_goes_as_it_is() {
+    fn off_the_mac_a_wav_is_encoded_and_an_mp3_goes_as_it_is() {
         let (dir, outbox) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let wav = dir.path().join("musica.wav");
         let samples: Vec<i16> = (0..32_000).map(|i| ((f64::from(i) * 0.05).sin() * 9000.0) as i16).collect();

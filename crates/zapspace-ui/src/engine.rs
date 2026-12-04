@@ -174,7 +174,7 @@ async fn pump(workspace: Workspace, to_window: Sender<Msg>, wake: Wake) {
     }
 }
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 async fn open_real(data: Option<PathBuf>) -> Result<Workspace, Box<dyn Error>> {
     use zapspace_core::{SystemKeys, default_data_dir};
     use zapspace_wa::whatsapp::WhatsAppBackend;
@@ -185,9 +185,9 @@ async fn open_real(data: Option<PathBuf>) -> Result<Workspace, Box<dyn Error>> {
     Ok(workspace)
 }
 
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
 async fn open_real(_data: Option<PathBuf>) -> Result<Workspace, Box<dyn Error>> {
-    Err("o armazenamento de chaves do sistema só existe para macOS e Windows por enquanto".into())
+    Err("o armazenamento de chaves do sistema só existe para macOS, Windows e Linux por enquanto".into())
 }
 
 // ---------------------------------------------------------------------------

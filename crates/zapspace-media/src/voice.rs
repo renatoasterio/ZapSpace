@@ -10,14 +10,14 @@
 use std::fs;
 use std::io::Write;
 use std::path::Path;
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 use std::time::Duration;
 
 use zapspace_model::{MediaInfo, MessageKind, OutgoingMedia};
 
 use crate::error::MediaError;
 use crate::outbox::{self, Fresh};
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 use crate::tools;
 use crate::tools::Cancel;
 
@@ -30,14 +30,14 @@ pub const LEVELS: usize = 64;
 pub const MIME: &str = "audio/ogg; codecs=opus";
 
 /// Speech needs little: this is about 4 KiB a second.
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 const BITRATE: &str = "32000";
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 const BITRATE: i32 = 32_000;
 /// The rate of the samples the waveform is measured on.
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 const MEASURE_RATE: &str = "LEI16@8000";
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 const CONVERSION_LIMIT: Duration = Duration::from_secs(5 * 60);
 /// The biggest WAV that can still be shorter than [`MIN_MS`]: 300 ms of 48 kHz stereo
 /// in 32-bit samples is 113 KiB.
@@ -64,10 +64,10 @@ pub fn prepare(source: &Path, outbox: &Path, cancel: &Cancel) -> Result<Outgoing
     convert(source, outbox, cancel)
 }
 
-/// Encodes the recording here, with libopus: Windows has no `afconvert`. A WAV (what the
+/// Encodes the recording here, with libopus: Windows and Linux have no `afconvert`. A WAV (what the
 /// microphone records) is encoded; an Ogg Opus file already is a voice note, and is only
 /// read, for its length and waveform.
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 fn convert(source: &Path, outbox: &Path, _cancel: &Cancel) -> Result<OutgoingMedia, MediaError> {
     let file = fs::read(source)?;
     let (samples, ogg) = if is_ogg(&file) {
@@ -75,7 +75,7 @@ fn convert(source: &Path, outbox: &Path, _cancel: &Cancel) -> Result<OutgoingMed
         (samples, file)
     } else {
         let (rate, samples) =
-            wav::samples(&file).ok_or(MediaError::Unsupported("on Windows only WAV recordings become voice notes"))?;
+            wav::samples(&file).ok_or(MediaError::Unsupported("off the Mac only WAV recordings become voice notes"))?;
         let samples = crate::codec::resample(rate, &samples);
         let ogg = crate::codec::encode(&samples, crate::codec::Purpose::Speech, BITRATE)
             .ok_or(MediaError::Unsupported("the recording could not be encoded"))?;
@@ -102,7 +102,7 @@ fn convert(source: &Path, outbox: &Path, _cancel: &Cancel) -> Result<OutgoingMed
 }
 
 /// Has the system's `afconvert` encode the recording to Opus, and measure it.
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 fn convert(source: &Path, outbox: &Path, cancel: &Cancel) -> Result<OutgoingMedia, MediaError> {
     let work = outbox::scratch(outbox)?;
     let caf_path = work.path().join("voice.caf");
@@ -412,7 +412,7 @@ pub(crate) struct Opus<'a> {
 }
 
 /// Reading Opus out of Apple's Core Audio Format, as `afconvert` writes it.
-#[cfg_attr(windows, allow(dead_code, reason = "afconvert is the Mac's; tested everywhere"))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "afconvert is the Mac's; tested everywhere"))]
 mod caf {
     use super::Opus;
 
@@ -865,7 +865,7 @@ mod tests {
         assert_eq!(wav::samples(b"not a wav at all"), None);
     }
 
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
     fn tone(seconds: u32) -> Vec<u8> {
         let rate = 16_000u32;
         let samples: Vec<i16> = (0..rate * seconds)
@@ -878,7 +878,7 @@ mod tests {
         wav::write(rate, &samples)
     }
 
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
     #[test]
     fn a_recording_becomes_an_ogg_voice_note_with_its_length_and_waveform() {
         let dir = tempfile::tempdir().unwrap();
@@ -908,7 +908,7 @@ mod tests {
         let packets: usize = pages[2..].iter().map(|page| page.3.len()).sum();
         assert!((150..=153).contains(&packets), "{packets} packets of 20 ms");
         // libopus reads it back whole, whichever encoder made it: a note made on the Mac
-        // plays on Windows, and the other way round.
+        // plays on Windows and Linux, and the other way round.
         let back = crate::codec::decode(&file).expect("libopus decodes it");
         assert_eq!(back.len(), 3 * 48_000);
     }

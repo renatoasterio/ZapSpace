@@ -2,18 +2,20 @@
 //!
 //! On the Mac it is opened through `osascript`: macOS shows it, in the user's language,
 //! with Finder's sidebar, tags and Quick Look. On Windows it is the Explorer dialog,
-//! opened through PowerShell, which every Windows has. Either way the window needs no
+//! opened through PowerShell, which every Windows has. On Linux it is `zenity` (or
+//! `kdialog` on KDE), see [`crate::xdg`]. Either way the window needs no
 //! file dialog library of its own. It runs in a process of its own and takes as long as
 //! the user does, so call [`choose_files`] from a thread that can wait.
 
 use std::path::{Path, PathBuf};
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 use std::process::Command;
+#[cfg(not(target_os = "linux"))]
 use std::process::Stdio;
 
 /// Asks for files (as many as the user likes) and prints their paths, one per line.
 /// Closing the window with "Cancelar" prints nothing.
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 const SCRIPT: &[&str] = &[
     "tell me to activate",
     "try",
@@ -29,7 +31,7 @@ const SCRIPT: &[&str] = &[
 ];
 
 /// Asks for one audio file, the sound of a sticker.
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 const SOUND_SCRIPT: &[&str] = &[
     "tell me to activate",
     "try",
@@ -41,7 +43,7 @@ const SOUND_SCRIPT: &[&str] = &[
 ];
 
 /// Shows the window and waits for the user. An empty list means they changed their mind.
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 pub fn choose_files() -> Result<Vec<PathBuf>, String> {
     choose(SCRIPT)
 }
@@ -51,8 +53,13 @@ pub fn choose_files() -> Result<Vec<PathBuf>, String> {
     windows::choose(&windows::script("Escolha o que enviar", None, true))
 }
 
+#[cfg(target_os = "linux")]
+pub fn choose_files() -> Result<Vec<PathBuf>, String> {
+    crate::xdg::choose(&crate::xdg::Ask { title: "Escolha o que enviar", filter: None, many: true })
+}
+
 /// The same for one audio file. `None` means they changed their mind.
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 pub fn choose_sound() -> Result<Option<PathBuf>, String> {
     choose(SOUND_SCRIPT).map(|mut paths| paths.pop())
 }
@@ -63,7 +70,18 @@ pub fn choose_sound() -> Result<Option<PathBuf>, String> {
     windows::choose(&script).map(|mut paths| paths.pop())
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub fn choose_sound() -> Result<Option<PathBuf>, String> {
+    const SOUNDS: crate::xdg::Filter = crate::xdg::Filter {
+        name: "Áudio",
+        endings: &["mp3", "m4a", "aac", "wav", "ogg", "opus", "flac", "aif", "aiff"],
+    };
+    let ask =
+        crate::xdg::Ask { title: "Escolha o som da figurinha (até 30 segundos)", filter: Some(&SOUNDS), many: false };
+    crate::xdg::choose(&ask).map(|mut paths| paths.pop())
+}
+
+#[cfg(target_os = "macos")]
 fn choose(script: &[&str]) -> Result<Vec<PathBuf>, String> {
     let mut command = Command::new("osascript");
     for line in script {
@@ -81,6 +99,7 @@ fn choose(script: &[&str]) -> Result<Vec<PathBuf>, String> {
 }
 
 /// The paths in what the script printed. Anything that is not an absolute path is left out.
+#[cfg_attr(target_os = "linux", allow(dead_code, reason = "the Mac's and Windows'; tested everywhere"))]
 fn parse(output: &str) -> Vec<PathBuf> {
     output.lines().map(str::trim_end).filter(|line| Path::new(line).is_absolute()).map(PathBuf::from).collect()
 }

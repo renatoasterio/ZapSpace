@@ -15,7 +15,9 @@ zeroize.workspace = true
 
 # SQLCipher's crypto. On macOS it is Apple's CommonCrypto; Windows has nothing it can
 # use, so OpenSSL is compiled in from source (static: no DLL to ship beside the program).
-[target.'cfg(windows)'.dependencies]
+# Linux does the same, so the program does not depend on the OpenSSL version of the
+# distribution it lands on.
+[target.'cfg(not(target_os = "macos"))'.dependencies]
 libsqlite3-sys = { workspace = true, features = ["bundled-sqlcipher-vendored-openssl"] }
 
 [dev-dependencies]

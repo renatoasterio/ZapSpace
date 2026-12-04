@@ -1,5 +1,6 @@
 //! The typeface: the system's own, in four weights. San Francisco on macOS; on
-//! Windows 11 Segoe UI Variable, which has the same kind of weight axis.
+//! Windows 11 Segoe UI Variable, which has the same kind of weight axis; on Linux
+//! Ubuntu Sans (Ubuntu 24.04 and later) or else GNOME's Cantarell, both variable too.
 //!
 //! The file is memory-mapped by `fontique` (the crate egui's own font provider
 //! uses), so the 7.8 MB variable font costs address space, not memory: only the
@@ -20,13 +21,27 @@ use eframe::egui::{Context, FontData, FontDefinitions, FontFamily, FontId, FontT
 use fontique::{SourceCache, SourceCacheOptions, SourceId, SourceInfo, SourceKind};
 
 /// The system font on macOS 11 and later: San Francisco, with its weight axis.
-#[cfg(not(windows))]
-const SYSTEM_FONT: &str = "/System/Library/Fonts/SFNS.ttf";
+#[cfg(target_os = "macos")]
+const SYSTEM_FONTS: &[&str] = &["/System/Library/Fonts/SFNS.ttf"];
 
 /// The system font on Windows 11: Segoe UI Variable, with its weight axis. Windows 10
 /// has no variable Segoe, so it gets egui's own fonts.
 #[cfg(windows)]
-const SYSTEM_FONT: &str = r"C:\Windows\Fonts\SegUIVar.ttf";
+const SYSTEM_FONTS: &[&str] = &[r"C:\Windows\Fonts\SegUIVar.ttf"];
+
+/// Linux: the first of these the machine has. Ubuntu Sans is Ubuntu's own font since
+/// 24.04; Cantarell is GNOME's. Both have a weight axis. Without either, egui's fonts.
+#[cfg(not(any(target_os = "macos", windows)))]
+const SYSTEM_FONTS: &[&str] = &[
+    "/usr/share/fonts/truetype/ubuntu/UbuntuSans[wdth,wght].ttf",
+    "/usr/share/fonts/opentype/cantarell/Cantarell-VF.otf",
+    "/usr/share/fonts/cantarell/Cantarell-VF.otf",
+];
+
+/// The system font file this machine has, if any.
+fn system_font() -> Option<&'static str> {
+    SYSTEM_FONTS.iter().copied().find(|path| Path::new(path).is_file())
+}
 
 /// Shared bytes of a font file, as epaint wants them.
 type Bytes = Arc<dyn AsRef<[u8]> + Send + Sync>;
@@ -64,7 +79,7 @@ pub fn bold(size: f32) -> FontId {
 /// Maps the system font into memory. `None` when the file is not there.
 fn map_system_font() -> Option<Bytes> {
     let mut cache = SourceCache::new(SourceCacheOptions::default());
-    let source = SourceInfo::new(SourceId::new(), SourceKind::Path(Arc::from(Path::new(SYSTEM_FONT))));
+    let source = SourceInfo::new(SourceId::new(), SourceKind::Path(Arc::from(Path::new(system_font()?))));
     let (bytes, _id) = cache.get(&source)?.into_raw_parts();
     Some(bytes)
 }
@@ -95,7 +110,7 @@ fn definitions(bytes: &Bytes) -> FontDefinitions {
 pub fn install(ctx: &Context) {
     match map_system_font() {
         Some(bytes) => ctx.set_fonts(definitions(&bytes)),
-        None => tracing::warn!("{SYSTEM_FONT} not found: using egui's own fonts"),
+        None => tracing::warn!("none of {SYSTEM_FONTS:?} was found: using egui's own fonts"),
     }
 }
 
@@ -124,7 +139,7 @@ mod tests {
 
     #[test]
     fn the_system_font_has_the_weights_we_ask_of_it() {
-        if !Path::new(SYSTEM_FONT).exists() {
+        if system_font().is_none() {
             return; // Not a system that has it: the window falls back to egui's fonts.
         }
         let bytes = map_system_font().expect("the file exists, so it maps");
