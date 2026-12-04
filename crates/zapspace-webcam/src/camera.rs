@@ -1,4 +1,5 @@
-//! Where the pictures come from: the webcam (Video4Linux2), or pictures made up with
+//! Where the pictures come from: the webcam (Video4Linux2 on Linux, Media Foundation on
+//! Windows), or pictures made up with
 //! `--pretend`. Either way one thread takes them, at most thirty a second, and hands each
 //! to [`crate::take`]; it opens the camera when told to and lets it go when told to
 //! close (its light goes out).
@@ -15,7 +16,7 @@ pub enum Order {
 }
 
 /// The shortest time between two pictures: thirty a second at most.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "Linux cameras"))]
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code, reason = "Linux and Windows cameras"))]
 const EVERY: Duration = Duration::from_nanos(1_000_000_000 / 30 - 6_000_000);
 
 /// The width and height asked of the camera. It may give another size.
@@ -24,7 +25,7 @@ const HIGH: u32 = 480;
 
 /// Why the camera gives nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "Linux cameras"))]
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code, reason = "Linux and Windows cameras"))]
 pub enum Trouble {
     /// The system does not let this user open it.
     Denied,
@@ -74,7 +75,7 @@ pub fn run(pretend: bool, orders: &Receiver<Order>, mut take: impl FnMut(Planar,
 
 /// Whether the window said anything: `Some(true)` to go on, `Some(false)` to close,
 /// `None` when it went away.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "Linux only"))]
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code, reason = "Linux and Windows only"))]
 fn heard(orders: &Receiver<Order>) -> Option<bool> {
     loop {
         match orders.try_recv() {
@@ -237,7 +238,176 @@ mod webcam {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+mod webcam {
+    use std::sync::mpsc::Receiver;
+    use std::time::Instant;
+
+    use nokhwa::utils::{ApiBackend, CameraFormat, CameraIndex, FrameFormat, RequestedFormat, RequestedFormatType};
+    use nokhwa::{Camera, NokhwaError};
+
+    use super::{EVERY, HIGH, Order, Trouble, WIDE, heard};
+    use crate::pixels::{self, Planar};
+
+    pub enum Stopped {
+        /// The window closed the camera.
+        Closed,
+        /// The window went away.
+        Gone,
+    }
+
+    /// The shapes this helper reads, the plainest first: NV12 is what most webcams give
+    /// Windows, then packed YUYV, then Motion JPEG.
+    const READS: [FrameFormat; 3] = [FrameFormat::NV12, FrameFormat::YUYV, FrameFormat::MJPEG];
+
+    /// Pictures that fail one after another before the camera is taken to be gone.
+    const FAILURES: u32 = 30;
+
+    /// E_ACCESSDENIED, which Media Foundation answers when the privacy settings of
+    /// Windows keep desktop apps off the camera. The words around it are in the
+    /// language of the system; the number is not.
+    fn trouble_of(error: &NokhwaError) -> Trouble {
+        if error.to_string().contains("80070005") { Trouble::Denied } else { Trouble::NoCamera }
+    }
+
+    /// The format to ask for among those the camera offers: the size nearest 640 by 480,
+    /// then the rate nearest thirty a second, then the plainest shape.
+    pub(super) fn best(formats: &[CameraFormat]) -> Option<CameraFormat> {
+        formats
+            .iter()
+            .filter(|format| READS.contains(&format.format()) && format.frame_rate() >= 10)
+            .min_by_key(|format| {
+                let size = format.resolution();
+                let far = size.width().abs_diff(WIDE) + size.height().abs_diff(HIGH);
+                let shape = READS.iter().position(|read| *read == format.format()).unwrap_or(READS.len());
+                (far, format.frame_rate().abs_diff(30), shape)
+            })
+            .copied()
+    }
+
+    /// Opens one camera in the best format it has and starts its pictures.
+    fn open(index: CameraIndex) -> Result<Camera, Trouble> {
+        let any = RequestedFormat::with_formats(RequestedFormatType::None, &READS);
+        let mut camera =
+            Camera::with_backend(index, any, ApiBackend::MediaFoundation).map_err(|error| trouble_of(&error))?;
+        if let Ok(formats) = camera.compatible_camera_formats()
+            && let Some(format) = best(&formats)
+            && format != camera.camera_format()
+        {
+            // The first readable format it offered stays when this one is refused.
+            let _ = camera.set_camera_format(format);
+        }
+        camera.open_stream().map_err(|error| trouble_of(&error))?;
+        Ok(camera)
+    }
+
+    /// The first camera of the machine that opens, in the order Windows lists them (the
+    /// built-in one usually first).
+    fn find() -> Result<Camera, Trouble> {
+        let cameras = nokhwa::query(ApiBackend::MediaFoundation).map_err(|error| trouble_of(&error))?;
+        let mut trouble = Trouble::NoCamera;
+        for info in cameras {
+            match open(info.index().clone()) {
+                Ok(camera) => return Ok(camera),
+                Err(why) => {
+                    if why == Trouble::Denied {
+                        trouble = Trouble::Denied;
+                    }
+                }
+            }
+        }
+        Err(trouble)
+    }
+
+    /// Opens the camera and hands its pictures over until the window closes it or goes.
+    /// The camera is let go (its light goes out) when this returns.
+    pub fn capture(orders: &Receiver<Order>, take: &mut impl FnMut(Planar, Instant)) -> Result<Stopped, Trouble> {
+        let mut camera = find()?;
+        let mut last: Option<Instant> = None;
+        let mut failures = 0;
+        loop {
+            match heard(orders) {
+                Some(true) => {}
+                Some(false) => return Ok(Stopped::Closed),
+                None => return Ok(Stopped::Gone),
+            }
+            // Waits for the camera's next picture.
+            let frame = match camera.frame() {
+                Ok(frame) => frame,
+                Err(error) => {
+                    failures += 1;
+                    if failures >= FAILURES {
+                        // Unplugged, or taken by another app.
+                        return Err(trouble_of(&error));
+                    }
+                    continue;
+                }
+            };
+            failures = 0;
+            let at = Instant::now();
+            if last.is_some_and(|last| at.duration_since(last) < EVERY) {
+                continue;
+            }
+            let size = frame.resolution();
+            let (width, height) = (size.width() as usize, size.height() as usize);
+            let data = frame.buffer();
+            let picture = match frame.source_frame_format() {
+                FrameFormat::NV12 if height > 0 => {
+                    pixels::from_nv12(data, width, height, (data.len() / (height + height / 2)).max(width))
+                }
+                FrameFormat::YUYV if height > 0 => {
+                    pixels::from_yuyv(data, width, height, (data.len() / height).max(width * 2))
+                }
+                FrameFormat::MJPEG => from_jpeg(data),
+                _ => None,
+            };
+            if let Some(picture) = picture {
+                last = Some(at);
+                take(picture, at);
+            }
+        }
+    }
+
+    /// One picture of a camera that only gives Motion JPEG.
+    fn from_jpeg(data: &[u8]) -> Option<Planar> {
+        let picture = image::load_from_memory_with_format(data, image::ImageFormat::Jpeg).ok()?.into_rgb8();
+        let (width, height) = (picture.width() as usize, picture.height() as usize);
+        pixels::from_rgb(picture.as_raw(), width, height)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use nokhwa::utils::Resolution;
+
+        use super::*;
+
+        #[test]
+        fn the_format_asked_for_is_near_vga_at_thirty_in_a_shape_this_reads() {
+            let format = |w, h, shape, rate| CameraFormat::new(Resolution::new(w, h), shape, rate);
+            let offered = [
+                format(1920, 1080, FrameFormat::NV12, 30),
+                format(640, 480, FrameFormat::MJPEG, 30),
+                format(640, 480, FrameFormat::YUYV, 30),
+                format(640, 480, FrameFormat::YUYV, 15),
+                format(640, 480, FrameFormat::RAWBGR, 30),
+                format(320, 240, FrameFormat::NV12, 30),
+            ];
+            assert_eq!(best(&offered), Some(format(640, 480, FrameFormat::YUYV, 30)));
+            assert_eq!(best(&offered[..1]), Some(offered[0]), "a big picture is better than none");
+            assert_eq!(best(&[format(640, 480, FrameFormat::RAWBGR, 30)]), None);
+        }
+
+        #[test]
+        fn the_privacy_setting_is_told_apart_from_a_missing_camera() {
+            let denied = NokhwaError::OpenDeviceError("0".into(), "Acesso negado. (0x80070005)".into());
+            assert_eq!(trouble_of(&denied), Trouble::Denied);
+            let missing = NokhwaError::OpenDeviceError("0".into(), "No device".into());
+            assert_eq!(trouble_of(&missing), Trouble::NoCamera);
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 mod webcam {
     use std::sync::mpsc::Receiver;
     use std::time::Instant;
@@ -245,13 +415,13 @@ mod webcam {
     use super::{Order, Trouble};
     use crate::pixels::Planar;
 
-    #[allow(dead_code, reason = "Linux cameras")]
+    #[allow(dead_code, reason = "Linux and Windows cameras")]
     pub enum Stopped {
         Closed,
         Gone,
     }
 
-    /// This helper reads cameras on Linux only: the Mac has its own helper.
+    /// This helper reads cameras on Linux and Windows only: the Mac has its own helper.
     pub fn capture(_orders: &Receiver<Order>, _take: &mut impl FnMut(Planar, Instant)) -> Result<Stopped, Trouble> {
         Err(Trouble::NoCamera)
     }
