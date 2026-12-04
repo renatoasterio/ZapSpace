@@ -31,6 +31,9 @@ const BITRATE: &str = "32000";
 /// The rate of the samples the waveform is measured on.
 const MEASURE_RATE: &str = "LEI16@8000";
 const CONVERSION_LIMIT: Duration = Duration::from_secs(5 * 60);
+/// The biggest WAV that can still be shorter than [`MIN_MS`]: 300 ms of 48 kHz stereo
+/// in 32-bit samples is 113 KiB.
+const SLIP_BYTES_MOST: u64 = 128 * 1024;
 
 /// Makes a voice note of a recording (a WAV from the microphone, or any audio the
 /// system reads) and puts it in `outbox`. The recording itself is left alone.
@@ -41,6 +44,14 @@ pub fn prepare(source: &Path, outbox: &Path, cancel: &Cancel) -> Result<Outgoing
     }
     if meta.len() == 0 {
         return Err(MediaError::Empty);
+    }
+    // A slip of the finger is a tiny WAV from the microphone: refused before anything is
+    // converted. A WAV short enough to be one is small, so reading it whole costs nothing.
+    if meta.len() <= SLIP_BYTES_MOST
+        && let Some((rate, samples)) = wav::samples(&fs::read(source)?)
+        && (samples.len() as u64 * 1000 / u64::from(rate.max(1))) < u64::from(MIN_MS)
+    {
+        return Err(MediaError::Unsupported("the recording is too short"));
     }
 
     let work = outbox::scratch(outbox)?;
