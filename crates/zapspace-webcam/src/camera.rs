@@ -295,7 +295,8 @@ mod webcam {
             && format != camera.camera_format()
         {
             // The first readable format it offered stays when this one is refused.
-            let _ = camera.set_camera_format(format);
+            let _ =
+                camera.set_camera_requset(RequestedFormat::with_formats(RequestedFormatType::Exact(format), &READS));
         }
         camera.open_stream().map_err(|error| trouble_of(&error))?;
         Ok(camera)
