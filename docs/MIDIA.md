@@ -1,0 +1,252 @@
+# Mídia no ZapSpace: fotos, vídeos, áudios, documentos, figurinhas
+
+Este documento registra como os anexos funcionam, o que cada escolha custa e **o que ainda não foi validado com um WhatsApp de verdade**. Ele é independente de `ARQUITETURA.md` de propósito: descreve o motor, as ferramentas de mídia e o que a janela faz com anexos (seção 8).
+
+## 1. Situação
+
+| Parte | Estado |
+| --- | --- |
+| Enviar foto, vídeo, áudio e documento (motor, arquivo criptografado, fila de saída, WhatsApp real) | feito e testado com o WhatsApp de mentira; **não testado ainda com um celular de verdade** |
+| Preparar o arquivo (reduzir foto, converter vídeo e áudio, miniatura, medidas) | feito (`zapspace-media`) |
+| Comando `zapspace send-file` para testar com um número real antes de a janela existir | feito |
+| Na janela: anexos na conversa (foto, vídeo, áudio, documento, com os estados enviando, enviada e não enviada), botão de anexar, arrastar e soltar, colar imagem, painel de envio com prévia e legenda | feito; conferido por capturas de tela no modo de demonstração (seção 8) |
+| Editor de imagem antes de enviar: cortar, girar, espelhar, desenhar, marca-texto, setas, linhas, formas, texto, borrar, desfazer e refazer | feito (`zapspace-editor` e a tela na janela); conferido no modo de demonstração (seção 8) |
+| Figurinhas: criar, biblioteca, enviar, animadas prontas, com som | feito no motor, na linha de comando e na janela (seção 9); **o som não foi validado num celular** |
+| Nota de voz: gravar no microfone e enviar com a forma de onda | feito no motor, na linha de comando e na janela (seção 10); **o microfone de verdade e o WhatsApp de verdade não foram testados** |
+| Abrir o que está na conversa: foto e figurinha nítidas, áudio e nota de voz tocando, vídeo e documento na Visualização Rápida, salvar em Downloads | feito no motor e na janela (seção 11); conferido no modo de demonstração; **o download de um WhatsApp de verdade não foi testado** |
+| Tentar de novo e descartar o que não foi enviado; ouvir a nota de voz antes de enviar | feito (seções 8 e 10) |
+| Progresso do envio em porcentagem e cancelar um envio que já começou | feito no motor e na janela (seção 8); testado contra o WhatsApp de mentira |
+| GIF animado enviado como vídeo em loop | feito (`zapspace-media`, seção 3); **não validado num celular** |
+| Nome do documento na busca | feito (arquivo, versão 3 do esquema) |
+
+## 2. O caminho de um anexo
+
+```
+arquivo do usuário ──► zapspace-media::prepare ──► pasta "outbox" da conta ──► AccountHandle::send_media
+ (só é lido)             reduz, converte,            nome aleatório,                 grava como "pendente"
+                         tira metadados,             pasta só do usuário             no arquivo criptografado
+                         gera a miniatura                                            (linha em `media`)
+                                                                                          │
+   Event::Accepted ◄── backend: criptografa, envia o arquivo (retoma se cair) ◄───────────┘
+        │
+        └─► marca "enviada", guarda o registro do backend (`raw`, com as chaves para baixar de novo)
+            e APAGA o arquivo preparado
+```
+
+Pontos que importam:
+
+- **A janela nunca espera a rede.** `send_media` devolve o identificador na hora. A mensagem aparece como pendente antes de qualquer byte subir, igual a um texto.
+- **A fila de saída é o próprio arquivo.** Texto e anexo pendentes ficam no arquivo criptografado e saem **na ordem em que foram escritos** quando a conta fica online, inclusive depois de um travamento do aplicativo. Empate no mesmo milissegundo se resolve pela ordem de gravação.
+- **Quem apaga o quê.** O motor só apaga arquivos que estão **diretamente dentro da pasta `outbox` da conta**. Se alguém passar o caminho de um arquivo do usuário (a foto original, por exemplo), ele é só lido. Há teste para isso.
+- **Falhou?** A mensagem fica "falhou" e o arquivo preparado é guardado por **7 dias**, para dar para tentar de novo sem preparar tudo outra vez. Depois disso é apagado na próxima vez que a conta inicia.
+- **Esperou demais?** Um anexo (ou texto) que ficou mais de 10 minutos na fila sem conseguir sair é marcado como falho em vez de ser enviado atrasado, quando ninguém mais espera por ele.
+- **Arquivo sumiu?** Se o arquivo preparado foi apagado por fora, a mensagem falha na hora, sem incomodar o WhatsApp.
+- **Faxina ao iniciar.** Ao iniciar uma conta, o motor apaga: arquivos de mensagens que o servidor já tem (uma queda entre "aceitou" e "limpou" deixaria um para trás), de falhas com mais de 7 dias, sobras que nenhuma mensagem referencia (com mais de 10 minutos) e pastas de trabalho (`.work-…`) esquecidas.
+
+## 3. O que cada tipo vira
+
+| Tipo | O que sai | Limite | Observações |
+| --- | --- | --- | --- |
+| Foto (JPEG, PNG, HEIC, WebP, TIFF…) | JPEG de até **1600 px** no lado maior, qualidade 80, na posição certa | sem limite prático | Nunca aumenta uma foto pequena. PNG com transparência fica sobre fundo branco. **Todos os metadados somem** (lugar, aparelho, data), porque o arquivo é recodificado |
+| Vídeo (MP4, MOV, M4V, 3GP) | H.264 + AAC em MP4, no melhor de 720p, 540p ou 480p que caiba em **16 MiB** | 16 MiB | Sempre convertido pelo `avconvert` do macOS (codificador de hardware, rápido); o `avconvert` também tira a localização. Passando de 16 MiB mesmo em 480p, o usuário pode mandar como documento |
+| Áudio (M4A, MP3, WAV, AIFF, FLAC, CAF, AAC) | AAC em `.m4a` a 96 kbps | 16 MiB | Vai como arquivo de áudio, **não** como nota de voz (para isso, o microfone da janela ou `--voice`; seção 10) |
+| Documento (qualquer outro arquivo) | o arquivo como está, com o nome original | 100 MiB | PDF e documentos do Office ganham a primeira página como prévia, se o macOS conseguir desenhá-la. Hoje o limite fica modesto até ser testado; o WhatsApp aceita mais |
+
+Escolhas por trás da tabela:
+
+- **GIF animado vira vídeo em loop**, como no WhatsApp: os quadros são lidos um a um (biblioteca `gif`, aprovada pelo dono do projeto em 2026-12-03), achatados sobre branco, gravados num QuickTime de quadros JPEG montado por nós e convertidos para MP4 pelo `avconvert` do macOS. A mensagem sai marcada como GIF (toca sozinha, em loop, sem som) e a conversa mostra o selo "GIF". Um GIF de um quadro só vai como foto. Não validado num celular.
+- **WebM, MKV e AVI também vão como documento**, porque o `avconvert` não os lê. Quem tiver `ffmpeg` pode converter antes.
+- **A miniatura tem 192 px** no lado maior (JPEG de poucos KB: 6 KB numa foto de teste). Ela é a prévia que o outro lado mostra enquanto baixa, e é o que a nossa conversa mostra até você clicar no anexo (seção 11).
+
+## 4. Privacidade
+
+O princípio do projeto é "nada em claro no disco". Um anexo a enviar precisa existir em arquivo por um tempo, então o desenho reduz isso ao mínimo:
+
+- A pasta `outbox` é só do usuário (permissão 0700), e cada arquivo tem **nome aleatório**: o nome da foto original não vai para o disco duas vezes. O nome de um documento fica só dentro do arquivo criptografado (`media.file_name`).
+- O arquivo é apagado assim que o servidor aceita. Os de falhas somem em 7 dias.
+- Documentos são colocados na pasta por **link físico** (o mesmo dado sob outro nome, sem copiar bytes, o que importa para arquivos grandes) e, se isso não for possível, por cópia. Apagar o link nunca apaga o original.
+- Para subir, o arquivo é criptografado como o WhatsApp exige. Até 4 MiB isso é feito na memória; acima disso, num arquivo temporário `.enc` na mesma pasta, que some quando o envio termina.
+- Miniaturas, medidas e legendas ficam no arquivo criptografado da conta (SQLCipher). A miniatura fica numa coluna à parte, **depois** das outras, e as páginas de histórico nem a leem: milhares de fotos não engordam a lista de mensagens.
+- Os tipos `MediaInfo` e `OutgoingMedia` não mostram nome de arquivo, legenda, caminho nem bytes da miniatura quando impressos com `{:?}`. Os erros de `zapspace-media` também não carregam nomes nem caminhos (as mensagens das ferramentas do sistema passam por uma limpeza antes).
+
+## 5. Memória
+
+A foto é o caso que importa, porque uma foto de celular decodificada ocupa muito mais que o arquivo: 12 megapixels viram 36 MiB de pixels, e uma foto grande de 36 megapixels, 108 MiB. Medido com uma foto HEIC de 36 megapixels (6016 × 6016):
+
+| Caminho | Pico de memória do próprio aplicativo |
+| --- | --- |
+| Decodificar tudo dentro do aplicativo | 275 MB |
+| **O `sips` do macOS reduz a foto antes, em outro processo** (o que o código faz acima de 4 megapixels) | **86 MB** (fora o `sips`, que devolve a memória ao sistema ao terminar) |
+
+Os 86 MB incluem a base do programa de teste. O pico dura os poucos décimos de segundo da preparação e a memória volta depois. Fotos de até 4 megapixels são decodificadas no próprio aplicativo (pico de uns 66 MB medidos aos 3,6 megapixels). Se o `sips` não existir ou falhar, o código tenta decodificar dentro do aplicativo, mesmo com o custo.
+
+Vídeo e áudio não passam pela memória do aplicativo: quem converte é o processo do sistema.
+
+## 6. Como testar com o seu celular
+
+O comando abaixo envia **um** arquivo para **uma** conversa pela conta vinculada. Antes de enviar, ele prepara o arquivo, mostra o que vai sair e **pergunta**; só envia o que você mandar aqui.
+
+```bash
+cargo run --release -p zapspace-cli -- send-file --to 5511999990000 --file ~/Desktop/foto.jpg --caption "teste do ZapSpace"
+```
+
+Opções: `--account NOME` (obrigatória se houver mais de uma conta), `--document` (manda como está, sem reduzir nem converter), `--yes` (não pergunta), `--data PASTA`.
+
+Cuidados, porque este é um cliente **não oficial**:
+
+- **Comece pelo número pessoal e mande para você mesmo** (ou para um contato que sabe do teste). Não mande a muita gente nem repita em sequência: o WhatsApp pode restringir números que se comportam como automação.
+- Na primeira execução real o macOS cria o item "ZapSpace" no Chaveiro e pode pedir permissão.
+
+O que conferir no celular que recebeu:
+
+1. **Foto**: chega nítida, **na posição certa** (teste com uma foto vertical tirada no celular), com a legenda, e sem a localização (nas informações da foto).
+2. **Vídeo**: toca, com som, na proporção certa (teste com um vídeo gravado em pé) e com a miniatura.
+3. **Áudio**: aparece como arquivo de áudio e toca.
+4. **Documento**: abre, com o **nome original**; um PDF mostra a primeira página como prévia.
+5. **Foto grande de HEIC** (de um iPhone): chega.
+6. Tente também uma **legenda longa** e um nome de arquivo com **acento e espaço**.
+
+Se algo falhar, o comando diz que falhou e o arquivo preparado fica guardado. Anote a mensagem (sem o conteúdo do arquivo) que ela ajuda a achar o motivo.
+
+## 7. O que não foi validado e o que fica em aberto
+
+Nada aqui foi enviado a um servidor de verdade por mim: a conta é sua, e quem vincula e testa é você.
+
+**Não validado**
+
+- O WhatsApp aceitar a nossa mensagem exatamente como montamos (a estrutura de foto, vídeo, áudio e documento). Ela é montada pelos mesmos tipos da biblioteca que lê as mensagens que chegam, e os testes fazem a ida e a volta, mas só o celular dirá se tudo aparece como esperado. Em especial: o tamanho e o formato da miniatura de 192 px, a orientação do vídeo gravado em pé e o nome do documento.
+- Upload de arquivo grande por uma conexão ruim (a retomada existe, mas foi testada só contra o servidor de mentira).
+
+**Decisões em aberto**
+
+- **Guardar a mídia aberta de uma sessão para a outra.** A implementação atual não guarda (escolha minha ao implementar, que o dono do projeto pode rever): o que é aberto fica numa pasta que é esvaziada (seção 11), e o WhatsApp entrega de novo enquanto tiver o arquivo. O preço é que um anexo antigo, que o servidor já apagou, não abre mais. Um cofre criptografado permanente resolveria isso e continua possível.
+
+**Feito depois (2026-12-03)**
+
+- **Nome de documento na busca**: o nome do arquivo tem um índice próprio; uma mensagem achada pelo texto e pelo nome aparece uma vez só.
+- **GIF animado** como vídeo em loop (seção 3).
+- **Progresso e cancelamento** do envio (seção 8).
+
+## 8. Na janela
+
+**Anexar.** O clipe ao lado da caixa de texto abre a janela de escolher arquivos do macOS; também dá para **arrastar arquivos** para a conversa ou **colar uma imagem** (⌘V). Em qualquer caso abre o painel "Enviar para …", que diz de qual número sai, mostra a prévia, aceita uma legenda por arquivo, tem "Adicionar" (mais arquivos, com uma tira de miniaturas), "Enviar como documento" (manda como está, sem reduzir nem converter) e "Enviar". O arquivo é preparado e entregue ao motor fora da linha da interface; a janela não trava.
+
+**Na conversa.** Foto e vídeo aparecem pela miniatura (vídeo com a duração), áudio com a forma de onda e a duração, documento com o nome (a extensão nunca é cortada) e o tamanho. Um anexo seu mostra "enviando" enquanto está na fila e "Não enviada" quando falha.
+
+**Editor de foto.** No painel, "Editar" sobre a foto abre o editor em tela cheia:
+
+- **Cortar**: alças nos cantos e nas bordas, proporções Livre, Quadrado, 4:3 e 16:9, "Aplicar corte" e "Tirar o corte".
+- **Girar** (um quarto de volta) e **espelhar**; o que já foi anotado acompanha a foto.
+- **Caneta**, **marca-texto**, **seta**, **linha**, **retângulo** e **elipse** (vazados ou "Preenchido"), em 8 cores e 3 espessuras.
+- **Texto**: clique na foto, escreva, Enter confirma; 3 tamanhos e a opção "Com fundo". O texto quebra a linha na borda da foto.
+- **Borrar**: passe por cima do que não deve aparecer (placa, rosto, número). O borrão é feito em blocos grandes, não dá para desfazer no lado de quem recebe.
+- **Desfazer e refazer** (botões ou ⌘Z e ⇧⌘Z), "Cancelar" (volta ao que era antes de abrir o editor) e "Concluir" (volta ao painel, com o selo "Editada").
+
+A foto original nunca é alterada: as anotações são uma lista de operações, aplicadas a uma cópia no tamanho de envio (1600 px) só na hora de enviar.
+
+**Como foi conferido.** O desenho não tem teste automático. A janela aceita um roteiro (`--play ARQUIVO`: mover, clicar, arrastar, digitar, soltar arquivo, capturar a tela) e foi com ele, no modo de demonstração, que cada ferramenta, o corte, o giro, "Concluir", a legenda e o envio da foto editada foram conferidos, nos temas escuro e claro. Enquanto o roteiro roda, o mouse e o teclado de verdade são ignorados. **Nada disso foi enviado a um WhatsApp real.**
+
+**Quando o envio falha.** O botão direito sobre uma mensagem "Não enviada" (texto ou anexo) oferece **Tentar de novo** e **Descartar**. Tentar de novo põe a mensagem no fim da conversa, como se tivesse sido escrita agora, e ela sai na hora ou quando a conexão voltar. Um anexo pode ser tentado de novo enquanto o arquivo preparado existir (7 dias depois da falha). Descartar apaga a mensagem, o arquivo preparado e a entrada dela na busca.
+
+**Progresso e cancelamento.** Enquanto um anexo sobe, a bolha mostra "Enviando… N%" (o número para em 99 até o servidor aceitar a mensagem). O botão direito sobre qualquer mensagem que ainda não saiu, texto ou anexo, oferece **Cancelar o envio**: o upload para, e a mensagem vira "Não enviada", com "Tentar de novo" e "Descartar" como qualquer outra. Se o servidor já tinha aceitado a mensagem quando o cancelamento chegou, ela fica como enviada: o que vale é o que aconteceu. O som que acompanha uma figurinha sobe sem porcentagem (é pequeno).
+
+## 9. Figurinhas
+
+**O que existe.** Qualquer foto vira figurinha: ela é encaixada inteira num quadrado de **512 × 512** (o que sobra fica transparente; corte quadrado no editor para ela preencher tudo) e gravada em WebP de até **100 KiB**, baixando a qualidade aos poucos até caber. Um `.webp` já pronto, inclusive **animado** (512 × 512, até 500 KiB), é aproveitado byte a byte. Nada aqui monta animações: GIF e vídeo ainda não viram figurinha.
+
+**Na janela.** O botão de figurinha, ao lado do clipe, abre a biblioteca: um clique envia, o botão direito tem "Remover da biblioteca" e "Criar" abre o seletor de imagens. No painel de envio, toda foto tem o botão **Figurinha** no canto; ligado, a legenda dá lugar à linha do som ("Escolher um som…"). Vale também para a foto que passou pelo editor: corte, desenhe, escreva e mande como figurinha. Toda figurinha criada entra na biblioteca.
+
+**A biblioteca** é uma só para todas as contas: o arquivo `stickers.db` na pasta do ZapSpace, criptografado (SQLCipher) com uma chave própria derivada da chave mestra. Guarda até 2000 figurinhas, sem repetir a mesma, e nunca sai do computador.
+
+**Figurinha com som.** O som (até 30 s, convertido para AAC) vai dentro da própria figurinha, no campo `audioMessage` da `StickerMessage`, e é enviado como um segundo arquivo cifrado. Na biblioteca ela aparece com uma marquinha de onda. **Isto nunca foi testado contra o WhatsApp de verdade**: pode ser que o celular mostre só a figurinha, sem som. Se o som não puder ser lido na hora do envio, a figurinha vai muda.
+
+**Na linha de comando:**
+
+```bash
+zapspace send-file --to DDI+NUMERO --file foto.png --sticker
+zapspace send-file --to DDI+NUMERO --file foto.png --sticker --sound risada.m4a
+```
+
+`--sticker` não aceita legenda nem `--document`; `--sound` só vale com `--sticker`.
+
+**Limites conhecidos.** Não há remoção de fundo. Uma foto editada ou muito grande perde a transparência ao virar figurinha. A figurinha com som enviada não ganha marca na conversa (só na biblioteca), e o som de uma figurinha recebida ainda não toca. Escolher o som pelo seletor de arquivos não pôde ser conferido por captura de tela (o seletor é do macOS); o resto da janela foi. O WebP trouxe a primeira biblioteca em C embutida no projeto (`libwebp`, compilada do código-fonte pelo crate `webp`); o nosso código segue sem `unsafe`.
+
+## 10. Nota de voz
+
+**Na janela.** Com a caixa de texto vazia, o botão de enviar vira um **microfone**. Um clique começa a gravar: a caixa dá lugar ao tempo e à voz desenhada ao vivo, com a lixeira à esquerda (ou Esc) para descartar e o botão de enviar à direita. Não é preciso segurar o botão. Trocar de conversa descarta a gravação: ela nunca segue você para outro chat. O limite é de 15 minutos (ao chegar nele, a nota é enviada) e menos de 0,3 s é tratado como esbarrão.
+
+**O que é enviado.** Opus dentro de um arquivo Ogg (`audio/ogg; codecs=opus`), mono, a 32 kbps (cerca de 4 KiB por segundo), marcado como nota de voz e com a **forma de onda** de 64 níveis que o WhatsApp desenha. O macOS codifica o Opus (`afconvert`), mas só no formato dele (CAF); o ZapSpace tira os pacotes de lá e monta o Ogg em Rust, sem codec próprio. O arquivo gerado foi conferido com o `ffprobe` e decodifica sem erros.
+
+**Memória e privacidade.** A gravação fica só na memória, já em mono e a cerca de 16 mil amostras por segundo (15 minutos pesam menos de 30 MB). Ela só toca o disco na hora de enviar, dentro da pasta de saída da conta, e o rascunho some assim que a conversão termina. Descartar não deixa nada.
+
+**Permissão do microfone.** Na primeira gravação o macOS pergunta se o ZapSpace pode usar o microfone; a frase da pergunta vai embutida no executável (`crates/zapspace-ui/build.rs`). Rodando pelo Terminal, a permissão pode aparecer em nome do Terminal. Se você negar, o macOS entrega silêncio: o ZapSpace percebe a gravação muda, não envia e avisa para liberar em Ajustes do Sistema › Privacidade e Segurança › Microfone.
+
+**Na linha de comando,** um áudio qualquer vai como nota de voz com `--voice`:
+
+```bash
+zapspace send-file --to DDI+NUMERO --file recado.m4a --voice
+```
+
+Para ouvir o que seria enviado, sem enviar nada: `cargo run -p zapspace-media --example voice -- recado.wav PASTA`.
+
+**O que não foi validado.** A gravação pelo microfone de verdade: na janela só foi conferido o caminho inteiro com um microfone de mentira (o que o modo `--play` usa, para não pedir o microfone de ninguém), além dos testes do misturador. E, como todo o resto, se o WhatsApp de verdade aceita e toca a nota. O `cpal` é a biblioteca que fala com o Core Audio; só a janela a usa.
+
+**Ouvir antes de enviar.** Durante a gravação, o botão quadrado dentro da caixa **para** e guarda o que foi dito: a caixa passa a mostrar a nota inteira, com um botão de tocar, a lixeira e o enviar. Para ser tocada, a gravação vira um arquivo WAV na pasta de saída da conta (só do usuário), que é apagado ao enviar, ao descartar ou ao trocar de conversa.
+
+**Limites conhecidos.** Não dá para pausar e continuar a mesma gravação. O microfone é sempre o padrão do sistema.
+
+## 11. Abrir o que está na conversa
+
+A conversa guarda só a miniatura. O arquivo de verdade é buscado **quando você clica**, nunca antes. A única exceção são as **figurinhas**: elas chegam sem miniatura, então o arquivo da figurinha que está na tela (alguns KiB) é trazido sozinho para a conversa poder desenhá-la, e a miniatura feita dele fica guardada no arquivo da conta.
+
+| Anexo | Um clique | Botão direito |
+| --- | --- | --- |
+| Foto, figurinha | abre nítida, dentro da janela (Esc, "Fechar" ou um clique ao lado fecham) | Abrir, Salvar em Downloads |
+| Figurinha com som | toca o som (o selo no canto mostra a duração) | Tocar, Ver a figurinha, Salvar |
+| Áudio, nota de voz | toca; outro clique para. As barras se colorem conforme toca | Tocar, Salvar |
+| Vídeo, documento | abre na **Visualização Rápida** do macOS | Abrir, Salvar |
+
+**Como chega.** O motor pede o arquivo ao WhatsApp com as chaves que vieram na mensagem (`AccountHandle::fetch_media`), confere e grava numa pasta da conta chamada `viewing`. Um arquivo já trazido é respondido na hora, sem rede. O que você acabou de enviar vai direto para essa pasta, então abre sem baixar. O WhatsApp só guarda os anexos por um tempo. Quando o servidor não tem mais o arquivo de algo que **você pediu para abrir**, o ZapSpace pede ao celular que o envie de novo (o mesmo que o WhatsApp Web faz) e baixa do novo endereço; isso exige o celular ligado e com a mensagem, e pode levar até um minuto e meio. Se o celular não responder, a janela avisa. O que é trazido sem pedido (figurinhas na tela) nunca aciona o celular.
+
+**Privacidade: a exceção ao "nada em claro no disco".** Para o macOS mostrar ou tocar um arquivo, ele precisa existir decifrado. O desenho limita isso: a pasta `viewing` é só do usuário (0700), os nomes dos arquivos são códigos (não o nome do documento nem o contato), ela é **esvaziada toda vez que a conta inicia e quando encerra**, e tem um teto de 512 MiB (os mais antigos saem primeiro). Se o aplicativo for morto à força, o que estava aberto fica lá até a próxima abertura. "Salvar em Downloads" é a única forma de um anexo sair dessa pasta, e só por pedido seu; ele nunca sobrescreve um arquivo existente (vira "nome (2)").
+
+**Documentos não são executados.** Vídeo e documento são mostrados pelo `qlmanage -p` (Visualização Rápida), que só exibe. O ZapSpace nunca "abre" um arquivo recebido com o aplicativo padrão.
+
+**Som.** Quem toca é o `afplay` do macOS. Ele não lê Ogg, que é como as notas de voz viajam; o ZapSpace passa os pacotes Opus do Ogg para um arquivo CAF (o inverso do que faz ao gravar, sem decodificar nada) ao lado do original. As notas de voz do WhatsApp trazem vários quadros Opus em cada pacote (seis de 20 ms, em geral), e o decodificador da Apple recusa um CAF assim; por isso cada pacote é separado em pacotes de um quadro só (RFC 6716, seção 3.2) ao montar o CAF. Conferido com notas de voz recebidas de verdade, convertidas pelo `afconvert` do sistema. Trocar de conversa para o som.
+
+**Figurinhas animadas.** Uma figurinha que se mexe (WebP animado) toca sozinha na conversa, em loop. O arquivo é lido de `viewing` e decodificado **um quadro por vez** sobre uma única tela de 512 × 512 (`sticker::Player`), então uma animação longa não custa mais memória do que uma curta: cerca de 1 MiB por figurinha em movimento, mais a textura. No máximo 4 se mexem ao mesmo tempo (as outras ficam paradas), só as que estão na tela, e só com a janela em foco; quando a figurinha sai da tela, tudo é solto. Como `viewing` é esvaziada a cada sessão, o arquivo de uma figurinha animada é baixado de novo quando ela aparece (sem nunca pedir reenvio ao celular). Na biblioteca e no visualizador ela continua parada, no primeiro quadro. Figurinhas Lottie (`.was`) não são tocadas.
+
+**Links e seleção de texto.** Endereços que começam com `http://`, `https://` ou `www.` aparecem sublinhados; um clique abre no navegador padrão, e passar o mouse mostra o endereço inteiro. Nenhum outro esquema é aberto (`file:`, `javascript:` e semelhantes são texto comum). Arrastar sobre o texto de uma mensagem seleciona um trecho, e ⌘C copia.
+
+**Memória.** A foto aberta é uma textura só, de no máximo 2560 px de lado, solta ao fechar. Tocar e a Visualização Rápida rodam em processos do sistema, fora da memória do ZapSpace.
+
+**O que não foi validado.** O download de um WhatsApp de verdade (testado contra o servidor de mentira, que entrega, recusa e "esquece" arquivos), o pedido de reenvio ao celular (escrito sobre a API da biblioteca, sem servidor de mentira que o imite), e a animação das figurinhas com arquivos de verdade (testada com animações montadas aqui: se algum aparelho mandar um WebP animado fora do padrão, a figurinha fica parada). No roteiro de testes o som sai mudo e a Visualização Rápida não é aberta.
+
+### Status, reações e fotos sem miniatura (2026-12-03)
+
+- **Status como stories.** Acima da lista de conversas aparece uma faixa com quem publicou nas últimas 24 horas, com o anel na cor da conta que recebeu. Um clique abre o status em tela cheia: texto num cartão colorido, foto primeiro pela miniatura e depois nítida, vídeo, áudio e documento com um botão que abre como os anexos da conversa. Clique à direita ou seta avança, à esquerda volta, Esc fecha. Foto e texto passam sozinhos depois de 10 segundos; vídeo e áudio tocam sozinhos e passam quando terminam. Não há resposta nem reação a status, e ninguém é avisado de que você viu.
+- **Reações.** O botão direito numa mensagem oferece seis emojis, "Mais emojis…" (a lista completa, em grupos, com busca por nome em português) e "Tirar a reação"; as reações aparecem numa pílula sob o balão, com a contagem.
+- **Foto sem miniatura.** Algumas fotos chegam sem a miniatura embutida e apareciam só como um ícone. Agora a janela baixa a foto quando ela é desenhada e faz a miniatura na hora, como já fazia com as figurinhas.
+
+### Vídeo toca dentro da janela (2026-12-03)
+
+No macOS 27.2 a Visualização Rápida (`qlmanage -p`) encerra sozinha ao abrir um vídeo, e abrir o QuickTime Player tirava a pessoa do aplicativo. Agora os vídeos (`mp4`, `m4v`, `mov`, `3gp`) tocam dentro da janela: no visualizador, quando abertos de uma conversa (um clique pausa ou continua; depois do fim, um clique toca de novo; "Salvar em Downloads" continua lá), e dentro do próprio cartão, no status. Quem decodifica é o macOS, por um ajudante próprio (`zapspace-film`, AVFoundation) que entrega os quadros à janela; os detalhes estão em [ARQUITETURA.md](ARQUITETURA.md), em "Filmes". Documentos continuam na Visualização Rápida, que só mostra e nunca executa o que o arquivo traz. O visualizador tem uma barra com pausa, linha do tempo (clique ou arrasto leva a qualquer ponto; ← e → andam 5 segundos) e o tempo atual e total. Ainda não há controle de volume, e o vídeo dentro do status não tem linha do tempo.
+
+### Publicar foto e vídeo no status (2026-12-03)
+
+O círculo "Meu status" abre o painel de anexos apontado para o status da conta. Fotos passam pelo mesmo preparo das fotos de conversa (e pelo editor); vídeos são convertidos como os de conversa e, acima de 59 segundos, cortados em partes de até 59 s pelo `avconvert` (`prepare_video_parts`), publicadas em ordem com a legenda na primeira. Cada parte respeita o limite de 16 MB de um vídeo. Documentos, áudios e figurinhas são recusados no painel ("O status aceita só fotos e vídeos."). Quem recebe e as ressalvas de privacidade estão em [ARQUITETURA.md](ARQUITETURA.md), em "Publicar status".
+
+### Status de texto, link com prévia e remover status (2026-12-03)
+
+"Meu status" agora abre um menu: **Foto ou vídeo** (o painel de anexos) ou **Texto**. O texto (até 700 caracteres) é escrito num cartão da cor da conta e publicado com ⌘ Enter ou pelo botão. Um endereço da web no texto ganha prévia: `zapspace_media::fetch_link_preview` busca a página com o `curl` do sistema (só `http`/`https`, 10 s, tamanho limitado), lê título, descrição e imagem, e a miniatura passa pelo mesmo decodificador com limites das fotos. O × da prévia publica sem ela. No visualizador, o seu status tem uma **lixeira**: com a confirmação, o status publicado é removido para quem recebeu, e o que ainda está saindo ou falhou é descartado. Nada disso foi exercitado numa conta real; os detalhes e as ressalvas estão em [ARQUITETURA.md](ARQUITETURA.md), em "Status de texto, prévia de link e remoção".
+
+### Miniatura nítida e figurinhas dos contatos (2026-12-03)
+
+- **Miniatura nítida.** A miniatura que vem dentro da mensagem de uma foto tem poucas dezenas de pixels e fica borrada ao encher o balão. Quando uma foto recebida aparece na tela com uma miniatura menor que 160 px, a janela baixa o arquivo uma vez e guarda no lugar uma prévia de até 320 px (`sharp_preview`, `Archive::replace_thumbnail`). Isso significa baixar toda foto que passa pela tela, como o WhatsApp faz por padrão; os arquivos ficam na pasta esvaziada a cada sessão. Vídeos continuam com a miniatura que chegou.
+- **Guardar figurinha recebida.** O botão direito numa figurinha oferece "Guardar nas minhas figurinhas": o arquivo vai para a biblioteca como chegou (a animada continua animada) e passa a aparecer no painel de figurinhas. A mesma figurinha não entra duas vezes; o som de uma figurinha com som não é guardado.
+
+## 12. Próximas etapas
+
+1. Validar tudo com um celular de verdade (seção 6), agora incluindo um GIF e o cancelamento de um vídeo grande.
+2. GIF e vídeo virarem figurinha animada.
+3. Tocar o vídeo dentro da janela; animar as figurinhas também na biblioteca e no visualizador.

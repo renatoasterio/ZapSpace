@@ -1,0 +1,600 @@
+use std::fmt;
+use std::path::PathBuf;
+
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
+use zapspace_model::{
+    AccountDirs, AccountId, ChatMeta, ContactInfo, DeliveryStatus, FetchError, Jid, LinkPreview, LinkState, MediaPart,
+    Message, MessageChange, MessageId, Origin, OutgoingMedia, Quote, ReadTarget, SecretKey, Timestamp,
+};
+
+/// Everything a backend needs to start a connection for one account.
+#[derive(Clone)]
+pub struct AccountContext {
+    pub id: AccountId,
+    /// The account's private folder. The backend keeps its own files in there
+    /// (the real one: `device.db`).
+    pub dirs: AccountDirs,
+    /// Encrypts whatever the backend writes to disk. Never logged.
+    pub device_key: SecretKey,
+    /// When set and the account is not linked yet, pair by typing a code on the
+    /// phone for this number instead of scanning a QR code.
+    pub pair_phone: Option<String>,
+}
+
+impl fmt::Debug for AccountContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AccountContext")
+            .field("id", &self.id)
+            .field("pair_phone", &self.pair_phone.as_ref().map(|_| "<set>"))
+            .finish_non_exhaustive()
+    }
+}
+
+/// Who an account lets see its status, as set on the phone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StatusAudience {
+    /// The phone has not said: WhatsApp starts every account at "my contacts".
+    Unknown,
+    /// Everybody in the address book.
+    Contacts,
+    /// Only these people. Each may be listed under more than one of their addresses.
+    Only(Vec<Jid>),
+    /// The address book without these people, listed as in [`StatusAudience::Only`].
+    Except(Vec<Jid>),
+    /// A rule this program does not know how to follow (a custom list): nothing is
+    /// published, rather than shown to the wrong people.
+    Unsupported,
+}
+
+/// The newest message of a chat, for the devices to agree on what is being deleted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LastMessage {
+    pub id: MessageId,
+    /// Who wrote it; `None` when this account did.
+    pub author: Option<Jid>,
+    pub timestamp: Timestamp,
+}
+
+/// One thing an account lets other people see of it, or do to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PrivacyKind {
+    /// When the account was last on WhatsApp.
+    LastSeen,
+    /// That it is on WhatsApp right now.
+    Online,
+    /// Its profile picture.
+    Photo,
+    /// The line it says about itself.
+    About,
+    /// Who may put it in a group.
+    Groups,
+    /// The blue ticks: whether others are told their messages were read.
+    ReadReceipts,
+    /// Whose calls ring.
+    Calls,
+}
+
+/// Who a [`PrivacyKind`] is open to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PrivacyRule {
+    Everyone,
+    Contacts,
+    /// The contacts but a few; the few are kept by the phone and are not told here.
+    ContactsExcept,
+    Nobody,
+    /// Online only: the same people as [`PrivacyKind::LastSeen`].
+    SameAsLastSeen,
+    /// Calls only: contacts and people the account has talked to; the others do not ring.
+    Known,
+}
+
+impl PrivacyKind {
+    pub const ALL: [Self; 7] =
+        [Self::LastSeen, Self::Online, Self::Photo, Self::About, Self::Groups, Self::ReadReceipts, Self::Calls];
+
+    /// What can be chosen for it here. [`PrivacyRule::ContactsExcept`] is never among them:
+    /// it needs the list of exceptions, which only the phone edits.
+    pub fn choices(self) -> &'static [PrivacyRule] {
+        match self {
+            Self::LastSeen | Self::Photo | Self::About | Self::Groups => {
+                &[PrivacyRule::Everyone, PrivacyRule::Contacts, PrivacyRule::Nobody]
+            }
+            Self::Online => &[PrivacyRule::Everyone, PrivacyRule::SameAsLastSeen],
+            Self::ReadReceipts => &[PrivacyRule::Everyone, PrivacyRule::Nobody],
+            Self::Calls => &[PrivacyRule::Everyone, PrivacyRule::Known],
+        }
+    }
+}
+
+/// Somebody the account blocked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Blocked {
+    /// The address the server lists them by; unblocking takes it.
+    pub jid: Jid,
+    /// Their phone number, digits only, when it is known.
+    pub phone: Option<String>,
+}
+
+/// What an account is set to on WhatsApp itself, as the server tells it now.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AccountSettings {
+    /// The name other people see.
+    pub name: Option<String>,
+    /// The line the account says about itself; `None` when the server did not tell.
+    pub about: Option<String>,
+    /// The kinds the server told, in the order of [`PrivacyKind::ALL`].
+    pub privacy: Vec<(PrivacyKind, PrivacyRule)>,
+    pub blocked: Vec<Blocked>,
+}
+
+/// One change to what an account is set to on WhatsApp. It holds on every device.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SettingChange {
+    Privacy(PrivacyKind, PrivacyRule),
+    Name(String),
+    About(String),
+    Block(Jid),
+    Unblock(Jid),
+}
+
+/// Somebody who is in a group.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupMember {
+    /// The address the group knows the person by; a message points at them with it.
+    pub jid: Jid,
+    /// Their phone number, digits only, when the group tells it.
+    pub phone: Option<String>,
+}
+
+/// The message a text answers, as it goes out with the answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reply {
+    pub quote: Quote,
+    /// What was kept of the answered message (see `Message::raw`), so that the other
+    /// side sees its picture and not only its words.
+    pub raw: Option<Vec<u8>>,
+    /// The answered message is a status of the person written to, not a message of the chat.
+    pub from_status: bool,
+}
+
+/// What the app asks a backend to do.
+#[derive(Debug)]
+pub enum Command {
+    /// Send a text message under an id the caller already chose.
+    SendText {
+        chat: Jid,
+        id: MessageId,
+        text: String,
+        /// The message it answers.
+        reply: Option<Reply>,
+    },
+    /// Upload a prepared attachment and send it under an id the caller already
+    /// chose. The backend only reads the file; deleting it is the engine's job,
+    /// once it has heard [`Event::Accepted`]. A big upload takes a while, and
+    /// the messages queued behind it wait their turn, so that a chat keeps its
+    /// order.
+    SendMedia {
+        chat: Jid,
+        id: MessageId,
+        media: OutgoingMedia,
+    },
+    /// Publish a prepared photo or video as a status ("story") of this account, for the
+    /// people in `to` and nobody else: who may see it is the caller's to work out, from
+    /// the address book and [`Command::StatusAudience`]. Answered as a `SendMedia` to
+    /// the status address is, and it waits its turn in the same queue.
+    /// Sends on to `chat` a message that is kept here, marked as forwarded: `raw` is
+    /// its protobuf (it holds the keys of its attachment, which is not uploaded
+    /// again), and `text` its words, for one that has no protobuf kept. Answered like
+    /// a text: [`Event::Accepted`] (with the protobuf that went out) or [`Event::Rejected`].
+    Forward {
+        chat: Jid,
+        id: MessageId,
+        text: Option<String>,
+        raw: Option<Vec<u8>>,
+    },
+    PostStatus {
+        id: MessageId,
+        media: OutgoingMedia,
+        to: Vec<Jid>,
+    },
+    /// Publish words as a status, on a card of the colour `background` (0xAARRGGBB), for
+    /// the people in `to`. With `link`, the address in the words shows its page. Answered
+    /// as a `SendText` to the status address is.
+    PostStatusText {
+        id: MessageId,
+        text: String,
+        background: u32,
+        link: Option<LinkPreview>,
+        to: Vec<Jid>,
+    },
+    /// Take back a status this account published, for the people in `to`: those it was
+    /// published for. Answered as [`Command::Revoke`] is.
+    RevokeStatus {
+        id: MessageId,
+        to: Vec<Jid>,
+    },
+    /// Who the account lets see its status, as the phone last said.
+    StatusAudience {
+        reply: oneshot::Sender<StatusAudience>,
+    },
+    /// Bring the file of a message from the server, decrypted, into `into` (a
+    /// path that does not exist yet, in a private folder). `raw` is what the
+    /// backend left in [`Message::raw`]. It does not wait behind what is being
+    /// sent. The answer comes through `reply`; on failure nothing is left at
+    /// `into`.
+    ///
+    /// `of` says which message it is: when the server no longer has the file, the
+    /// phone is asked to send it up again, and it needs to know for what.
+    Fetch {
+        raw: Vec<u8>,
+        part: MediaPart,
+        into: PathBuf,
+        of: FetchOf,
+        reply: oneshot::Sender<Result<(), FetchError>>,
+    },
+    /// Find the phone numbers behind addresses that hide them, from what this device
+    /// already knows: the server is not asked. Answered with [`Event::Contacts`], when
+    /// there is anything to say.
+    ResolveNumbers {
+        jids: Vec<Jid>,
+    },
+    /// Ask for the phone's address book again. The names come as [`Event::Contacts`].
+    SyncAddressBook,
+    /// Bring the small profile picture of a person or a group. `Ok(None)` means there
+    /// is none to show (none set, or hidden from this account); `Err` that it could not
+    /// be asked now.
+    FetchAvatar {
+        jid: Jid,
+        reply: oneshot::Sender<Result<Option<Vec<u8>>, ()>>,
+    },
+    /// Give up on a message that was handed over with `SendText` or `SendMedia` and has not
+    /// gone out yet: an upload in progress stops. It is answered with [`Event::Rejected`],
+    /// unless the server had already taken the message.
+    CancelSend {
+        id: MessageId,
+    },
+    /// Change the text of a message this account sent. It does not wait behind what is being
+    /// sent. Answered with [`Event::Changes`] when the server took it and with
+    /// [`Event::ChangeRefused`] otherwise.
+    Edit {
+        chat: Jid,
+        id: MessageId,
+        text: String,
+    },
+    /// Take back, for everyone, a message this account sent. Answered as [`Command::Edit`] is.
+    Revoke {
+        chat: Jid,
+        id: MessageId,
+    },
+    /// Answer a message with an emoji, or, with none, take the answer back. `author` is
+    /// who wrote the message, when it was not this account. Answered like an edit: by
+    /// [`Event::Changes`] or [`Event::ChangeRefused`].
+    React {
+        chat: Jid,
+        id: MessageId,
+        author: Option<Jid>,
+        emoji: Option<String>,
+    },
+    /// Find out whether a phone number (digits only, with the country code) is on WhatsApp,
+    /// and under which address: the server knows numbers that are written in more than
+    /// one way. `Ok(None)` when it is not; `Err` when the question could not be asked.
+    FindNumber {
+        phone: String,
+        reply: oneshot::Sender<Result<Option<Jid>, ()>>,
+    },
+    /// Delete a chat on every device of the account, the phone included, with its
+    /// attachments. `last` is the newest message known here: the other devices use it to
+    /// tell whether something arrived that this one had not seen, in which case they keep
+    /// the chat. `reply` hears whether the server took it.
+    DeleteChat {
+        chat: Jid,
+        last: Option<LastMessage>,
+        reply: oneshot::Sender<bool>,
+    },
+    /// Ask what the account is set to on WhatsApp. `Err` when the server could not be asked.
+    Settings {
+        reply: oneshot::Sender<Result<AccountSettings, ()>>,
+    },
+    /// Change one setting of the account on WhatsApp. `reply` hears whether the server took it.
+    ChangeSetting {
+        change: SettingChange,
+        reply: oneshot::Sender<bool>,
+    },
+    /// Ask who is in a group. `Err` when the server could not be asked. A text sent to
+    /// a group with "@" and the digits of a member's address points at that member.
+    GroupMembers {
+        chat: Jid,
+        reply: oneshot::Sender<Result<Vec<GroupMember>, ()>>,
+    },
+    /// Pin or mute a chat, on every device of the account: the fields of `meta` that are
+    /// set (`pinned`, `muted_until`). When the server takes it, [`Event::Chats`] brings the
+    /// same `meta` and `reply` hears `true`; otherwise nothing changes and it hears `false`.
+    SetChat {
+        meta: ChatMeta,
+        reply: oneshot::Sender<bool>,
+    },
+    /// Refuse a call that is ringing, by its id. One that is not ringing any more is
+    /// nothing to refuse. [`Event::Call`] says it is over.
+    RejectCall {
+        id: String,
+    },
+    /// Answer a voice call that is ringing, with the sound going through `audio`.
+    /// [`Event::Call`] tells what becomes of it: [`CallState::Live`] once the two sides
+    /// hear each other, [`CallState::Failed`] when it could not be set up.
+    /// With `video`, and when the caller offered pictures, they go by it too.
+    AnswerCall {
+        id: String,
+        audio: CallAudio,
+        video: Option<CallVideo>,
+    },
+    /// Call somebody, or everybody of a group when `to` is one (a call of several
+    /// people, told about by [`Event::CallPeople`]): voice only, or with pictures when `video` is given. [`Event::Call`]
+    /// brings the call's id with [`CallState::Calling`] and `from` set to `to`, then what
+    /// becomes of it.
+    PlaceCall {
+        to: Jid,
+        audio: CallAudio,
+        video: Option<CallVideo>,
+    },
+    /// Stop sending the camera's pictures in a call that has them, or send them again.
+    /// The other side's pictures keep coming either way.
+    CallCamera {
+        id: String,
+        on: bool,
+    },
+    /// End a call that was answered or placed here. One that is over is nothing to end.
+    HangUp {
+        id: String,
+    },
+    /// Close or open the microphone of a call, and tell the other side.
+    MuteCall {
+        id: String,
+        muted: bool,
+    },
+    /// Tell the senders that these messages were read, and the account's other
+    /// devices that the chat was.
+    MarkRead {
+        chat: Jid,
+        messages: Vec<ReadTarget>,
+    },
+    /// Whether this account should look "online" to its contacts. Only the
+    /// account the user is looking at does; the others stay quiet so their
+    /// phones keep notifying.
+    SetPresence {
+        online: bool,
+    },
+    /// Unlink this device from the phone, then stop.
+    Logout,
+    /// Disconnect cleanly and stop.
+    Shutdown,
+}
+
+/// The message a file belongs to.
+#[derive(Clone, Debug)]
+pub struct FetchOf {
+    pub chat: Jid,
+    pub id: MessageId,
+    pub sender: Jid,
+    pub from_me: bool,
+    /// Whether the phone may be asked to send up again a file the servers no longer
+    /// have. For what the user asked to open; not for what is brought unasked.
+    pub ask_phone: bool,
+}
+
+/// Where a call's sound comes from and goes to: frames of one channel at
+/// [`CALL_RATE`] samples a second, [`CALL_FRAME`] samples each.
+#[derive(Clone)]
+pub struct CallAudio {
+    /// What the microphone hears.
+    pub mic: async_channel::Receiver<Vec<i16>>,
+    /// What the other side says, to be played.
+    pub speaker: async_channel::Sender<Vec<i16>>,
+}
+
+/// Where a call's pictures come from and go to. They travel encoded, as H.264: this
+/// crate neither opens a camera nor draws anything.
+#[derive(Clone)]
+pub struct CallVideo {
+    /// What the camera sees: one whole encoded picture at a time, up to thirty a second.
+    pub camera: async_channel::Receiver<CameraUnit>,
+    /// What the other side shows, to be decoded and drawn.
+    pub screen: async_channel::Sender<VideoUnit>,
+    /// Told when the other side needs a picture that stands alone from the camera.
+    pub refresh: async_channel::Sender<()>,
+    /// Hears when the decoder here lost its way and needs one from the other side.
+    pub ask: async_channel::Receiver<()>,
+}
+
+impl fmt::Debug for CallVideo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CallVideo").finish_non_exhaustive()
+    }
+}
+
+/// One encoded picture of the camera.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CameraUnit {
+    /// An Annex-B access unit. A picture that stands alone carries its parameter sets.
+    pub data: Vec<u8>,
+    /// When it was taken, on a clock of 90 000 ticks a second that wraps around. The
+    /// other side shows the pictures by it, so it has to be the camera's own time: the
+    /// camera does not keep an even pace.
+    pub stamp: u32,
+}
+
+/// One encoded picture of the other side of a call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VideoUnit {
+    /// An Annex-B access unit.
+    pub data: Vec<u8>,
+    /// It stands alone: a decoder can start from it.
+    pub whole: bool,
+    /// Quarter turns clockwise the picture needs to be upright, 0 to 3.
+    pub turns: u8,
+    /// Whose picture it is, in a call of several people: the address the call knows that
+    /// person by ([`CallPerson::wire`]). `None` in a call of two.
+    pub from: Option<Jid>,
+}
+
+/// Somebody in a call of several people.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CallPerson {
+    /// Who it is, as the chats know them.
+    pub who: Jid,
+    /// The address the call itself knows them by: what [`VideoUnit::from`] says.
+    pub wire: Jid,
+    /// In the call now; otherwise still being rung, or gone.
+    pub there: bool,
+}
+
+/// Samples a second in a call's sound.
+pub const CALL_RATE: u32 = 16_000;
+/// Samples in one frame of a call's sound: 60 ms.
+pub const CALL_FRAME: usize = 960;
+
+impl fmt::Debug for CallAudio {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CallAudio").finish_non_exhaustive()
+    }
+}
+
+/// A call of the account, as it rings, goes on and stops.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallNotice {
+    /// The call's own id: the same while it rings and when it stops.
+    pub id: String,
+    pub from: Jid,
+    pub video: bool,
+    pub group: bool,
+    pub state: CallState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallState {
+    /// It is ringing now.
+    Ringing,
+    /// It rang and nobody answered.
+    Missed,
+    /// It stopped: answered or refused somewhere, the caller gave up, or somebody hung up.
+    Over,
+    /// A call placed here is ringing on the other side.
+    Calling,
+    /// The two sides are connected: the sound flows.
+    Live,
+    /// A call answered or placed here could not be set up, or its connection was lost.
+    Failed,
+}
+
+/// What a backend tells the app.
+#[derive(Debug)]
+pub enum Event {
+    /// The connection moved to a new state.
+    State(LinkState),
+    /// Facts about the account itself, as they become known.
+    Profile(Profile),
+    /// Messages, in the order they must be stored. When `committed` is there,
+    /// the backend is waiting for the app to say they are stored (see
+    /// [`Committed`]).
+    Messages { origin: Origin, messages: Vec<Message>, committed: Option<Committed> },
+    /// Chat names, pins, mutes and unread counts.
+    Chats(Vec<ChatMeta>),
+    /// Somebody is calling, or a call of this device got somewhere: it rings there, the
+    /// two sides are connected, it is over. The sound goes by [`CallAudio`], not by here.
+    Call(CallNotice),
+    /// Who is in a call of several people answered or placed here, whenever that changes.
+    /// The account itself is not in the list.
+    CallPeople { id: String, people: Vec<CallPerson> },
+    /// Delivery or read receipts for messages we sent.
+    Receipt { chat: Jid, ids: Vec<MessageId>, status: DeliveryStatus },
+    /// The server accepted an outgoing message. `raw` is the backend's own
+    /// record of what it sent, when that is worth keeping (for an attachment,
+    /// the keys to download it again): it is stored as [`Message::raw`] is.
+    Accepted { chat: Jid, id: MessageId, timestamp: Timestamp, raw: Option<Vec<u8>> },
+    /// An outgoing message could not be sent.
+    Rejected { chat: Jid, id: MessageId },
+    /// How much of an attachment has gone up, 0 to 100. Told as it changes; a slow
+    /// listener misses some.
+    Progress { chat: Jid, id: MessageId, percent: u8 },
+    /// What authors did to messages that already exist: new words, or taking them back.
+    /// Also how the backend says that a [`Command::Edit`] or [`Command::Revoke`] went
+    /// through. `committed` works as in [`Event::Messages`].
+    Changes { changes: Vec<MessageChange>, committed: Option<Committed> },
+    /// A [`Command::Edit`] or [`Command::Revoke`] did not go through: the message is as it was.
+    ChangeRefused { chat: Jid, id: MessageId },
+    /// Who people are: names from the address book, the names they gave themselves,
+    /// and the phone numbers behind addresses that hide them.
+    Contacts(Vec<ContactInfo>),
+    /// A person's or a group's profile picture is no longer the one that was fetched.
+    AvatarChanged(Jid),
+    /// History sync progress, 0 to 100.
+    HistoryProgress(u8),
+}
+
+/// The app's answer about a batch of messages: "they are stored".
+///
+/// WhatsApp lets a client tell it that a message arrived, and from then on the
+/// server forgets it. The real backend therefore waits to do that until the app
+/// has stored the message, so a message the app fails to store (a crash, a full
+/// disk) is sent again at the next connection instead of being lost.
+///
+/// The app calls [`Committed::confirm`] after the messages are safely in the
+/// archive. Dropping it without confirming means they are not.
+#[derive(Debug)]
+pub struct Committed(oneshot::Sender<()>);
+
+impl Committed {
+    /// A promise to hand to the app, and the end the backend waits on. The
+    /// receiver completes with `Ok` when the app confirmed and with `Err` when
+    /// it dropped the promise.
+    pub fn channel() -> (Self, oneshot::Receiver<()>) {
+        let (sender, receiver) = oneshot::channel();
+        (Self(sender), receiver)
+    }
+
+    pub fn confirm(self) {
+        let _ = self.0.send(());
+    }
+}
+
+/// Facts about the account, with `None` meaning "not told".
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Profile {
+    /// Digits only.
+    pub phone: Option<String>,
+    pub push_name: Option<String>,
+    pub business: Option<bool>,
+}
+
+impl fmt::Debug for Profile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Profile").field("business", &self.business).finish_non_exhaustive()
+    }
+}
+
+/// One running connection attempt.
+///
+/// The backend owns `task`. When the task ends without having been asked to
+/// ([`Command::Shutdown`] or [`Command::Logout`]), the app treats it as a crash
+/// and restarts the account with a back-off.
+pub struct Session {
+    pub commands: mpsc::Sender<Command>,
+    pub events: mpsc::Receiver<Event>,
+    pub task: JoinHandle<()>,
+}
+
+impl fmt::Debug for Session {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Session").finish_non_exhaustive()
+    }
+}
+
+/// Something that can connect accounts to WhatsApp.
+///
+/// `start` is synchronous and returns at once: the connection is made by the
+/// task it spawns, and progress is reported through the session's events. That
+/// keeps the trait usable as `Arc<dyn Backend>` without async-trait machinery.
+/// It must be called from inside a Tokio runtime.
+pub trait Backend: Send + Sync + 'static {
+    fn start(&self, context: AccountContext) -> Session;
+}

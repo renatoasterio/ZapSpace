@@ -1,0 +1,202 @@
+//! Where the keys come from.
+//!
+//! One 256-bit master key is kept in the operating system's secret store. From
+//! it, HKDF derives an independent key for every account and purpose, so
+//! leaking one account's key says nothing about another's, and nothing but the
+//! master key has to be stored.
+
+use hkdf::Hkdf;
+use sha2::Sha256;
+use thiserror::Error;
+use zapspace_model::{AccountId, SecretKey};
+
+#[derive(Debug, Error)]
+pub enum KeyError {
+    #[error("the secret store refused: {0}")]
+    SecretStore(String),
+    #[error("the stored master key is damaged")]
+    Damaged,
+}
+
+/// Supplies the master key. Implementations decide where it lives.
+pub trait KeyProvider: Send + Sync + 'static {
+    /// The master key, created on first use.
+    fn master_key(&self) -> Result<SecretKey, KeyError>;
+}
+
+/// What a derived key protects. Adding a purpose never changes the others.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Purpose {
+    /// `archive.db`: our messages.
+    Archive,
+    /// `device.db`: the protocol library's identity and Signal sessions.
+    Device,
+}
+
+impl Purpose {
+    const fn label(self) -> &'static [u8] {
+        match self {
+            Self::Archive => b"archive",
+            Self::Device => b"device",
+        }
+    }
+}
+
+/// The key for one account and purpose.
+pub fn derive(master: &SecretKey, account: AccountId, purpose: Purpose) -> SecretKey {
+    let hkdf = Hkdf::<Sha256>::new(Some(b"zapspace key derivation v1"), master.as_bytes());
+    let mut info = Vec::with_capacity(64);
+    info.extend_from_slice(purpose.label());
+    info.push(0);
+    info.extend_from_slice(account.to_string().as_bytes());
+    let mut key = [0u8; 32];
+    hkdf.expand(&info, &mut key).expect("32 bytes is a valid HKDF-SHA256 output length");
+    SecretKey::from_bytes(key)
+}
+
+/// The key of the sticker library, which belongs to the workspace and not to an
+/// account. Its label is one no account's key can have.
+pub fn derive_stickers(master: &SecretKey) -> SecretKey {
+    let hkdf = Hkdf::<Sha256>::new(Some(b"zapspace key derivation v1"), master.as_bytes());
+    let mut key = [0u8; 32];
+    hkdf.expand(b"stickers\0workspace", &mut key).expect("32 bytes is a valid HKDF-SHA256 output length");
+    SecretKey::from_bytes(key)
+}
+
+/// A fixed key, for tests and for `zapspace demo`. Never use it for real data.
+pub struct StaticKeys(SecretKey);
+
+impl StaticKeys {
+    pub fn new(key: SecretKey) -> Self {
+        Self(key)
+    }
+
+    /// A key that exists only for this process.
+    pub fn ephemeral() -> Self {
+        let mut bytes = [0u8; 32];
+        for chunk in bytes.chunks_mut(16) {
+            chunk.copy_from_slice(uuid_bytes().as_slice());
+        }
+        Self(SecretKey::from_bytes(bytes))
+    }
+}
+
+fn uuid_bytes() -> [u8; 16] {
+    let mut bytes = [0u8; 16];
+    for byte in &mut bytes {
+        *byte = fastrand::u8(..);
+    }
+    bytes
+}
+
+impl KeyProvider for StaticKeys {
+    fn master_key(&self) -> Result<SecretKey, KeyError> {
+        Ok(self.0.clone())
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub use keychain::KeychainKeys;
+
+#[cfg(target_os = "macos")]
+mod keychain {
+    use security_framework::passwords::{get_generic_password, set_generic_password};
+
+    use super::*;
+
+    /// `errSecItemNotFound`.
+    const NOT_FOUND: i32 = -25300;
+
+    /// Keeps the master key in the user's login Keychain, as a generic
+    /// password. macOS may ask for permission the first time a rebuilt,
+    /// differently signed binary reads it.
+    pub struct KeychainKeys {
+        service: String,
+        account: String,
+    }
+
+    impl KeychainKeys {
+        pub fn new(service: &str, account: &str) -> Self {
+            Self { service: service.to_owned(), account: account.to_owned() }
+        }
+
+        /// The item every ZapSpace program shares: the command line and the
+        /// window must open the same data, so they must ask for the same key.
+        pub fn for_app() -> Self {
+            Self::new("ZapSpace", "master-key")
+        }
+    }
+
+    impl KeyProvider for KeychainKeys {
+        fn master_key(&self) -> Result<SecretKey, KeyError> {
+            match get_generic_password(&self.service, &self.account) {
+                Ok(bytes) => {
+                    let bytes: [u8; 32] = bytes.try_into().map_err(|_| KeyError::Damaged)?;
+                    Ok(SecretKey::from_bytes(bytes))
+                }
+                Err(error) if error.code() == NOT_FOUND => {
+                    let fresh = StaticKeys::ephemeral().0;
+                    set_generic_password(&self.service, &self.account, fresh.as_bytes())
+                        .map_err(|error| KeyError::SecretStore(error.to_string()))?;
+                    Ok(fresh)
+                }
+                Err(error) => Err(KeyError::SecretStore(error.to_string())),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn derivation_is_deterministic() {
+        let master = SecretKey::from_bytes([9; 32]);
+        let id = AccountId::from_u128(1);
+        assert_eq!(derive(&master, id, Purpose::Archive).as_bytes(), derive(&master, id, Purpose::Archive).as_bytes());
+    }
+
+    #[test]
+    fn every_account_and_purpose_gets_its_own_key() {
+        let master = SecretKey::from_bytes([9; 32]);
+        let (a, b) = (AccountId::from_u128(1), AccountId::from_u128(2));
+        let keys = [
+            derive(&master, a, Purpose::Archive),
+            derive(&master, a, Purpose::Device),
+            derive(&master, b, Purpose::Archive),
+            derive(&master, b, Purpose::Device),
+        ];
+        for (i, left) in keys.iter().enumerate() {
+            for right in &keys[i + 1..] {
+                assert_ne!(left.as_bytes(), right.as_bytes());
+            }
+            assert_ne!(left.as_bytes(), master.as_bytes());
+        }
+    }
+
+    #[test]
+    fn the_sticker_library_has_a_key_of_its_own() {
+        let master = SecretKey::from_bytes([1; 32]);
+        let stickers = derive_stickers(&master);
+        assert_eq!(stickers.as_bytes(), derive_stickers(&master).as_bytes());
+        assert_ne!(stickers.as_bytes(), derive(&master, AccountId::new(), Purpose::Archive).as_bytes());
+        assert_ne!(stickers.as_bytes(), derive_stickers(&SecretKey::from_bytes([2; 32])).as_bytes());
+    }
+
+    #[test]
+    fn a_different_master_gives_different_keys() {
+        let id = AccountId::from_u128(1);
+        let one = derive(&SecretKey::from_bytes([1; 32]), id, Purpose::Archive);
+        let two = derive(&SecretKey::from_bytes([2; 32]), id, Purpose::Archive);
+        assert_ne!(one.as_bytes(), two.as_bytes());
+    }
+
+    #[test]
+    fn ephemeral_keys_differ_between_calls() {
+        let one = StaticKeys::ephemeral().master_key().unwrap();
+        let two = StaticKeys::ephemeral().master_key().unwrap();
+        assert_ne!(one.as_bytes(), two.as_bytes());
+        assert_ne!(one.as_bytes(), &[0u8; 32]);
+    }
+}

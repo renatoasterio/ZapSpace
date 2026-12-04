@@ -1,0 +1,2355 @@
+//! One account: its shared state, the handle the UI holds, and the actor that
+//! owns its connection.
+//!
+//! The actor is a single task that is the only writer of the account's archive
+//! and the only owner of its backend session. Everything that touches one
+//! account goes through it, so there are no locks to order and one account
+//! cannot stall another.
+
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio::task::JoinHandle;
+use tokio::time::{Instant, sleep_until, timeout};
+use tracing::{debug, error, info, warn};
+use zapspace_model::{
+    AccountDirs, AccountId, AccountProfile, Change, ChatMeta, ContactInfo, DeliveryStatus, FetchError, Jid, LinkState,
+    MediaPart, Message, MessageChange, MessageId, MessageKind, Origin, OutgoingMedia, Quote, ReadTarget, SecretKey,
+    Timestamp, Unread, sticker_sound_path,
+};
+use zapspace_store::{Archive, IngestOutcome, PendingMedia, PendingText, StoreError};
+use zapspace_wa::{AccountContext, Backend, Command, Committed, Event as WaEvent, FetchOf, Profile, Reply, Session};
+
+use crate::backoff::{Backoff, BackoffConfig};
+use crate::event::{Event, Focus, Problem};
+use crate::viewing;
+
+/// The clocks the actor runs on.
+#[derive(Clone, Copy, Debug)]
+pub struct Timing {
+    pub backoff: BackoffConfig,
+    /// A session that stayed online this long was healthy: the back-off starts
+    /// over instead of growing across unrelated failures.
+    pub stable_after: Duration,
+    /// How long a backend gets to stop cleanly before it is aborted.
+    pub stop_grace: Duration,
+    /// A text that waited longer than this for a connection is marked failed
+    /// instead of being sent late, hours after the user wrote it.
+    pub outbox_max_age: Duration,
+    /// How long after connecting an account that knows nobody's saved name asks for
+    /// the phone's address book. A device that was just linked gets it by itself in
+    /// that time, and is then not asked.
+    pub address_book_after: Duration,
+    /// The pause between two profile pictures. Asking for many at once is what a
+    /// program harvesting accounts does, and the servers treat it as that.
+    pub avatar_spacing: Duration,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Self {
+            backoff: BackoffConfig::default(),
+            stable_after: Duration::from_secs(30),
+            stop_grace: Duration::from_secs(5),
+            outbox_max_age: Duration::from_secs(600),
+            address_book_after: Duration::from_secs(45),
+            avatar_spacing: Duration::from_millis(1500),
+        }
+    }
+}
+
+/// How long the prepared file of an attachment that failed to send is kept, so
+/// that it can still be sent again. After that it is let go.
+const FAILED_MEDIA_KEPT: Duration = Duration::from_secs(7 * 24 * 3600);
+
+/// A file in the outbox folder that no message refers to is a leftover of a
+/// crash, but only once it is this old: the window may have just prepared it.
+const ORPHAN_GRACE: Duration = Duration::from_secs(10 * 60);
+
+/// A profile picture is looked up again after this long.
+const AVATAR_FRESH: Duration = Duration::from_secs(7 * 24 * 3600);
+
+/// The most profile pictures asked for while the app runs, per account.
+const AVATARS_PER_RUN: usize = 600;
+
+/// The most hidden phone numbers looked up when an account connects.
+const HIDDEN_NUMBERS_AT_ONCE: usize = 4000;
+
+/// Set in the archive once the address book was asked for, so that it is asked once.
+const ADDRESS_BOOK_ASKED: &str = "contacts.address_book_asked";
+
+/// The profile pictures waiting to be asked for, one at a time.
+#[derive(Default)]
+pub(crate) struct Avatars {
+    waiting: std::collections::VecDeque<Jid>,
+    /// Asked for since the app started, so that each is asked once.
+    asked: HashSet<Jid>,
+    /// Whether something is working through `waiting` right now.
+    running: bool,
+}
+
+/// What the UI and the actor both see of an account.
+pub(crate) struct Shared {
+    pub(crate) id: AccountId,
+    pub(crate) dirs: AccountDirs,
+    pub(crate) archive: Arc<Archive>,
+    events: broadcast::Sender<Event>,
+    profile: Mutex<AccountProfile>,
+    unread: Mutex<Unread>,
+    state: watch::Sender<LinkState>,
+    /// The colour of the card and the page of the address of each status of words that
+    /// was asked for in this run: what the archive does not keep of them.
+    status_cards: Mutex<HashMap<MessageId, StatusCard>>,
+    /// One change of settings at a time: each is sent, and everything read again, before the
+    /// next, so that what is told last is what the server has.
+    settings_turn: tokio::sync::Mutex<()>,
+}
+
+/// How a status of words looks to who receives it.
+#[derive(Clone)]
+struct StatusCard {
+    background: u32,
+    link: Option<zapspace_model::LinkPreview>,
+}
+
+/// The card of a status whose colour was forgotten (the program was closed before it went).
+const PLAIN_CARD: u32 = 0xFF1E_6E4F;
+
+impl Shared {
+    pub(crate) fn new(
+        dirs: AccountDirs,
+        archive: Arc<Archive>,
+        events: broadcast::Sender<Event>,
+        profile: AccountProfile,
+    ) -> Self {
+        Self {
+            id: profile.id,
+            dirs,
+            archive,
+            events,
+            profile: Mutex::new(profile),
+            unread: Mutex::new(Unread::default()),
+            state: watch::channel(LinkState::Connecting).0,
+            status_cards: Mutex::default(),
+            settings_turn: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    pub(crate) fn emit(&self, event: Event) {
+        // No receiver is not an error: the UI may simply not be listening yet.
+        let _ = self.events.send(event);
+    }
+
+    pub(crate) fn set_state(&self, state: LinkState) {
+        let changed = self.state.send_if_modified(|current| {
+            if *current == state {
+                return false;
+            }
+            current.clone_from(&state);
+            true
+        });
+        if changed {
+            self.emit(Event::LinkChanged { account: self.id, state });
+        }
+    }
+
+    pub(crate) fn profile(&self) -> AccountProfile {
+        lock(&self.profile).clone()
+    }
+
+    pub(crate) fn change_profile(&self, change: impl FnOnce(&mut AccountProfile)) -> AccountProfile {
+        let mut profile = lock(&self.profile);
+        change(&mut profile);
+        profile.clone()
+    }
+
+    fn unread(&self) -> Unread {
+        *lock(&self.unread)
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What the UI asks of one account.
+/// How long what a person posts as their status is kept, and shown.
+pub const STORY_LIFE: Duration = Duration::from_secs(24 * 60 * 60);
+
+pub(crate) enum Cmd {
+    SendText {
+        chat: Jid,
+        id: MessageId,
+        text: String,
+        quote: Option<Quote>,
+    },
+    SendMedia {
+        chat: Jid,
+        id: MessageId,
+        media: OutgoingMedia,
+    },
+    MarkRead {
+        chat: Jid,
+    },
+    Fetch {
+        chat: Jid,
+        id: MessageId,
+        part: MediaPart,
+        /// The user asked for it, so the phone may be bothered for a file that expired.
+        asked: bool,
+    },
+    /// Send again a message that failed.
+    Retry {
+        chat: Jid,
+        id: MessageId,
+    },
+    /// Throw away a message that failed.
+    Discard {
+        chat: Jid,
+        id: MessageId,
+    },
+    /// Delete a chat and all that is kept of it here.
+    DeleteChat {
+        chat: Jid,
+    },
+    /// Send a message that is kept here on to other chats.
+    Forward {
+        from: Jid,
+        id: MessageId,
+        to: Vec<Jid>,
+    },
+    /// Give up on a message that is still waiting or going out.
+    Cancel {
+        chat: Jid,
+        id: MessageId,
+    },
+    /// Change the words of a message this account sent, or take it back.
+    Change {
+        chat: Jid,
+        id: MessageId,
+        change: Change,
+    },
+    /// The small picture of a person or a group is wanted on screen.
+    Avatar {
+        jid: Jid,
+    },
+    /// Start a conversation with a phone number.
+    /// Who would see a status published now.
+    StatusReach,
+    FindNumber {
+        phone: String,
+    },
+    /// Ask who is in a group.
+    GroupMembers {
+        chat: Jid,
+    },
+    /// Ask what the account is set to on WhatsApp.
+    Settings,
+    /// Change one of those settings.
+    ChangeSetting {
+        change: zapspace_wa::SettingChange,
+    },
+    /// Refuse a call that is ringing.
+    RejectCall {
+        id: String,
+    },
+    /// Answer, place, mute or end a call. Boxed: the ends of the sound are fat.
+    Call(Box<Command>),
+    /// Pin a chat in this app, or let it go.
+    Pin {
+        chat: Jid,
+        pinned: bool,
+    },
+    /// Mute a chat, or unpin one on the phone.
+    SetChat {
+        meta: ChatMeta,
+    },
+    Start {
+        pair_phone: Option<String>,
+    },
+    Stop,
+    /// Stop and exit; the files stay.
+    Shutdown {
+        done: oneshot::Sender<()>,
+    },
+    /// Stop (unlinking from the phone if asked) and exit; the caller deletes
+    /// the files afterwards.
+    Remove {
+        unlink: bool,
+        done: oneshot::Sender<()>,
+    },
+}
+
+/// A cheap, cloneable reference to one account. Methods return immediately:
+/// they queue work for the account's actor.
+#[derive(Clone)]
+pub struct AccountHandle {
+    pub(crate) shared: Arc<Shared>,
+    pub(crate) commands: mpsc::UnboundedSender<Cmd>,
+}
+
+impl fmt::Debug for AccountHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AccountHandle").field("id", &self.shared.id).finish_non_exhaustive()
+    }
+}
+
+impl AccountHandle {
+    pub fn id(&self) -> AccountId {
+        self.shared.id
+    }
+
+    pub fn profile(&self) -> AccountProfile {
+        self.shared.profile()
+    }
+
+    pub fn link_state(&self) -> LinkState {
+        self.shared.state.borrow().clone()
+    }
+
+    /// A receiver that always holds the latest [`LinkState`].
+    pub fn watch_link_state(&self) -> watch::Receiver<LinkState> {
+        self.shared.state.subscribe()
+    }
+
+    /// The account's archive. Reads are safe from any thread, including the UI
+    /// thread: they use their own connection and never wait for a write.
+    pub fn archive(&self) -> &Arc<Archive> {
+        &self.shared.archive
+    }
+
+    /// The numbers for this account's tab badge.
+    pub fn unread(&self) -> Unread {
+        self.shared.unread()
+    }
+
+    /// Queues a text for sending and returns the id it will have. The message
+    /// is stored as pending at once, so it shows up in the chat even before the
+    /// network is involved, and it is sent when the account is online.
+    pub fn send_text(&self, chat: &Jid, text: impl Into<String>) -> MessageId {
+        let id = MessageId::generate();
+        let _ =
+            self.commands.send(Cmd::SendText { chat: chat.clone(), id: id.clone(), text: text.into(), quote: None });
+        id
+    }
+
+    /// As [`Self::send_text`], for a text that answers a message of the chat: it goes
+    /// out saying which one, and shows it above its own words.
+    pub fn send_reply(&self, chat: &Jid, text: impl Into<String>, quote: Quote) -> MessageId {
+        let id = MessageId::generate();
+        let _ = self.commands.send(Cmd::SendText {
+            chat: chat.clone(),
+            id: id.clone(),
+            text: text.into(),
+            quote: Some(quote),
+        });
+        id
+    }
+
+    /// Where prepared attachments go: a private folder of this account, created
+    /// on first use. Put the file here, then hand it to [`AccountHandle::send_media`].
+    pub fn outbox_dir(&self) -> io::Result<PathBuf> {
+        self.shared.dirs.ensure_outbox()
+    }
+
+    /// Queues a prepared attachment for sending and returns the id it will have.
+    /// Like a text, it is stored as pending at once, so it shows up in the chat
+    /// before the network is involved, and it goes out when the account is
+    /// online (and as long as the file is still there).
+    ///
+    /// The file has to stay where it is until the message is sent. The engine
+    /// deletes it afterwards, but only when it lies inside
+    /// [`AccountHandle::outbox_dir`]: a file anywhere else is only ever read.
+    pub fn send_media(&self, chat: &Jid, media: OutgoingMedia) -> MessageId {
+        let id = MessageId::generate();
+        let _ = self.commands.send(Cmd::SendMedia { chat: chat.clone(), id: id.clone(), media });
+        id
+    }
+
+    /// Publishes a prepared photo or video as a status ("story") of this account and
+    /// returns the id it will have. It is kept and sent like an attachment, in the
+    /// conversation of statuses, and goes to the people of the phone's address book that
+    /// the rule set on the phone lets see it ([`AccountHandle::ask_status_reach`] tells
+    /// who they are). With nobody to see it, or under a rule that cannot be followed, it
+    /// fails like a message that could not be sent.
+    pub fn post_status(&self, media: OutgoingMedia) -> MessageId {
+        self.send_media(&Jid::new(Jid::STATUS), media)
+    }
+
+    /// Publishes words as a status of this account and returns the id it will have: on a
+    /// card of the colour `background` (0xAARRGGBB) and, with `link`, showing the page of
+    /// the address in the words. It is kept and sent like a text, in the conversation of
+    /// statuses, for the people [`AccountHandle::post_status`] would reach. The colour and
+    /// the page are not kept in the archive: a status that only goes out after the
+    /// program was closed and opened again goes on a plain card.
+    pub fn post_status_text(
+        &self,
+        text: impl Into<String>,
+        background: u32,
+        link: Option<zapspace_model::LinkPreview>,
+    ) -> MessageId {
+        let id = MessageId::generate();
+        self.shared
+            .status_cards
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id.clone(), StatusCard { background, link });
+        let _ = self.commands.send(Cmd::SendText {
+            chat: Jid::new(Jid::STATUS),
+            id: id.clone(),
+            text: text.into(),
+            quote: None,
+        });
+        id
+    }
+
+    /// Takes back a status this account published, for the people a status reaches now
+    /// (the list it went to is not kept). It works like [`AccountHandle::revoke_message`].
+    pub fn remove_status(&self, id: &MessageId) {
+        self.revoke_message(&Jid::new(Jid::STATUS), id);
+    }
+
+    /// Sends a message of `from` on to each chat in `to`, marked as forwarded. Words go
+    /// as words; an attachment goes by the keys it came with, so nothing is uploaded
+    /// again and it works for a file that was never brought here. Each copy shows up in
+    /// its chat as a message on its way out. The account has to be online and the
+    /// message has to be one that can go on: otherwise [`Event::ForwardRefused`] says
+    /// so and nothing is sent.
+    pub fn forward(&self, from: &Jid, id: &MessageId, to: &[Jid]) {
+        let _ = self.commands.send(Cmd::Forward { from: from.clone(), id: id.clone(), to: to.to_vec() });
+    }
+
+    /// Asks who would see a status published now. [`Event::StatusReach`] answers.
+    pub fn ask_status_reach(&self) {
+        let _ = self.commands.send(Cmd::StatusReach);
+    }
+
+    /// Brings the file of a message (the sharp photo, the audio, the document) to
+    /// a private folder of this account and says where it is with
+    /// [`Event::MediaFetched`]. A file that was already brought is answered at
+    /// once, with no network. The folder is emptied whenever the account starts
+    /// or stops, so the path is only good for now: ask again next time.
+    pub fn fetch_media(&self, chat: &Jid, id: &MessageId, part: MediaPart) {
+        let _ = self.commands.send(Cmd::Fetch { chat: chat.clone(), id: id.clone(), part, asked: true });
+    }
+
+    /// As [`AccountHandle::fetch_media`], for a file nobody asked to open (a sticker
+    /// the conversation wants to draw): when the servers no longer have it, that is
+    /// the answer, and the phone is not asked to send it again.
+    pub fn fetch_media_unasked(&self, chat: &Jid, id: &MessageId, part: MediaPart) {
+        let _ = self.commands.send(Cmd::Fetch { chat: chat.clone(), id: id.clone(), part, asked: false });
+    }
+
+    /// Says that the picture of a person or a group is on screen and would be nice to
+    /// have. One that is not kept, or was last looked up long ago, is asked of the
+    /// server, a few at a time and never twice; [`Event::AvatarChanged`] says when the
+    /// archive has it. Ask only for what the user is looking at.
+    pub fn want_avatar(&self, jid: &Jid) {
+        let _ = self.commands.send(Cmd::Avatar { jid: jid.clone() });
+    }
+
+    /// Sends again a message that failed to go out. It goes to the end of its chat and
+    /// waits like a new one. An attachment can only be tried again while its prepared file
+    /// is kept, which is for a week after it failed; nothing happens otherwise.
+    pub fn retry_send(&self, chat: &Jid, id: &MessageId) {
+        let _ = self.commands.send(Cmd::Retry { chat: chat.clone(), id: id.clone() });
+    }
+
+    /// Throws away a message that failed to go out, with its prepared file. A message that
+    /// is waiting or was sent is left alone.
+    pub fn discard_send(&self, chat: &Jid, id: &MessageId) {
+        let _ = self.commands.send(Cmd::Discard { chat: chat.clone(), id: id.clone() });
+    }
+
+    /// Gives up on a message that has not gone out yet: one that waits for the connection, or
+    /// an attachment that is going up (the upload stops). It becomes a message that failed,
+    /// which can be sent again or thrown away. If the server had already taken it, it stays sent.
+    pub fn cancel_send(&self, chat: &Jid, id: &MessageId) {
+        let _ = self.commands.send(Cmd::Cancel { chat: chat.clone(), id: id.clone() });
+    }
+
+    /// Changes the words of a message this account sent. Nothing is stored until the server
+    /// has taken the change: the message then shows the new words, marked as edited, and
+    /// [`Event::MessagesChanged`] says so. If it could not be done (the account is offline,
+    /// the server refused), [`Event::ChangeRefused`] says so and the message stays as it was.
+    /// WhatsApp only lets a text be edited for some minutes after it was sent.
+    pub fn edit_message(&self, chat: &Jid, id: &MessageId, text: &str) {
+        let change = Change::Edited(text.to_owned());
+        let _ = self.commands.send(Cmd::Change { chat: chat.clone(), id: id.clone(), change });
+    }
+
+    /// Takes back, for everyone in the chat, a message this account sent. It works like
+    /// [`AccountHandle::edit_message`]; what the message was is then erased here too.
+    pub fn revoke_message(&self, chat: &Jid, id: &MessageId) {
+        let _ = self.commands.send(Cmd::Change { chat: chat.clone(), id: id.clone(), change: Change::Revoked });
+    }
+
+    /// Answers a message of the chat with an emoji, or, with `None`, takes the answer
+    /// back. Anybody's message can be answered. It works like
+    /// [`AccountHandle::edit_message`]: the archive changes when the server took it.
+    pub fn react(&self, chat: &Jid, id: &MessageId, emoji: Option<&str>) {
+        let change = Change::Reacted(emoji.map(str::to_owned));
+        let _ = self.commands.send(Cmd::Change { chat: chat.clone(), id: id.clone(), change });
+    }
+
+    /// Starts a conversation with a phone number (digits only, with the country code).
+    /// The server is asked whether the number is on WhatsApp and under which address;
+    /// [`Event::NumberFound`] brings the answer, and the chat exists by then.
+    pub fn start_chat(&self, phone: &str) {
+        let _ = self.commands.send(Cmd::FindNumber { phone: phone.to_owned() });
+    }
+
+    /// Asks the server what the account is set to on WhatsApp (privacy, who is blocked, the
+    /// name and the line about itself); [`Event::Settings`] brings the answer.
+    pub fn ask_settings(&self) {
+        let _ = self.commands.send(Cmd::Settings);
+    }
+
+    /// Changes one setting of the account on WhatsApp, on every device. When the server
+    /// takes it, [`Event::Settings`] brings everything as it is now; otherwise nothing
+    /// changes and [`Event::SettingNotChanged`] says so.
+    pub fn change_setting(&self, change: zapspace_wa::SettingChange) {
+        let _ = self.commands.send(Cmd::ChangeSetting { change });
+    }
+
+    /// Asks the server who is in a group; [`Event::GroupMembers`] brings the answer. A text
+    /// sent to the group with "@" and the digits of a member's address points at them.
+    pub fn ask_group_members(&self, chat: &Jid) {
+        let _ = self.commands.send(Cmd::GroupMembers { chat: chat.clone() });
+    }
+
+    /// Pins a chat to the top of the list, or lets it go. A pin is kept in this app only,
+    /// so there may be as many as the user likes (WhatsApp keeps three) and it works with
+    /// the account offline; the phone does not show it. Letting go of a chat that was
+    /// pinned on the phone does ask the server, and [`Event::ChatRefused`] says when that
+    /// could not be done. [`Event::ChatsChanged`] follows either way.
+    pub fn pin_chat(&self, chat: &Jid, pinned: bool) {
+        let _ = self.commands.send(Cmd::Pin { chat: chat.clone(), pinned });
+    }
+
+    /// Deletes a chat on every device of the account, the phone included, and then here,
+    /// with everything kept of it: the messages, their small pictures, the files that
+    /// were brought to be seen and the ones waiting to go out. [`Event::ChatsChanged`]
+    /// follows. With the account away, or when the server does not take it, nothing is
+    /// deleted anywhere and [`Event::ChatNotDeleted`] says so.
+    pub fn delete_chat(&self, chat: &Jid) {
+        let _ = self.commands.send(Cmd::DeleteChat { chat: chat.clone() });
+    }
+
+    /// Refuses a call that is ringing ([`Event::Call`] told its id). The caller hears that
+    /// it was declined; the account's other devices stop ringing.
+    pub fn reject_call(&self, id: &str) {
+        let _ = self.commands.send(Cmd::RejectCall { id: id.to_owned() });
+    }
+
+    /// Answers a voice call that is ringing; its sound goes through `audio`.
+    /// [`Event::Call`] tells when the two sides hear each other, or that it failed.
+    /// With `video`, and when the caller offered pictures, the call has them too.
+    pub fn answer_call(&self, id: &str, audio: zapspace_wa::CallAudio, video: Option<zapspace_wa::CallVideo>) {
+        let _ = self.commands.send(Cmd::Call(Box::new(Command::AnswerCall { id: id.to_owned(), audio, video })));
+    }
+
+    /// Calls `to`, voice only. [`Event::Call`] brings the call's id while it rings there,
+    /// then what becomes of it; a call that could not even start comes with no id.
+    /// With `video` it is a call with pictures.
+    pub fn place_call(&self, to: &Jid, audio: zapspace_wa::CallAudio, video: Option<zapspace_wa::CallVideo>) {
+        let _ = self.commands.send(Cmd::Call(Box::new(Command::PlaceCall { to: to.clone(), audio, video })));
+    }
+
+    /// Stops sending the camera's pictures in a call that has them, or sends them again.
+    pub fn call_camera(&self, id: &str, on: bool) {
+        let _ = self.commands.send(Cmd::Call(Box::new(Command::CallCamera { id: id.to_owned(), on })));
+    }
+
+    /// Ends a call answered or placed here.
+    pub fn hang_up(&self, id: &str) {
+        let _ = self.commands.send(Cmd::Call(Box::new(Command::HangUp { id: id.to_owned() })));
+    }
+
+    /// Closes or opens the microphone of a call, and tells the other side.
+    pub fn mute_call(&self, id: &str, muted: bool) {
+        let _ = self.commands.send(Cmd::Call(Box::new(Command::MuteCall { id: id.to_owned(), muted })));
+    }
+
+    /// Mutes a chat until `until` ([`Timestamp::MAX`] for good), or, with `None`, lets it
+    /// ring again. Answered like [`AccountHandle::pin_chat`].
+    pub fn mute_chat(&self, chat: &Jid, until: Option<Timestamp>) {
+        let mut meta = ChatMeta::new(chat.clone());
+        meta.muted_until = Some(until);
+        let _ = self.commands.send(Cmd::SetChat { meta });
+    }
+
+    /// The user opened or read a chat: clears its unread count and tells the
+    /// senders.
+    pub fn mark_read(&self, chat: &Jid) {
+        let _ = self.commands.send(Cmd::MarkRead { chat: chat.clone() });
+    }
+
+    /// Connects again after a stop, a logout or a refusal. With `pair_phone`
+    /// an unlinked account asks for a code to type on the phone instead of
+    /// showing a QR code.
+    pub fn start(&self, pair_phone: Option<String>) {
+        let _ = self.commands.send(Cmd::Start { pair_phone });
+    }
+
+    /// Disconnects. The data stays and the account can be started again.
+    pub fn stop(&self) {
+        let _ = self.commands.send(Cmd::Stop);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The actor
+// ---------------------------------------------------------------------------
+
+pub(crate) struct Actor {
+    pub(crate) shared: Arc<Shared>,
+    pub(crate) backend: Arc<dyn Backend>,
+    pub(crate) focus: watch::Receiver<Focus>,
+    pub(crate) commands: mpsc::UnboundedReceiver<Cmd>,
+    pub(crate) device_key: SecretKey,
+    pub(crate) pair_phone: Option<String>,
+    pub(crate) timing: Timing,
+    pub(crate) backoff: Backoff,
+    /// The files being downloaded right now, so that one is not asked for twice.
+    pub(crate) fetching: Arc<Mutex<HashSet<PathBuf>>>,
+    pub(crate) avatars: Arc<Mutex<Avatars>>,
+    /// Whether this run already looked for who people are.
+    pub(crate) met_people: bool,
+    /// For every address that hides a phone number that is known, the address of the
+    /// number: one person has one chat, kept under the number. Read from the archive
+    /// when the first event arrives.
+    pub(crate) homes: Option<HashMap<Jid, Jid>>,
+}
+
+/// State of the session that is running right now.
+struct Live {
+    commands: mpsc::Sender<Command>,
+    /// Texts handed to the backend and not yet confirmed.
+    in_flight: HashSet<MessageId>,
+    online: bool,
+    online_since: Option<Instant>,
+    presence_sent: Option<bool>,
+    /// The backend reported a state that retrying cannot fix.
+    terminal: bool,
+}
+
+enum Ending {
+    Idle,
+    Exit { unlink: bool, done: Option<oneshot::Sender<()>> },
+}
+
+enum End {
+    /// Nothing is running; wait for the app to say what to do.
+    Idle,
+    /// The session died unexpectedly: retry after a back-off.
+    Crashed,
+    Exit,
+}
+
+enum Waited {
+    Elapsed,
+    Idle,
+    Exit,
+}
+
+/// A chat's muting, as far as alerts are concerned.
+struct Quiet {
+    muted_until: Option<Timestamp>,
+    archived: bool,
+}
+
+impl Quiet {
+    fn is_quiet(&self, now: Timestamp) -> bool {
+        self.archived || self.muted_until.is_some_and(|until| until > now)
+    }
+}
+
+struct Ingested {
+    outcome: IngestOutcome,
+    messages: Vec<Message>,
+    quiet: HashMap<Jid, Quiet>,
+}
+
+impl Actor {
+    pub(crate) async fn run(mut self) {
+        self.run_until_told_to_exit().await;
+        // Nothing readable outlives the session.
+        viewing::empty(&self.shared.dirs.viewing());
+    }
+
+    async fn run_until_told_to_exit(&mut self) {
+        info!(account = ?self.shared.id, "account started");
+        self.refresh_unread().await;
+        self.sweep_outbox().await;
+        viewing::empty(&self.shared.dirs.viewing());
+        let mut running = true;
+        loop {
+            if !running {
+                if self.idle().await {
+                    return;
+                }
+                running = true;
+                continue;
+            }
+            match self.run_session().await {
+                End::Exit => return,
+                End::Idle => running = false,
+                End::Crashed => {
+                    let delay = self.backoff.next_delay();
+                    let attempt = self.backoff.attempt();
+                    warn!(account = ?self.shared.id, attempt, ?delay, "connection lost, retrying");
+                    self.shared.set_state(LinkState::Reconnecting { attempt });
+                    match self.backoff_wait(delay).await {
+                        Waited::Elapsed => {}
+                        Waited::Idle => running = false,
+                        Waited::Exit => return,
+                    }
+                }
+            }
+        }
+    }
+
+    // -- the waiting rooms ---------------------------------------------------
+
+    /// Nothing is connected. Returns `true` when the actor should exit, `false`
+    /// when it should start a session.
+    async fn idle(&mut self) -> bool {
+        loop {
+            match self.commands.recv().await {
+                None => return true,
+                Some(Cmd::Start { pair_phone }) => {
+                    self.pair_phone = pair_phone;
+                    self.backoff.reset();
+                    return false;
+                }
+                Some(Cmd::Stop) => {}
+                Some(Cmd::Shutdown { done } | Cmd::Remove { done, .. }) => {
+                    let _ = done.send(());
+                    return true;
+                }
+                Some(Cmd::SendText { chat, id, text, quote }) => {
+                    self.store_pending(chat, id, text, quote).await;
+                }
+                Some(Cmd::SendMedia { chat, id, media }) => {
+                    self.store_pending_media(chat, id, media).await;
+                }
+                Some(Cmd::MarkRead { chat }) => self.read_offline(&chat).await,
+                Some(Cmd::Fetch { chat, id, part, asked }) => self.fetch(None, chat, id, part, asked).await,
+                Some(Cmd::Retry { chat, id }) => {
+                    self.retry(&chat, id).await;
+                }
+                Some(Cmd::Discard { chat, id }) => self.discard(&chat, id).await,
+                Some(Cmd::Cancel { chat, id }) => self.apply_status(&chat, vec![id], DeliveryStatus::Failed).await,
+                Some(Cmd::Forward { .. }) => self.refuse_forward(),
+                Some(Cmd::DeleteChat { chat }) => self.delete_chat(None, chat).await,
+                Some(Cmd::Change { chat, id, .. }) => self.refuse_change(chat, id),
+                Some(Cmd::Avatar { jid }) => self.want_avatar(None, jid),
+                Some(Cmd::StatusReach) => self.status_reach(None),
+                Some(Cmd::FindNumber { phone }) => self.number_found(phone, Err(())),
+                Some(Cmd::GroupMembers { chat }) => self.group_members(None, chat),
+                Some(Cmd::Settings) => self.settings(None),
+                Some(Cmd::ChangeSetting { change }) => self.change_setting(None, change),
+                Some(Cmd::SetChat { meta }) => self.refuse_chat(meta.jid),
+                Some(Cmd::Pin { chat, pinned }) => self.pin_here(None, chat, pinned).await,
+                // Nothing rings while the account is away.
+                Some(Cmd::RejectCall { .. }) => {}
+                Some(Cmd::Call(command)) => self.refuse_call(*command),
+            }
+        }
+    }
+
+    async fn backoff_wait(&mut self, delay: Duration) -> Waited {
+        let deadline = Instant::now() + delay;
+        loop {
+            tokio::select! {
+                () = sleep_until(deadline) => return Waited::Elapsed,
+                command = self.commands.recv() => match command {
+                    None => return Waited::Exit,
+                    Some(Cmd::Start { pair_phone }) => {
+                        self.pair_phone = pair_phone;
+                        self.backoff.reset();
+                        return Waited::Elapsed;
+                    }
+                    Some(Cmd::Stop) => {
+                        self.shared.set_state(LinkState::Stopped);
+                        return Waited::Idle;
+                    }
+                    Some(Cmd::Shutdown { done } | Cmd::Remove { done, .. }) => {
+                        let _ = done.send(());
+                        return Waited::Exit;
+                    }
+                    Some(Cmd::SendText { chat, id, text, quote }) => {
+                        self.store_pending(chat, id, text, quote).await;
+                    }
+                    Some(Cmd::SendMedia { chat, id, media }) => {
+                        self.store_pending_media(chat, id, media).await;
+                    }
+                    Some(Cmd::MarkRead { chat }) => self.read_offline(&chat).await,
+                    Some(Cmd::Fetch { chat, id, part, asked }) => self.fetch(None, chat, id, part, asked).await,
+                    Some(Cmd::Retry { chat, id }) => {
+                        self.retry(&chat, id).await;
+                    }
+                    Some(Cmd::Discard { chat, id }) => self.discard(&chat, id).await,
+                    Some(Cmd::Cancel { chat, id }) => {
+                        self.apply_status(&chat, vec![id], DeliveryStatus::Failed).await;
+                    }
+                    Some(Cmd::Change { chat, id, .. }) => self.refuse_change(chat, id),
+                    Some(Cmd::Forward { .. }) => self.refuse_forward(),
+                    Some(Cmd::DeleteChat { chat }) => self.delete_chat(None, chat).await,
+                    Some(Cmd::Avatar { jid }) => self.want_avatar(None, jid),
+                    Some(Cmd::StatusReach) => self.status_reach(None), Some(Cmd::FindNumber { phone }) => self.number_found(phone, Err(())),
+                Some(Cmd::GroupMembers { chat }) => self.group_members(None, chat),
+                Some(Cmd::Settings) => self.settings(None),
+                Some(Cmd::ChangeSetting { change }) => self.change_setting(None, change),
+                    Some(Cmd::SetChat { meta }) => self.refuse_chat(meta.jid),
+                    Some(Cmd::Pin { chat, pinned }) => self.pin_here(None, chat, pinned).await,
+                    Some(Cmd::RejectCall { .. }) => {}
+                    Some(Cmd::Call(command)) => self.refuse_call(*command),
+                },
+            }
+        }
+    }
+
+    // -- one session -----------------------------------------------------------
+
+    async fn run_session(&mut self) -> End {
+        let context = AccountContext {
+            id: self.shared.id,
+            dirs: self.shared.dirs.clone(),
+            device_key: self.device_key.clone(),
+            pair_phone: self.pair_phone.clone(),
+        };
+        let Session { commands, mut events, mut task } = self.backend.clone().start(context);
+        let mut live = Live {
+            commands,
+            in_flight: HashSet::new(),
+            online: false,
+            online_since: None,
+            presence_sent: None,
+            terminal: false,
+        };
+        self.shared.set_state(LinkState::Connecting);
+
+        let mut events_open = true;
+        let mut focus_open = true;
+        let mut task_result = None;
+        let ending = loop {
+            tokio::select! {
+                event = events.recv(), if events_open => match event {
+                    Some(event) => self.on_event(&mut live, event).await,
+                    None => events_open = false,
+                },
+                command = self.commands.recv() => match command {
+                    Some(command) => {
+                        if let Some(ending) = self.on_command(&mut live, command).await {
+                            break Some(ending);
+                        }
+                    }
+                    None => break Some(Ending::Exit { unlink: false, done: None }),
+                },
+                changed = self.focus.changed(), if focus_open => match changed {
+                    Ok(()) => self.apply_presence(&mut live).await,
+                    Err(_) => focus_open = false,
+                },
+                result = &mut task => {
+                    task_result = Some(result);
+                    break None;
+                }
+            }
+        };
+
+        match ending {
+            Some(ending) => {
+                let unlink = matches!(ending, Ending::Exit { unlink: true, .. });
+                self.stop_backend(&mut live, &mut events, &mut task, unlink).await;
+                match ending {
+                    Ending::Idle => {
+                        if !live.terminal {
+                            self.shared.set_state(LinkState::Stopped);
+                        }
+                        End::Idle
+                    }
+                    Ending::Exit { done, .. } => {
+                        if let Some(done) = done {
+                            let _ = done.send(());
+                        }
+                        End::Exit
+                    }
+                }
+            }
+            None => {
+                // The task is gone; whatever it said last may still be queued.
+                while let Ok(event) = events.try_recv() {
+                    self.on_event(&mut live, event).await;
+                }
+                if let Some(Err(error)) = &task_result {
+                    error!(account = ?self.shared.id, panicked = error.is_panic(), "backend task failed");
+                }
+                if live.online_since.is_some_and(|since| since.elapsed() >= self.timing.stable_after) {
+                    self.backoff.reset();
+                }
+                if live.terminal { End::Idle } else { End::Crashed }
+            }
+        }
+    }
+
+    /// Asks the backend to stop and keeps handling its last events (they may
+    /// carry messages) until it has, or until the grace period is over.
+    async fn stop_backend(
+        &mut self,
+        live: &mut Live,
+        events: &mut mpsc::Receiver<WaEvent>,
+        task: &mut JoinHandle<()>,
+        unlink: bool,
+    ) {
+        let command = if unlink { Command::Logout } else { Command::Shutdown };
+        let deadline = Instant::now() + self.timing.stop_grace;
+        let _ = timeout(self.timing.stop_grace, live.commands.send(command)).await;
+        let mut events_open = true;
+        loop {
+            tokio::select! {
+                _ = &mut *task => break,
+                event = events.recv(), if events_open => match event {
+                    Some(event) => self.on_event(live, event).await,
+                    None => events_open = false,
+                },
+                () = sleep_until(deadline) => {
+                    warn!(account = ?self.shared.id, "backend did not stop in time, aborting it");
+                    task.abort();
+                    break;
+                }
+            }
+        }
+        while let Ok(event) = events.try_recv() {
+            self.on_event(live, event).await;
+        }
+    }
+
+    // -- commands from the app ---------------------------------------------------
+
+    async fn on_command(&mut self, live: &mut Live, command: Cmd) -> Option<Ending> {
+        match command {
+            Cmd::SendText { chat, id, text, quote } => {
+                if self.store_pending(chat.clone(), id.clone(), text.clone(), quote.clone()).await {
+                    self.dispatch(live, chat, id, text, quote).await;
+                }
+                None
+            }
+            Cmd::Forward { from, id, to } => {
+                self.forward(live, from, id, to).await;
+                None
+            }
+            Cmd::DeleteChat { chat } => {
+                self.delete_chat(Some(live), chat).await;
+                None
+            }
+            Cmd::SendMedia { chat, id, media } => {
+                if self.store_pending_media(chat.clone(), id.clone(), media.clone()).await {
+                    self.dispatch_media(live, chat, id, media).await;
+                }
+                None
+            }
+            Cmd::MarkRead { chat } => {
+                self.read_chat(live, &chat, None).await;
+                None
+            }
+            Cmd::Fetch { chat, id, part, asked } => {
+                self.fetch(Some(live), chat, id, part, asked).await;
+                None
+            }
+            Cmd::Avatar { jid } => {
+                self.want_avatar(Some(live), jid);
+                None
+            }
+            Cmd::FindNumber { phone } => {
+                self.find_number(live, phone);
+                None
+            }
+            Cmd::GroupMembers { chat } => {
+                self.group_members(Some(live), chat);
+                None
+            }
+            Cmd::Settings => {
+                self.settings(Some(live));
+                None
+            }
+            Cmd::ChangeSetting { change } => {
+                self.change_setting(Some(live), change);
+                None
+            }
+            Cmd::StatusReach => {
+                self.status_reach(Some(live));
+                None
+            }
+            Cmd::SetChat { meta } => {
+                self.set_chat(live, meta);
+                None
+            }
+            Cmd::Pin { chat, pinned } => {
+                self.pin_here(Some(live), chat, pinned).await;
+                None
+            }
+            Cmd::RejectCall { id } => {
+                let _ = live.commands.try_send(Command::RejectCall { id });
+                None
+            }
+            Cmd::Call(command) => {
+                if let Err(refused) = live.commands.try_send(*command) {
+                    self.refuse_call(refused.into_inner());
+                }
+                None
+            }
+            Cmd::Retry { chat, id } => {
+                if self.retry(&chat, id).await {
+                    self.flush_outbox(live).await;
+                }
+                None
+            }
+            Cmd::Discard { chat, id } => {
+                self.discard(&chat, id).await;
+                None
+            }
+            Cmd::Cancel { chat, id } => {
+                // The backend stops what it can; whatever it answers, the message is no longer waiting.
+                if live.in_flight.contains(&id) {
+                    let _ = live.commands.try_send(Command::CancelSend { id: id.clone() });
+                }
+                self.apply_status(&chat, vec![id], DeliveryStatus::Failed).await;
+                None
+            }
+            Cmd::Change { chat, id, change } => {
+                // Not kept for later: a correction that goes out an hour afterwards helps nobody.
+                let command = match change {
+                    Change::Edited(text) => Some(Command::Edit { chat: chat.clone(), id: id.clone(), text }),
+                    Change::Revoked => Some(Command::Revoke { chat: chat.clone(), id: id.clone() }),
+                    Change::Reacted(emoji) => {
+                        // The server wants to know whose message it is.
+                        let (of, which) = (chat.clone(), id.clone());
+                        let found = self.blocking(move |archive| archive.message(&of, &which)).await;
+                        self.checked(found).flatten().map(|stored| {
+                            let author = (!stored.message.from_me).then_some(stored.message.sender);
+                            Command::React { chat: chat.clone(), id: id.clone(), author, emoji }
+                        })
+                    }
+                };
+                // A status is taken back for the people it reaches, who are worked out on the side.
+                if let Some(Command::Revoke { chat, id }) = command.as_ref().filter(|_| live.online)
+                    && chat.is_status()
+                {
+                    let (commands, shared, chat, id) =
+                        (live.commands.clone(), self.shared.clone(), chat.clone(), id.clone());
+                    tokio::spawn(async move {
+                        let to = status_people(&commands, shared.archive.clone()).await.map(|(_, people)| people);
+                        let asked = match to {
+                            Some(to) if !to.is_empty() => {
+                                commands.send(Command::RevokeStatus { id: id.clone(), to }).await.is_ok()
+                            }
+                            _ => false,
+                        };
+                        if !asked {
+                            shared.emit(Event::ChangeRefused { account: shared.id, chat, message: id });
+                        }
+                    });
+                    return None;
+                }
+                let sent = live.online && command.is_some_and(|command| live.commands.try_send(command).is_ok());
+                if !sent {
+                    self.refuse_change(chat, id);
+                }
+                None
+            }
+            // Already running.
+            Cmd::Start { .. } => None,
+            Cmd::Stop => Some(Ending::Idle),
+            Cmd::Shutdown { done } => Some(Ending::Exit { unlink: false, done: Some(done) }),
+            Cmd::Remove { unlink, done } => Some(Ending::Exit { unlink, done: Some(done) }),
+        }
+    }
+
+    /// Deletes a chat on every device of the account and, once the server took that,
+    /// here too. With the account away nothing is deleted anywhere.
+    async fn delete_chat(&mut self, live: Option<&mut Live>, chat: Jid) {
+        let shared = self.shared.clone();
+        let refuse = |shared: &Shared, chat: Jid| shared.emit(Event::ChatNotDeleted { account: shared.id, chat });
+        let Some(commands) = live.filter(|live| live.online).map(|live| live.commands.clone()) else {
+            refuse(&shared, chat);
+            return;
+        };
+        let target = chat.clone();
+        let result = self.blocking(move |archive| archive.page(&target, None, 1)).await;
+        let Some(page) = self.checked(result) else {
+            return;
+        };
+        let last = page.messages.first().map(|stored| zapspace_wa::LastMessage {
+            id: stored.message.id.clone(),
+            author: (!stored.message.from_me).then(|| stored.message.sender.clone()),
+            timestamp: stored.message.timestamp,
+        });
+        let (reply, answer) = oneshot::channel();
+        if commands.try_send(Command::DeleteChat { chat: chat.clone(), last, reply }).is_err() {
+            refuse(&shared, chat);
+            return;
+        }
+        tokio::spawn(async move {
+            if answer.await.unwrap_or(false) {
+                delete_here(&shared, chat).await;
+            } else {
+                refuse(&shared, chat);
+            }
+        });
+    }
+
+    fn refuse_forward(&self) {
+        self.shared.emit(Event::ForwardRefused { account: self.shared.id });
+    }
+
+    /// Sends a kept message on to other chats: a copy is stored in each, on its way
+    /// out, and the backend is handed what the message was made of.
+    async fn forward(&mut self, live: &mut Live, from: Jid, id: MessageId, to: Vec<Jid>) {
+        let found = self
+            .blocking(move |archive| {
+                let Some(stored) = archive.message(&from, &id)? else {
+                    return Ok(None);
+                };
+                let thumb = archive.thumbnail(stored.seq)?;
+                Ok(Some((stored.message, thumb)))
+            })
+            .await;
+        let Some(Some((original, thumb))) = self.checked(found) else {
+            return self.refuse_forward();
+        };
+        let words = original.text.as_deref().is_some_and(|text| !text.is_empty());
+        let can_go = match original.kind {
+            MessageKind::Revoked | MessageKind::System | MessageKind::Unsupported => false,
+            MessageKind::Text => words,
+            // An attachment goes by its keys, which are in what was kept of it.
+            _ => original.raw.is_some(),
+        };
+        if !live.online || !can_go {
+            return self.refuse_forward();
+        }
+        let own = self.shared.profile().phone.map(|phone| Jid::new(format!("{phone}@s.whatsapp.net")));
+        for chat in to {
+            let id = MessageId::generate();
+            let media = original.media.clone().map(|mut info| {
+                info.thumbnail = thumb.clone();
+                info
+            });
+            let copy = Message {
+                id: id.clone(),
+                chat: chat.clone(),
+                sender: own.clone().unwrap_or_else(|| chat.clone()),
+                sender_name: None,
+                from_me: true,
+                timestamp: Timestamp::now(),
+                kind: original.kind,
+                text: original.text.clone(),
+                status: DeliveryStatus::Pending,
+                edited: false,
+                media,
+                raw: original.raw.clone(),
+                quote: None,
+            };
+            let result = self.blocking(move |archive| archive.ingest(Origin::Live, &[copy])).await;
+            let Some(outcome) = self.checked(result) else {
+                continue;
+            };
+            self.shared.emit(Event::ChatsChanged { account: self.shared.id, chats: outcome.chats });
+            self.shared.emit(Event::MessagesChanged { account: self.shared.id, chat: chat.clone() });
+            live.in_flight.insert(id.clone());
+            let command = Command::Forward {
+                chat: chat.clone(),
+                id: id.clone(),
+                text: original.text.clone(),
+                raw: original.raw.clone(),
+            };
+            let sent =
+                timeout(self.timing.stop_grace, live.commands.send(command)).await.is_ok_and(|sent| sent.is_ok());
+            if !sent {
+                live.in_flight.remove(&id);
+                self.apply_status(&chat, vec![id], DeliveryStatus::Failed).await;
+            }
+        }
+    }
+
+    /// Stores a text as pending. It is the outbox: if it cannot be sent now it
+    /// is sent when the account is next online.
+    async fn store_pending(&mut self, chat: Jid, id: MessageId, text: String, quote: Option<Quote>) -> bool {
+        let sender = match self.shared.profile().phone {
+            Some(phone) => Jid::new(format!("{phone}@s.whatsapp.net")),
+            None => chat.clone(),
+        };
+        let message = Message {
+            id,
+            chat: chat.clone(),
+            sender,
+            sender_name: None,
+            from_me: true,
+            timestamp: Timestamp::now(),
+            kind: MessageKind::Text,
+            text: Some(text),
+            status: DeliveryStatus::Pending,
+            edited: false,
+            media: None,
+            raw: None,
+            quote,
+        };
+        let result = self.blocking(move |archive| archive.ingest(Origin::Live, &[message])).await;
+        let Some(outcome) = self.checked(result) else {
+            return false;
+        };
+        self.shared.emit(Event::ChatsChanged { account: self.shared.id, chats: outcome.chats });
+        self.shared.emit(Event::MessagesChanged { account: self.shared.id, chat });
+        true
+    }
+
+    /// Hands a stored text to the backend if the account is online.
+    async fn dispatch(&mut self, live: &mut Live, chat: Jid, id: MessageId, text: String, quote: Option<Quote>) {
+        if !live.online || live.in_flight.contains(&id) {
+            return;
+        }
+        live.in_flight.insert(id.clone());
+        if chat.is_status() {
+            // As with a photo: who it is for is worked out on the side.
+            let card = self.shared.status_cards.lock().unwrap_or_else(PoisonError::into_inner).get(&id).cloned();
+            let StatusCard { background, link } = card.unwrap_or(StatusCard { background: PLAIN_CARD, link: None });
+            let (commands, archive) = (live.commands.clone(), self.shared.archive.clone());
+            tokio::spawn(async move {
+                let to = status_people(&commands, archive).await.map(|(_, people)| people).unwrap_or_default();
+                let _ = commands.send(Command::PostStatusText { id, text, background, link, to }).await;
+            });
+            return;
+        }
+        // What was kept of the answered message goes along, so the other side sees its
+        // picture too. Not finding it is no reason not to answer.
+        let reply = match quote {
+            Some(quote) => {
+                let (of, answered) = (chat.clone(), quote.id.clone());
+                // An answer to a status goes to its author's chat, but the status is kept
+                // with the statuses.
+                let found = self
+                    .blocking(move |archive| {
+                        if let Some(stored) = archive.message(&of, &answered)? {
+                            return Ok(Some((stored, false)));
+                        }
+                        Ok(archive.message(&Jid::new(Jid::STATUS), &answered)?.map(|stored| (stored, true)))
+                    })
+                    .await;
+                let found = found.ok().flatten();
+                let from_status = found.as_ref().is_some_and(|(_, status)| *status);
+                let raw = found.and_then(|(stored, _)| stored.message.raw);
+                Some(Reply { quote, raw, from_status })
+            }
+            None => None,
+        };
+        let command = Command::SendText { chat, id: id.clone(), text, reply };
+        let sent =
+            timeout(self.timing.stop_grace, live.commands.send(command)).await.is_ok_and(|result| result.is_ok());
+        if !sent {
+            // It stays pending in the archive and goes out on the next flush.
+            live.in_flight.remove(&id);
+        }
+    }
+
+    /// Puts a message that failed back in the outbox. Returns whether it is waiting again.
+    async fn retry(&mut self, chat: &Jid, id: MessageId) -> bool {
+        let target = chat.clone();
+        let result = self.blocking(move |archive| archive.retry_failed(&target, &id, Timestamp::now())).await;
+        let waiting = self.checked(result).unwrap_or(false);
+        if waiting {
+            self.shared.emit(Event::ChatsChanged { account: self.shared.id, chats: vec![chat.clone()] });
+            self.shared.emit(Event::MessagesChanged { account: self.shared.id, chat: chat.clone() });
+        }
+        waiting
+    }
+
+    /// Throws away a message that failed, and the file that was prepared for it.
+    async fn discard(&mut self, chat: &Jid, id: MessageId) {
+        let target = chat.clone();
+        let outbox = self.shared.dirs.outbox();
+        let result = self
+            .blocking(move |archive| {
+                let discarded = archive.discard_failed(&target, &id)?;
+                if let Some(Some(file)) = &discarded {
+                    delete_prepared(&outbox, file);
+                }
+                Ok(discarded.is_some())
+            })
+            .await;
+        if self.checked(result).unwrap_or(false) {
+            self.shared.emit(Event::ChatsChanged { account: self.shared.id, chats: vec![chat.clone()] });
+            self.shared.emit(Event::MessagesChanged { account: self.shared.id, chat: chat.clone() });
+        }
+    }
+
+    /// Stores an attachment as pending, together with the path of its prepared
+    /// file: the media half of the outbox. Same promise as for a text.
+    async fn store_pending_media(&mut self, chat: Jid, id: MessageId, media: OutgoingMedia) -> bool {
+        let sender = match self.shared.profile().phone {
+            Some(phone) => Jid::new(format!("{phone}@s.whatsapp.net")),
+            None => chat.clone(),
+        };
+        let message = Message {
+            id,
+            chat: chat.clone(),
+            sender,
+            sender_name: None,
+            from_me: true,
+            timestamp: Timestamp::now(),
+            kind: media.kind,
+            text: media.caption.clone(),
+            status: DeliveryStatus::Pending,
+            edited: false,
+            media: Some(media.info.clone()),
+            raw: None,
+            quote: None,
+        };
+        let file = media.path;
+        let result = self.blocking(move |archive| archive.queue_media(&message, &file)).await;
+        let Some(outcome) = self.checked(result) else {
+            return false;
+        };
+        self.shared.emit(Event::ChatsChanged { account: self.shared.id, chats: outcome.chats });
+        self.shared.emit(Event::MessagesChanged { account: self.shared.id, chat });
+        true
+    }
+
+    /// Hands a stored attachment to the backend if the account is online.
+    async fn dispatch_media(&mut self, live: &mut Live, chat: Jid, id: MessageId, media: OutgoingMedia) {
+        if !live.online || live.in_flight.contains(&id) {
+            return;
+        }
+        if !media.path.is_file() {
+            // Nothing to upload (the file was removed behind our back): say so
+            // now, instead of making the backend find out.
+            warn!(account = ?self.shared.id, "the file of an attachment is gone");
+            self.apply_status(&chat, vec![id], DeliveryStatus::Failed).await;
+            return;
+        }
+        live.in_flight.insert(id.clone());
+        if chat.is_status() {
+            // Who it is for is worked out on the side, then it goes to the backend like
+            // any attachment. With nobody to name, the backend refuses it, and it fails
+            // as an attachment that could not be sent does.
+            let (commands, archive) = (live.commands.clone(), self.shared.archive.clone());
+            tokio::spawn(async move {
+                let to = match status_people(&commands, archive).await {
+                    Some((_, people)) => people,
+                    None => Vec::new(),
+                };
+                let _ = commands.send(Command::PostStatus { id, media, to }).await;
+            });
+            return;
+        }
+        let command = Command::SendMedia { chat, id: id.clone(), media };
+        let sent =
+            timeout(self.timing.stop_grace, live.commands.send(command)).await.is_ok_and(|result| result.is_ok());
+        if !sent {
+            // It stays pending in the archive and goes out on the next flush.
+            live.in_flight.remove(&id);
+        }
+    }
+
+    /// Sends every text and attachment that is still pending, oldest first so a
+    /// chat keeps its order. Runs whenever the account comes online, so it
+    /// covers what was written offline and what a crash interrupted.
+    async fn flush_outbox(&mut self, live: &mut Live) {
+        let result = self.blocking(|archive| Ok((archive.pending_outgoing(100)?, archive.pending_media(100)?))).await;
+        let Some((texts, media)) = self.checked(result) else {
+            return;
+        };
+        let mut queue: Vec<((Timestamp, i64), Pending)> = texts
+            .into_iter()
+            .map(|text| ((text.timestamp, text.seq), Pending::Text(text)))
+            .chain(media.into_iter().map(|media| ((media.timestamp, media.seq), Pending::Media(media))))
+            .collect();
+        queue.sort_by_key(|(order, _)| *order);
+
+        let now = Timestamp::now();
+        let max_age = self.timing.outbox_max_age.as_millis() as i64;
+        for ((timestamp, _), job) in queue {
+            let (chat, id) = match &job {
+                Pending::Text(text) => (&text.chat, &text.id),
+                Pending::Media(media) => (&media.chat, &media.id),
+            };
+            if live.in_flight.contains(id) {
+                continue;
+            }
+            if now.as_millis() - timestamp.as_millis() > max_age {
+                let (chat, id) = (chat.clone(), id.clone());
+                self.apply_status(&chat, vec![id], DeliveryStatus::Failed).await;
+                continue;
+            }
+            match job {
+                Pending::Text(text) => self.dispatch(live, text.chat, text.id, text.text, text.quote).await,
+                Pending::Media(media) => self.dispatch_media(live, media.chat, media.id, media.media).await,
+            }
+        }
+    }
+
+    // -- events from the backend ---------------------------------------------------
+
+    /// Where the chat with `jid` is kept: under the phone number, when `jid` is an
+    /// address that hides one that is known.
+    fn at_home(&self, jid: &mut Jid) {
+        if let Some(home) = self.homes.as_ref().and_then(|homes| homes.get(jid)) {
+            *jid = home.clone();
+        }
+    }
+
+    /// What the backend says about a chat is said about the chat it is kept in.
+    async fn bring_home(&mut self, event: &mut WaEvent) {
+        if self.homes.is_none() {
+            let read = self.blocking(|archive| archive.homes()).await;
+            self.homes = Some(self.checked(read).unwrap_or_default().into_iter().collect());
+        }
+        match event {
+            WaEvent::Messages { messages, .. } => {
+                messages.iter_mut().for_each(|message| self.at_home(&mut message.chat))
+            }
+            WaEvent::Chats(metas) => metas.iter_mut().for_each(|meta| self.at_home(&mut meta.jid)),
+            WaEvent::Call(call) => self.at_home(&mut call.from),
+            WaEvent::CallPeople { people, .. } => people.iter_mut().for_each(|person| self.at_home(&mut person.who)),
+            WaEvent::Changes { changes, .. } => changes.iter_mut().for_each(|change| self.at_home(&mut change.chat)),
+            WaEvent::Receipt { chat, .. } => self.at_home(chat),
+            WaEvent::Contacts(contacts) => {
+                // Learnt before it is stored, so that what arrives next already goes to the right chat.
+                let homes = self.homes.get_or_insert_default();
+                for contact in contacts.iter().filter(|contact| contact.jid.server() == "lid") {
+                    if let Some(phone) = contact.phone.as_deref().filter(|phone| !phone.is_empty()) {
+                        homes.insert(contact.jid.clone(), zapspace_store::home_of(phone));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    async fn on_event(&mut self, live: &mut Live, mut event: WaEvent) {
+        self.bring_home(&mut event).await;
+        match event {
+            WaEvent::State(state) => self.on_state(live, state).await,
+            WaEvent::Profile(profile) => self.on_profile(profile).await,
+            WaEvent::Messages { origin, messages, committed } => {
+                self.on_messages(live, origin, messages, committed).await;
+            }
+            WaEvent::Chats(metas) => self.on_chats(metas).await,
+            WaEvent::Call(call) => self.shared.emit(Event::Call { account: self.shared.id, call }),
+            WaEvent::CallPeople { id, people } => {
+                self.shared.emit(Event::CallPeople { account: self.shared.id, id, people });
+            }
+            WaEvent::Contacts(contacts) => self.on_contacts(contacts).await,
+            WaEvent::AvatarChanged(jid) => self.on_avatar_changed(jid).await,
+            WaEvent::Receipt { chat, ids, status } => self.apply_status(&chat, ids, status).await,
+            WaEvent::Changes { changes, committed } => self.on_changes(changes, committed).await,
+            WaEvent::ChangeRefused { chat, id } => self.refuse_change(chat, id),
+            WaEvent::Accepted { chat, id, raw, .. } => {
+                live.in_flight.remove(&id);
+                self.apply_status(&chat, vec![id.clone()], DeliveryStatus::Sent).await;
+                self.finish_sent(&chat, &id, raw).await;
+            }
+            WaEvent::Progress { chat, id, percent } => {
+                self.shared.emit(Event::SendProgress { account: self.shared.id, chat, message: id, percent });
+            }
+            WaEvent::Rejected { chat, id } => {
+                live.in_flight.remove(&id);
+                self.apply_status(&chat, vec![id], DeliveryStatus::Failed).await;
+            }
+            WaEvent::HistoryProgress(percent) => {
+                self.shared.emit(Event::HistoryProgress { account: self.shared.id, percent });
+            }
+        }
+    }
+
+    async fn on_state(&mut self, live: &mut Live, state: LinkState) {
+        debug!(account = ?self.shared.id, ?state, "link state");
+        match state {
+            LinkState::Online => {
+                live.online = true;
+                live.terminal = false;
+                live.online_since = Some(Instant::now());
+                live.presence_sent = None;
+                self.shared.set_state(state);
+                self.apply_presence(live).await;
+                self.flush_outbox(live).await;
+                self.expire_stories().await;
+                self.meet_people(live).await;
+                self.work_on_avatars(live);
+                return;
+            }
+            LinkState::LoggedOut | LinkState::NotLinked | LinkState::Blocked(_) => {
+                live.online = false;
+                live.terminal = true;
+            }
+            // Still alive, whatever it said before: if the backend ends now it
+            // is a crash to retry, not the end it had announced.
+            _ => {
+                live.online = false;
+                live.terminal = false;
+            }
+        }
+        self.shared.set_state(state);
+    }
+
+    /// Forgets what people posted more than a day ago: that is how long a status lasts.
+    async fn expire_stories(&mut self) {
+        let before = Timestamp::from_millis(Timestamp::now().as_millis() - STORY_LIFE.as_millis() as i64);
+        let result = self.blocking(move |archive| archive.expire_stories(before)).await;
+        if self.checked(result).is_some_and(|gone| gone > 0) {
+            let chats = vec![Jid::new(Jid::STATUS)];
+            self.shared.emit(Event::ChatsChanged { account: self.shared.id, chats });
+        }
+    }
+
+    async fn on_profile(&mut self, profile: Profile) {
+        let updated = self.shared.change_profile(|current| {
+            if let Some(phone) = &profile.phone {
+                current.phone = Some(phone.clone());
+            }
+            if let Some(name) = &profile.push_name {
+                current.push_name = Some(name.clone());
+            }
+            if let Some(business) = profile.business {
+                current.business = business;
+            }
+        });
+        let saved = updated.clone();
+        let result = self
+            .blocking(move |archive| {
+                if let Some(phone) = &saved.phone {
+                    archive.set_meta("profile.phone", phone)?;
+                }
+                if let Some(name) = &saved.push_name {
+                    archive.set_meta("profile.push_name", name)?;
+                }
+                archive.set_meta("profile.business", if saved.business { "1" } else { "0" })
+            })
+            .await;
+        self.checked(result);
+        self.shared.emit(Event::ProfileChanged(updated));
+    }
+
+    async fn on_chats(&mut self, metas: Vec<ChatMeta>) {
+        let jids: Vec<Jid> = metas.iter().map(|meta| meta.jid.clone()).collect();
+        let result = self.blocking(move |archive| archive.upsert_chats(&metas)).await;
+        if self.checked(result).is_some() {
+            self.shared.emit(Event::ChatsChanged { account: self.shared.id, chats: jids });
+            self.refresh_unread().await;
+        }
+    }
+
+    /// Stores who people are and tells the UI when it was news.
+    async fn on_contacts(&mut self, contacts: Vec<ContactInfo>) {
+        let result = self.blocking(move |archive| archive.learn_contacts(&contacts)).await;
+        if self.checked(result).is_some_and(|news| news > 0) {
+            self.shared.emit(Event::ContactsChanged { account: self.shared.id });
+            // Two chats of one person may have become one.
+            self.refresh_unread().await;
+        }
+    }
+
+    /// Once per run, when the account connects: finds the phone numbers behind the
+    /// addresses that hide them, and, for an account that knows nobody's saved name,
+    /// asks for the address book. That one is asked once in the life of the archive:
+    /// an account whose phone has no contacts saved is not asked at every start.
+    async fn meet_people(&mut self, live: &mut Live) {
+        if self.met_people {
+            return;
+        }
+        self.met_people = true;
+        let found = self
+            .blocking(|archive| {
+                let hidden = archive.hidden_numbers(HIDDEN_NUMBERS_AT_ONCE)?;
+                let ask = !archive.knows_the_address_book()? && archive.meta(ADDRESS_BOOK_ASKED)?.is_none();
+                Ok((hidden, ask))
+            })
+            .await;
+        let Some((hidden, ask)) = self.checked(found) else {
+            return;
+        };
+        if !hidden.is_empty() {
+            let _ = live.commands.try_send(Command::ResolveNumbers { jids: hidden });
+        }
+        if ask {
+            let commands = live.commands.clone();
+            let archive = self.shared.archive.clone();
+            let wait = self.timing.address_book_after;
+            tokio::spawn(async move {
+                tokio::time::sleep(wait).await;
+                // A device that was just linked has received it by now.
+                let still = tokio::task::spawn_blocking(move || {
+                    let still = !archive.knows_the_address_book()?;
+                    if still {
+                        archive.set_meta(ADDRESS_BOOK_ASKED, "1")?;
+                    }
+                    Ok::<_, StoreError>(still)
+                })
+                .await;
+                if matches!(still, Ok(Ok(true))) {
+                    let _ = commands.send(Command::SyncAddressBook).await;
+                }
+            });
+        }
+    }
+
+    /// Queues a profile picture, unless it was asked for in this run already.
+    fn want_avatar(&mut self, live: Option<&mut Live>, jid: Jid) {
+        {
+            let mut avatars = lock(&self.avatars);
+            if avatars.asked.len() >= AVATARS_PER_RUN || !avatars.asked.insert(jid.clone()) {
+                return;
+            }
+            avatars.waiting.push_back(jid);
+        }
+        if let Some(live) = live {
+            self.work_on_avatars(live);
+        }
+    }
+
+    /// Starts going through the pictures that wait, when nothing is and the account
+    /// is connected. One at a time, with a pause between two, and only those the
+    /// archive does not have or has not looked up for a while.
+    fn work_on_avatars(&mut self, live: &mut Live) {
+        if !live.online {
+            return;
+        }
+        {
+            let mut avatars = lock(&self.avatars);
+            if avatars.running || avatars.waiting.is_empty() {
+                return;
+            }
+            avatars.running = true;
+        }
+        let queue = self.avatars.clone();
+        let shared = self.shared.clone();
+        let commands = live.commands.clone();
+        let spacing = self.timing.avatar_spacing;
+        tokio::spawn(async move {
+            loop {
+                let next = {
+                    let mut avatars = lock(&queue);
+                    let next = avatars.waiting.pop_front();
+                    if next.is_none() {
+                        avatars.running = false;
+                    }
+                    next
+                };
+                let Some(jid) = next else {
+                    return;
+                };
+                let archive = shared.archive.clone();
+                let subject = jid.clone();
+                let kept = tokio::task::spawn_blocking(move || archive.avatar(&subject)).await;
+                let Ok(Ok(kept)) = kept else {
+                    continue;
+                };
+                let now = Timestamp::now();
+                let fresh_since = now.as_millis() - AVATAR_FRESH.as_millis() as i64;
+                if kept.is_some_and(|(_, checked)| checked.as_millis() >= fresh_since) {
+                    continue;
+                }
+                let (reply, answer) = oneshot::channel();
+                let asked = commands.send(Command::FetchAvatar { jid: jid.clone(), reply }).await.is_ok();
+                let answer = if asked { answer.await.ok() } else { None };
+                let Some(answer) = answer else {
+                    // The session ended. This one and the rest wait for the next.
+                    let mut avatars = lock(&queue);
+                    avatars.waiting.push_front(jid);
+                    avatars.running = false;
+                    return;
+                };
+                // A lookup that could not be made is not tried again in this run.
+                if let Ok(picture) = answer {
+                    let archive = shared.archive.clone();
+                    let subject = jid.clone();
+                    let stored =
+                        tokio::task::spawn_blocking(move || archive.set_avatar(&subject, picture.as_deref(), now))
+                            .await;
+                    if matches!(stored, Ok(Ok(()))) {
+                        shared.emit(Event::AvatarChanged { account: shared.id, jid });
+                    }
+                }
+                tokio::time::sleep(spacing).await;
+            }
+        });
+    }
+
+    /// The picture of a person or a group changed: the one kept is due for another
+    /// look, which happens when the UI wants it again.
+    async fn on_avatar_changed(&mut self, jid: Jid) {
+        let subject = jid.clone();
+        let result = self.blocking(move |archive| archive.stale_avatar(&subject)).await;
+        self.checked(result);
+        lock(&self.avatars).asked.remove(&jid);
+        self.shared.emit(Event::AvatarChanged { account: self.shared.id, jid });
+    }
+
+    /// The server took a message we sent. For an attachment: keeps the
+    /// backend's record of it (the keys to download it again) and lets go of
+    /// the prepared file. A text has neither.
+    async fn finish_sent(&mut self, chat: &Jid, id: &MessageId, raw: Option<Vec<u8>>) {
+        let (chat, id) = (chat.clone(), id.clone());
+        let outbox = self.shared.dirs.outbox();
+        let dirs = self.shared.dirs.clone();
+        let result = self
+            .blocking(move |archive| {
+                if let Some(raw) = raw {
+                    archive.set_raw(&chat, &id, &raw)?;
+                }
+                if let Some(file) = archive.finish_outbox(&chat, &id)? {
+                    // What was just sent is what the user is most likely to open next:
+                    // it goes to the viewing folder instead of being downloaded back.
+                    let kept =
+                        archive.message(&chat, &id)?.is_some_and(|stored| keep_sent(&dirs, &file, &stored.message));
+                    if !kept {
+                        delete_prepared(&outbox, &file);
+                    }
+                }
+                Ok(())
+            })
+            .await;
+        self.checked(result);
+    }
+
+    /// Brings the file of a message to the viewing folder and tells the UI where
+    /// it is. `live` is the session, when there is one.
+    async fn fetch(&mut self, live: Option<&mut Live>, chat: Jid, id: MessageId, part: MediaPart, asked: bool) {
+        let shared = self.shared.clone();
+        let answer = {
+            let (chat, id) = (chat.clone(), id.clone());
+            move |outcome: Result<PathBuf, FetchError>| {
+                shared.emit(Event::MediaFetched { account: shared.id, chat, message: id, part, outcome });
+            }
+        };
+
+        let stored = {
+            let (chat, id) = (chat.clone(), id.clone());
+            self.blocking(move |archive| archive.message(&chat, &id)).await
+        };
+        let Some(stored) = self.checked(stored) else {
+            return answer(Err(FetchError::Failed));
+        };
+        let Some(message) = stored.map(|stored| stored.message) else {
+            return answer(Err(FetchError::NotMedia));
+        };
+        let info = message.media.clone().unwrap_or_default();
+        let has_part = match part {
+            MediaPart::Main => message.kind.has_media(),
+            MediaPart::StickerSound => message.kind == MessageKind::Sticker && info.duration_ms > 0,
+        };
+        if !has_part {
+            return answer(Err(FetchError::NotMedia));
+        }
+        let Ok(folder) = self.shared.dirs.ensure_viewing() else {
+            return answer(Err(FetchError::Failed));
+        };
+        let path = folder.join(viewing::file_name(&chat, &id, part, message.kind, &info));
+        if path.is_file() {
+            return answer(Ok(path));
+        }
+        let of = FetchOf {
+            chat: chat.clone(),
+            id: id.clone(),
+            sender: message.sender.clone(),
+            from_me: message.from_me,
+            ask_phone: asked,
+        };
+        let Some(raw) = message.raw else {
+            return answer(Err(FetchError::NotMedia));
+        };
+        let Some(live) = live.filter(|live| live.online) else {
+            return answer(Err(FetchError::Offline));
+        };
+        if !lock(&self.fetching).insert(path.clone()) {
+            // Already on its way: the answer to the first request is the answer to this one.
+            return;
+        }
+
+        viewing::make_room(&folder, info.size, viewing::BUDGET);
+        let partial = path.with_extension(viewing::PARTIAL);
+        let _ = std::fs::remove_file(&partial);
+        let (reply, reply_rx) = oneshot::channel();
+        let command = Command::Fetch { raw, part, into: partial.clone(), of, reply };
+        let sent =
+            timeout(self.timing.stop_grace, live.commands.send(command)).await.is_ok_and(|result| result.is_ok());
+        let fetching = self.fetching.clone();
+        if !sent {
+            lock(&fetching).remove(&path);
+            return answer(Err(FetchError::Offline));
+        }
+        // The download takes as long as it takes; the account goes on meanwhile.
+        tokio::spawn(async move {
+            let outcome = match reply_rx.await {
+                Ok(Ok(())) => std::fs::rename(&partial, &path).map(|()| path.clone()).map_err(|_| FetchError::Failed),
+                Ok(Err(reason)) => Err(reason),
+                // The session ended with the download in it.
+                Err(_) => Err(FetchError::Offline),
+            };
+            if outcome.is_err() {
+                let _ = std::fs::remove_file(&partial);
+            }
+            lock(&fetching).remove(&path);
+            answer(outcome);
+        });
+    }
+
+    /// On start: lets go of the files of attachments that failed long ago, and of
+    /// leftovers that no message refers to (a crash between preparing a file and
+    /// queueing its message).
+    async fn sweep_outbox(&mut self) {
+        let outbox = self.shared.dirs.outbox();
+        if !outbox.is_dir() {
+            return;
+        }
+        let cutoff = Timestamp::from_millis(Timestamp::now().as_millis() - FAILED_MEDIA_KEPT.as_millis() as i64);
+        let result = self
+            .blocking(move |archive| {
+                for file in archive.expire_outbox(cutoff)? {
+                    delete_prepared(&outbox, &file);
+                }
+                let referenced: HashSet<PathBuf> = archive.outbox_files()?.into_iter().collect();
+                for leftover in leftovers(&outbox, &referenced, ORPHAN_GRACE) {
+                    delete_prepared(&outbox, &leftover);
+                }
+                Ok(())
+            })
+            .await;
+        self.checked(result);
+    }
+
+    async fn apply_status(&mut self, chat: &Jid, ids: Vec<MessageId>, status: DeliveryStatus) {
+        let target = chat.clone();
+        let result = self.blocking(move |archive| archive.set_statuses(&target, &ids, status)).await;
+        if self.checked(result).is_some_and(|changed| changed > 0) {
+            self.shared.emit(Event::MessagesChanged { account: self.shared.id, chat: chat.clone() });
+        }
+    }
+
+    /// Tells what came of looking a phone number up.
+    fn number_found(&self, phone: String, chat: Result<Option<Jid>, ()>) {
+        self.shared.emit(Event::NumberFound { account: self.shared.id, phone, chat });
+    }
+
+    /// Tells who would see a status published now; nobody can say with the account away.
+    fn status_reach(&self, live: Option<&mut Live>) {
+        let shared = self.shared.clone();
+        let Some(commands) = live.filter(|live| live.online).map(|live| live.commands.clone()) else {
+            shared.emit(Event::StatusReach { account: shared.id, reach: None });
+            return;
+        };
+        tokio::spawn(async move {
+            let reach = status_people(&commands, shared.archive.clone())
+                .await
+                .map(|(rule, people)| crate::StatusReach { rule, people: people.len() });
+            shared.emit(Event::StatusReach { account: shared.id, reach });
+        });
+    }
+
+    /// Asks the server what the account is set to, on the side; nobody can say with the account away.
+    fn settings(&self, live: Option<&mut Live>) {
+        let shared = self.shared.clone();
+        let (reply, answer) = oneshot::channel();
+        let asked = live.is_some_and(|live| live.online && live.commands.try_send(Command::Settings { reply }).is_ok());
+        if !asked {
+            shared.emit(Event::Settings { account: shared.id, settings: None });
+            return;
+        }
+        tokio::spawn(async move {
+            let settings = answer.await.unwrap_or(Err(())).ok();
+            shared.emit(Event::Settings { account: shared.id, settings });
+        });
+    }
+
+    /// Changes one setting on the server, on the side, and reads them all again when it is taken.
+    fn change_setting(&self, live: Option<&mut Live>, change: zapspace_wa::SettingChange) {
+        let shared = self.shared.clone();
+        let Some(commands) = live.filter(|live| live.online).map(|live| live.commands.clone()) else {
+            shared.emit(Event::SettingNotChanged { account: shared.id });
+            return;
+        };
+        tokio::spawn(async move {
+            let _turn = shared.settings_turn.lock().await;
+            let (reply, answer) = oneshot::channel();
+            let taken =
+                commands.send(Command::ChangeSetting { change, reply }).await.is_ok() && answer.await.unwrap_or(false);
+            if !taken {
+                shared.emit(Event::SettingNotChanged { account: shared.id });
+                return;
+            }
+            let (reply, answer) = oneshot::channel();
+            let settings = match commands.send(Command::Settings { reply }).await {
+                Ok(()) => answer.await.unwrap_or(Err(())).ok(),
+                Err(_) => None,
+            };
+            shared.emit(Event::Settings { account: shared.id, settings });
+        });
+    }
+
+    /// Asks the server who is in a group, on the side; nobody can say with the account away.
+    fn group_members(&self, live: Option<&mut Live>, chat: Jid) {
+        let shared = self.shared.clone();
+        let (reply, answer) = oneshot::channel();
+        let asked = live.is_some_and(|live| {
+            live.online && live.commands.try_send(Command::GroupMembers { chat: chat.clone(), reply }).is_ok()
+        });
+        if !asked {
+            shared.emit(Event::GroupMembers { account: shared.id, chat, members: None });
+            return;
+        }
+        tokio::spawn(async move {
+            let members = answer.await.unwrap_or(Err(())).ok();
+            shared.emit(Event::GroupMembers { account: shared.id, chat, members });
+        });
+    }
+
+    /// Asks the server about a phone number, on the side, and makes the chat when the
+    /// number is on WhatsApp.
+    fn find_number(&mut self, live: &mut Live, phone: String) {
+        let (reply, answer) = oneshot::channel();
+        let asked = live.online && live.commands.try_send(Command::FindNumber { phone: phone.clone(), reply }).is_ok();
+        if !asked {
+            self.number_found(phone, Err(()));
+            return;
+        }
+        let shared = self.shared.clone();
+        tokio::spawn(async move {
+            let found = answer.await.unwrap_or(Err(()));
+            if let Ok(Some(jid)) = &found {
+                let (archive, chat) = (shared.archive.clone(), jid.clone());
+                let made = tokio::task::spawn_blocking(move || archive.ensure_chat(&chat, Timestamp::now())).await;
+                if matches!(made, Ok(Ok(true))) {
+                    shared.emit(Event::ChatsChanged { account: shared.id, chats: vec![jid.clone()] });
+                }
+            }
+            shared.emit(Event::NumberFound { account: shared.id, phone, chat: found });
+        });
+    }
+
+    /// Pins a chat here, or lets it go; a pin made on the phone is undone there.
+    async fn pin_here(&mut self, live: Option<&mut Live>, chat: Jid, pinned: bool) {
+        let jid = chat.clone();
+        let result = self.blocking(move |archive| archive.pin_here(&jid, pinned)).await;
+        let Some(on_phone) = self.checked(result) else {
+            return self.refuse_chat(chat);
+        };
+        self.shared.emit(Event::ChatsChanged { account: self.shared.id, chats: vec![chat.clone()] });
+        if !pinned && on_phone {
+            let mut meta = ChatMeta::new(chat.clone());
+            meta.pinned = Some(false);
+            match live {
+                Some(live) => self.set_chat(live, meta),
+                None => self.refuse_chat(chat),
+            }
+        }
+    }
+
+    /// A call that cannot be answered or placed now (the account is away, or busy beyond
+    /// measure) is told as failed, so that nobody waits for it. Ending or muting one that
+    /// cannot be reached is nothing.
+    fn refuse_call(&self, command: Command) {
+        let (id, from) = match command {
+            Command::AnswerCall { id, .. } => (id, Jid::new("0@s.whatsapp.net")),
+            Command::PlaceCall { to, .. } => (String::new(), to),
+            _ => return,
+        };
+        let call =
+            zapspace_wa::CallNotice { id, from, video: false, group: false, state: zapspace_wa::CallState::Failed };
+        self.shared.emit(Event::Call { account: self.shared.id, call });
+    }
+
+    fn refuse_chat(&self, chat: Jid) {
+        self.shared.emit(Event::ChatRefused { account: self.shared.id, chat });
+    }
+
+    /// Asks the server to pin or mute a chat. What it takes comes back as a chat update,
+    /// like one made on the phone; only a refusal is told from here.
+    fn set_chat(&mut self, live: &mut Live, meta: ChatMeta) {
+        let chat = meta.jid.clone();
+        let (reply, answer) = oneshot::channel();
+        if !(live.online && live.commands.try_send(Command::SetChat { meta, reply }).is_ok()) {
+            self.refuse_chat(chat);
+            return;
+        }
+        let shared = self.shared.clone();
+        tokio::spawn(async move {
+            if !answer.await.unwrap_or(false) {
+                shared.emit(Event::ChatRefused { account: shared.id, chat });
+            }
+        });
+    }
+
+    fn refuse_change(&self, chat: Jid, message: MessageId) {
+        self.shared.emit(Event::ChangeRefused { account: self.shared.id, chat, message });
+    }
+
+    /// Applies what authors did to their messages. The archive decides which of
+    /// them are to be obeyed; the chats where something did change are announced.
+    async fn on_changes(&mut self, changes: Vec<MessageChange>, committed: Option<Committed>) {
+        let result = self
+            .blocking(move |archive| {
+                let mut chats: Vec<Jid> = Vec::new();
+                for change in &changes {
+                    if archive.apply_change(change)? && !chats.contains(&change.chat) {
+                        chats.push(change.chat.clone());
+                    }
+                }
+                Ok(chats)
+            })
+            .await;
+        let Some(chats) = self.checked(result) else {
+            // Not stored: the backend is not told it was, and is given them again.
+            return;
+        };
+        if let Some(committed) = committed {
+            committed.confirm();
+        }
+        for chat in &chats {
+            self.shared.emit(Event::MessagesChanged { account: self.shared.id, chat: chat.clone() });
+        }
+        if !chats.is_empty() {
+            self.shared.emit(Event::ChatsChanged { account: self.shared.id, chats });
+        }
+    }
+
+    /// Stores a batch, then applies the policy: what counts as unread, what is
+    /// read on the spot because the user is looking at it, and what deserves an
+    /// alert.
+    async fn on_messages(
+        &mut self,
+        live: &mut Live,
+        origin: Origin,
+        messages: Vec<Message>,
+        committed: Option<Committed>,
+    ) {
+        let result = self
+            .blocking(move |archive| {
+                let outcome = archive.ingest(origin, &messages)?;
+                let mut quiet = HashMap::new();
+                if origin != Origin::History {
+                    for &index in &outcome.new_indices {
+                        let message = &messages[index];
+                        if message.from_me || quiet.contains_key(&message.chat) {
+                            continue;
+                        }
+                        if let Some(chat) = archive.chat(&message.chat)? {
+                            quiet.insert(
+                                message.chat.clone(),
+                                Quiet { muted_until: chat.muted_until, archived: chat.archived },
+                            );
+                        }
+                    }
+                }
+                Ok(Ingested { outcome, messages, quiet })
+            })
+            .await;
+        // If the archive refused them, `committed` is dropped here unconfirmed
+        // and the backend keeps them to be sent again.
+        let Some(Ingested { outcome, messages, quiet }) = self.checked(result) else {
+            return;
+        };
+        if let Some(committed) = committed {
+            committed.confirm();
+        }
+        if outcome.new_indices.is_empty() {
+            return;
+        }
+
+        let account = self.shared.id;
+        let focus = self.focus.borrow().clone();
+        let now = Timestamp::now();
+
+        let mut touched: Vec<Jid> = Vec::new();
+        let mut seen: HashSet<&Jid> = HashSet::new();
+        let mut viewing: Vec<(Jid, Vec<ReadTarget>)> = Vec::new();
+        let mut alerts: Vec<(Jid, MessageId)> = Vec::new();
+        for &index in &outcome.new_indices {
+            let message = &messages[index];
+            if seen.insert(&message.chat) {
+                touched.push(message.chat.clone());
+            }
+            // What people post for a day rings no bell and is not read by being on screen.
+            if message.from_me || origin == Origin::History || message.chat.is_status() {
+                continue;
+            }
+            if focus.is_viewing(account, &message.chat) {
+                let target = ReadTarget { id: message.id.clone(), sender: message.sender.clone() };
+                match viewing.iter_mut().find(|(chat, _)| *chat == message.chat) {
+                    Some((_, targets)) => targets.push(target),
+                    None => viewing.push((message.chat.clone(), vec![target])),
+                }
+                continue;
+            }
+            if quiet.get(&message.chat).is_some_and(|q| q.is_quiet(now)) {
+                continue;
+            }
+            match origin {
+                Origin::Live => alerts.push((message.chat.clone(), message.id.clone())),
+                // A burst of offline messages is one alert per chat, not one
+                // per message.
+                _ => match alerts.iter_mut().find(|(chat, _)| *chat == message.chat) {
+                    Some((_, id)) => *id = message.id.clone(),
+                    None => alerts.push((message.chat.clone(), message.id.clone())),
+                },
+            }
+        }
+
+        self.shared.emit(Event::ChatsChanged { account, chats: outcome.chats });
+        for chat in touched {
+            // A history sync touches hundreds of chats; only the one on screen
+            // can have something to redraw.
+            if origin != Origin::History || focus.chat.as_ref() == Some(&chat) {
+                self.shared.emit(Event::MessagesChanged { account, chat });
+            }
+        }
+        for (chat, targets) in viewing {
+            self.read_chat(live, &chat, Some(targets)).await;
+        }
+        for (chat, message) in alerts {
+            self.shared.emit(Event::Notify { account, chat, message });
+        }
+        self.refresh_unread().await;
+    }
+
+    // -- reading, presence, unread -----------------------------------------------
+
+    /// Marks a chat read locally and tells the senders. `targets` are the
+    /// messages to name in the receipt; `None` means all the chat's unread ones.
+    async fn read_chat(&mut self, live: &mut Live, chat: &Jid, targets: Option<Vec<ReadTarget>>) {
+        let chat_jid = chat.clone();
+        let result = self
+            .blocking(move |archive| {
+                let targets = match targets {
+                    Some(targets) => targets,
+                    None => archive.unread_targets(&chat_jid)?,
+                };
+                archive.mark_read(&chat_jid)?;
+                Ok(targets)
+            })
+            .await;
+        let Some(targets) = self.checked(result) else {
+            return;
+        };
+        if live.online && !targets.is_empty() {
+            let _ = live.commands.try_send(Command::MarkRead { chat: chat.clone(), messages: targets });
+        }
+        self.shared.emit(Event::ChatsChanged { account: self.shared.id, chats: vec![chat.clone()] });
+        self.refresh_unread().await;
+    }
+
+    /// The same without a connection: the local count clears, but there is no
+    /// way to tell the senders.
+    async fn read_offline(&mut self, chat: &Jid) {
+        let target = chat.clone();
+        let result = self.blocking(move |archive| archive.mark_read(&target)).await;
+        if self.checked(result).unwrap_or(false) {
+            self.shared.emit(Event::ChatsChanged { account: self.shared.id, chats: vec![chat.clone()] });
+            self.refresh_unread().await;
+        }
+    }
+
+    /// Only the account the user is looking at appears online. The others stay
+    /// quiet, so their phones keep ringing for new messages.
+    async fn apply_presence(&mut self, live: &mut Live) {
+        if !live.online {
+            return;
+        }
+        let online = self.focus.borrow().is_foreground(self.shared.id);
+        if live.presence_sent != Some(online) {
+            live.presence_sent = Some(online);
+            let _ = live.commands.try_send(Command::SetPresence { online });
+        }
+    }
+
+    async fn refresh_unread(&mut self) {
+        let now = Timestamp::now();
+        let result = self.blocking(move |archive| archive.unread(now)).await;
+        let Some(unread) = self.checked(result) else {
+            return;
+        };
+        let changed = {
+            let mut current = lock(&self.shared.unread);
+            let changed = *current != unread;
+            *current = unread;
+            changed
+        };
+        if changed {
+            self.shared.emit(Event::UnreadChanged { account: self.shared.id, unread });
+        }
+    }
+
+    // -- plumbing ---------------------------------------------------------------------
+
+    /// Runs archive work on the blocking pool, so a big write never stalls the
+    /// runtime's few workers.
+    async fn blocking<T, F>(&self, work: F) -> Result<T, StoreError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Archive) -> Result<T, StoreError> + Send + 'static,
+    {
+        let archive = self.shared.archive.clone();
+        match tokio::task::spawn_blocking(move || work(&archive)).await {
+            Ok(result) => result,
+            Err(_) => Err(StoreError::Io(io::Error::other("storage task panicked"))),
+        }
+    }
+
+    /// Logs a storage failure and tells the UI, without any message content.
+    fn checked<T>(&self, result: Result<T, StoreError>) -> Option<T> {
+        match result {
+            Ok(value) => Some(value),
+            Err(failure) => {
+                error!(account = ?self.shared.id, %failure, "storage failure");
+                self.shared.emit(Event::Problem { account: self.shared.id, problem: Problem::Storage });
+                None
+            }
+        }
+    }
+}
+
+/// What the outbox holds: a text, or an attachment with its prepared file.
+enum Pending {
+    Text(PendingText),
+    Media(PendingMedia),
+}
+
+/// What the media crate names its scratch folders inside the outbox.
+const SCRATCH_PREFIX: &str = ".work-";
+
+/// Deletes a prepared file (or a scratch folder), and only one that is directly
+/// inside the account's outbox folder: the engine must never delete something
+/// the user owns, such as the original of a photo, whatever path it is handed.
+fn delete_prepared(outbox: &Path, file: &Path) {
+    if file.parent() != Some(outbox) {
+        warn!("not deleting a file outside the outbox");
+        return;
+    }
+    // Looked at without following a link: a link is removed, never what it points to.
+    let is_folder = file.symlink_metadata().is_ok_and(|meta| meta.is_dir());
+    let removed = if is_folder { std::fs::remove_dir_all(file) } else { std::fs::remove_file(file) };
+    if let Err(failure) = removed
+        && failure.kind() != io::ErrorKind::NotFound
+    {
+        warn!(%failure, "could not delete a prepared file");
+    }
+    // A sticker's sound lives and dies with the sticker.
+    if !is_folder && !is_sticker_sound(file) {
+        let _ = std::fs::remove_file(sticker_sound_path(file));
+    }
+}
+
+/// Moves the prepared file of a message that was sent (and the sound of a
+/// sticker) into the viewing folder, under the names a download would give them.
+/// Returns whether the file was moved; when not, it is still in the outbox.
+fn keep_sent(dirs: &AccountDirs, file: &Path, message: &Message) -> bool {
+    if file.parent() != Some(dirs.outbox().as_path()) || !file.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
+        return false;
+    }
+    let (Ok(folder), Some(info)) = (dirs.ensure_viewing(), message.media.as_ref()) else {
+        return false;
+    };
+    let name = |part| viewing::file_name(&message.chat, &message.id, part, message.kind, info);
+    viewing::make_room(&folder, info.size, viewing::BUDGET);
+    if viewing::adopt(file, &folder, &name(MediaPart::Main)).is_err() {
+        return false;
+    }
+    let sound = sticker_sound_path(file);
+    if sound.is_file() && viewing::adopt(&sound, &folder, &name(MediaPart::StickerSound)).is_err() {
+        let _ = std::fs::remove_file(sound);
+    }
+    true
+}
+
+fn is_sticker_sound(file: &Path) -> bool {
+    file.extension().is_some_and(|extension| extension == "sound")
+}
+
+/// What in the outbox nothing refers to and is older than `grace`: files, and the
+/// scratch folders the media crate works in. Any other folder is not ours.
+fn leftovers(outbox: &Path, referenced: &HashSet<PathBuf>, grace: Duration) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(outbox) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let path = entry.path();
+            let meta = entry.metadata().ok()?;
+            let ours =
+                meta.is_file() || (meta.is_dir() && entry.file_name().to_string_lossy().starts_with(SCRATCH_PREFIX));
+            let old_enough = meta.modified().ok()?.elapsed().is_ok_and(|age| age >= grace);
+            // The sound of a sticker is referred to through the sticker it sits beside.
+            let kept = referenced.contains(&path)
+                || (is_sticker_sound(&path) && referenced.contains(&path.with_extension("")));
+            (ours && old_enough && !kept).then_some(path)
+        })
+        .collect()
+}
+
+/// The rule the phone set for the account's status and the people it lets see one
+/// published now. `None` when the backend did not say, or the archive could not be read.
+async fn status_people(
+    commands: &mpsc::Sender<Command>,
+    archive: Arc<Archive>,
+) -> Option<(crate::StatusRule, Vec<Jid>)> {
+    /// The backend answers from what the device already holds: more than this is no answer.
+    const AUDIENCE_WAIT: Duration = Duration::from_secs(10);
+    let (reply, answer) = oneshot::channel();
+    commands.send(Command::StatusAudience { reply }).await.ok()?;
+    let audience = timeout(AUDIENCE_WAIT, answer).await.ok()?.ok()?;
+    let book = tokio::task::spawn_blocking(move || archive.address_book()).await.ok()?.ok()?;
+    Some(crate::status::recipients(&audience, &book))
+}
+
+/// Deletes a chat from the archive and removes the files of its messages.
+async fn delete_here(shared: &Arc<Shared>, chat: Jid) {
+    let (archive, target) = (shared.archive.clone(), chat.clone());
+    let done = tokio::task::spawn_blocking(move || {
+        let gone = archive.delete_chat(&target)?;
+        Ok::<_, StoreError>((gone, archive.unread(Timestamp::now())?))
+    })
+    .await;
+    let (gone, unread) = match done {
+        Ok(Ok((Some(gone), unread))) => (gone, unread),
+        Ok(Ok((None, _))) => return,
+        Ok(Err(failure)) => {
+            error!(account = ?shared.id, %failure, "storage failure");
+            shared.emit(Event::Problem { account: shared.id, problem: Problem::Storage });
+            return;
+        }
+        Err(_) => return,
+    };
+    for file in &gone.outbox {
+        let _ = std::fs::remove_file(file);
+    }
+    // What was brought to be seen or heard: found by how its name starts.
+    if let Ok(folder) = shared.dirs.ensure_viewing() {
+        let stems: HashSet<String> = gone.with_files.iter().map(|id| viewing::file_stem(&chat, id)).collect();
+        if let Ok(files) = std::fs::read_dir(&folder) {
+            for file in files.flatten() {
+                let name = file.file_name();
+                let ours = name.to_str().and_then(|name| name.get(..17)).is_some_and(|stem| stems.contains(stem));
+                if ours {
+                    let _ = std::fs::remove_file(file.path());
+                }
+            }
+        }
+    }
+    debug!(account = ?shared.id, messages = gone.messages, "a chat was deleted");
+    shared.emit(Event::ChatsChanged { account: shared.id, chats: vec![chat.clone()] });
+    shared.emit(Event::MessagesChanged { account: shared.id, chat });
+    let changed = {
+        let mut current = lock(&shared.unread);
+        let changed = *current != unread;
+        *current = unread;
+        changed
+    };
+    if changed {
+        shared.emit(Event::UnreadChanged { account: shared.id, unread });
+    }
+}

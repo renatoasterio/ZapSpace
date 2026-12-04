@@ -1,0 +1,281 @@
+//! The picture a message carries, sharp and as big as the window lets it be; or its film,
+//! playing. A click on a film (or the space bar) holds it or lets it go on; at its end, a
+//! click plays it again. Under a film are its button, its line of time, which a click or a
+//! drag moves the film along, and where it is of how long; the arrows go five seconds
+//! back and on.
+//!
+//! It covers the window until it is closed: with Escape, with its button, or with a click
+//! beside the picture. The picture is one texture, made when the file is opened and dropped
+//! when the viewer closes; the pixels it was made from are let go as soon as it exists.
+
+use eframe::egui::{
+    self, Align, Align2, Color32, Context, Key, Layout, Rect, Sense, TextureHandle, TextureOptions, Ui, UiBuilder,
+    pos2, vec2,
+};
+
+use super::paint;
+use crate::film::Film;
+use crate::fonts;
+use crate::open::MediaKey;
+use crate::state::Model;
+
+const BACKDROP: Color32 = Color32::from_rgb(0x0a, 0x0f, 0x12);
+const INK: Color32 = Color32::from_rgb(0xe9, 0xed, 0xef);
+const WEAK: Color32 = Color32::from_rgb(0x9a, 0xa5, 0xab);
+const TOP: f32 = 52.0;
+const MARGIN: f32 = 24.0;
+/// The room under a film for its button and its line of time.
+const CONTROLS: f32 = 44.0;
+/// How far an arrow key moves a film.
+const STEP_MS: u32 = 5_000;
+
+/// What the viewer keeps between frames: the picture, as the graphics card has it.
+#[derive(Default)]
+pub struct State {
+    shown: Option<(MediaKey, TextureHandle)>,
+    film: Option<(MediaKey, Film)>,
+    /// Where the next helper starts the film: one that ended is moved by starting it anew.
+    resume_at: u32,
+    /// Where the film was last sent to, so that a drag does not ask for the same point twice.
+    sent_to: Option<u32>,
+}
+
+enum Outcome {
+    Stay,
+    Close,
+    Save,
+}
+
+pub fn show(ctx: &Context, model: &mut Model, state: &mut State) {
+    let quiet = model.opened.quiet;
+    let Some(viewer) = model.opened.viewer.as_mut() else {
+        state.shown = None;
+        state.film = None;
+        state.resume_at = 0;
+        return;
+    };
+    if state.film.as_ref().is_some_and(|(key, _)| *key != viewer.key) {
+        state.film = None;
+        state.resume_at = 0;
+    }
+    if viewer.film && state.film.is_none() {
+        // As many pixels as the window has: the helper never hands over more.
+        let room = ctx.content_rect().size() * ctx.pixels_per_point();
+        let from = std::mem::take(&mut state.resume_at);
+        state.sent_to = None;
+        match Film::start(&viewer.path, [room.x as u32, room.y as u32], quiet, from, ctx) {
+            Some(film) => state.film = Some((viewer.key.clone(), film)),
+            None => viewer.failed = true,
+        }
+    }
+    let mut film_ended = false;
+    let mut film_progress = None;
+    let mut film_texture = None;
+    let (mut film_times, mut film_paused) = ((0, 0), false);
+    let mut seek_to: Option<u32> = None;
+    if let Some((_, film)) = state.film.as_mut() {
+        film_texture = film.tick(ctx);
+        film_ended = film.ended();
+        film_progress = Some(film.progress());
+        film_times = film.times();
+        film_paused = film.is_paused();
+        if film.failed() {
+            viewer.failed = true;
+        }
+    }
+    let is_film = viewer.film;
+    let mut film_click = false;
+    if state.shown.as_ref().is_some_and(|(key, _)| *key != viewer.key) {
+        state.shown = None;
+    }
+    if let Some(image) = viewer.image.take() {
+        let texture = ctx.load_texture("viewer", image, TextureOptions::LINEAR);
+        state.shown = Some((viewer.key.clone(), texture));
+    }
+    let texture =
+        film_texture.or_else(|| state.shown.as_ref().map(|(_, texture)| (texture.id(), texture.resolution_vec2())));
+    let (name, failed) = (viewer.name.clone(), viewer.failed);
+
+    let mut outcome = Outcome::Stay;
+    egui::Modal::new(egui::Id::unique("picture-viewer"))
+        .frame(egui::Frame::new().fill(BACKDROP))
+        .backdrop_color(BACKDROP)
+        .show(ctx, |ui| {
+            let (full, _) = ui.allocate_exact_size(ui.ctx().content_rect().size(), Sense::hover());
+            ui.painter().rect_filled(full, 0.0, BACKDROP);
+            let top = Rect::from_min_max(full.min, pos2(full.right(), full.top() + TOP));
+            let mut room = Rect::from_min_max(top.left_bottom(), full.max).shrink(MARGIN);
+            if is_film {
+                room.max.y -= CONTROLS;
+            }
+
+            // A click beside the picture closes it; the picture itself swallows its clicks.
+            let beside = ui.interact(room.expand(MARGIN), ui.scope_id().with("beside"), Sense::click());
+            match texture {
+                Some((id, size)) if room.is_positive() => {
+                    let fitted = paint::fit_inside(size, room.size(), 1.0);
+                    let rect = Rect::from_center_size(room.center(), fitted);
+                    paint::picture(
+                        ui.painter(),
+                        rect,
+                        4.0,
+                        id,
+                        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                    let click = ui.interact(rect, ui.scope_id().with("picture"), Sense::click());
+                    if is_film {
+                        film_click = click.on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
+                        if let Some(progress) = film_progress {
+                            let wide = rect.width().max(340.0).min(room.width());
+                            let row = Rect::from_center_size(
+                                pos2(room.center().x, rect.bottom() + 8.0 + 15.0),
+                                vec2(wide, 30.0),
+                            );
+                            // Its own ground: a click between its parts does not close the viewer.
+                            ui.interact(row.expand(6.0), ui.scope_id().with("controls"), Sense::click());
+                            let painter = ui.painter().clone();
+                            // Hold it, or let it go on.
+                            let button = Rect::from_min_size(row.min, vec2(30.0, 30.0));
+                            let press = ui
+                                .interact(button, ui.scope_id().with("hold"), Sense::click())
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                            if press.hovered() {
+                                painter.circle_filled(button.center(), 15.0, Color32::from_white_alpha(28));
+                            }
+                            if film_paused || film_ended {
+                                let (x, y) = (button.center().x, button.center().y);
+                                let play = vec![pos2(x - 4.0, y - 7.0), pos2(x + 7.0, y), pos2(x - 4.0, y + 7.0)];
+                                painter.add(egui::Shape::convex_polygon(play, INK, egui::Stroke::NONE));
+                            } else {
+                                for side in [-4.5, 1.5] {
+                                    let bar = Rect::from_min_size(button.center() + vec2(side, -6.5), vec2(3.0, 13.0));
+                                    painter.rect_filled(bar, 1.0, INK);
+                                }
+                            }
+                            let press = press.on_hover_text(if film_paused || film_ended {
+                                "Tocar (espaço)"
+                            } else {
+                                "Pausar (espaço)"
+                            });
+                            film_click |= press.clicked();
+                            // Where it is, of how long.
+                            let (at, lasts) = film_times;
+                            let said = format!(
+                                "{} / {}",
+                                crate::format::duration_text(at),
+                                crate::format::duration_text(lasts)
+                            );
+                            let said = painter.layout_no_wrap(said, fonts::regular(12.5), INK);
+                            let said_at = pos2(row.right() - said.size().x, row.center().y - said.size().y / 2.0);
+                            let line = Rect::from_min_max(
+                                pos2(button.right() + 12.0, row.center().y - 2.0),
+                                pos2(said_at.x - 14.0, row.center().y + 2.0),
+                            );
+                            painter.galley(said_at, said, INK);
+                            // The line of time: a click or a drag moves the film along it.
+                            let grip = ui
+                                .interact(
+                                    line.expand2(vec2(6.0, 11.0)),
+                                    ui.scope_id().with("time"),
+                                    Sense::click_and_drag(),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                            let mut shown = progress;
+                            if lasts > 0
+                                && line.width() > 1.0
+                                && (grip.is_pointer_button_down_on() || grip.dragged() || grip.clicked())
+                                && let Some(pointer) = grip.interact_pointer_pos()
+                            {
+                                shown = ((pointer.x - line.left()) / line.width()).clamp(0.0, 1.0);
+                                seek_to = Some((shown * lasts as f32) as u32);
+                            }
+                            painter.rect_filled(line, 2.0, Color32::from_white_alpha(50));
+                            let done = Rect::from_min_size(line.min, vec2(line.width() * shown, line.height()));
+                            painter.rect_filled(done, 2.0, INK);
+                            let knob = pos2(done.right(), line.center().y);
+                            painter.circle_filled(knob, if grip.hovered() || grip.dragged() { 7.0 } else { 5.5 }, INK);
+                        }
+                    }
+                }
+                _ => {
+                    let text = match (failed, is_film) {
+                        (true, true) => {
+                            "Não foi possível tocar este vídeo. Salve-o em Downloads para abrir em outro programa."
+                        }
+                        (true, false) => "Não foi possível abrir esta imagem.",
+                        (false, _) => "Abrindo…",
+                    };
+                    ui.painter().text(room.center(), Align2::CENTER_CENTER, text, fonts::regular(14.0), WEAK);
+                }
+            }
+            if beside.clicked() {
+                outcome = Outcome::Close;
+            }
+
+            let mut bar = ui.new_child(UiBuilder::new().max_rect(top.shrink2(vec2(16.0, 10.0))));
+            *bar.visuals_mut() = egui::Visuals::dark();
+            bar.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("Fechar").clicked() {
+                    outcome = Outcome::Close;
+                }
+                if ui.add_enabled(!failed || is_film, egui::Button::new("Salvar em Downloads")).clicked() {
+                    outcome = Outcome::Save;
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| title(ui, &name));
+            });
+            if ui.input(|input| input.key_pressed(Key::Escape)) {
+                outcome = Outcome::Close;
+            }
+            if is_film {
+                let (at, lasts) = film_times;
+                ui.input(|input| {
+                    film_click |= input.key_pressed(Key::Space);
+                    if lasts > 0 && input.key_pressed(Key::ArrowRight) {
+                        seek_to = Some(at.saturating_add(STEP_MS).min(lasts));
+                    }
+                    if lasts > 0 && input.key_pressed(Key::ArrowLeft) {
+                        seek_to = Some(at.saturating_sub(STEP_MS));
+                    }
+                });
+            }
+        });
+    if let Some(to) = seek_to
+        && state.sent_to != Some(to)
+    {
+        state.sent_to = Some(to);
+        if film_ended {
+            // Its helper is gone: a new one, from there (a little short of the very end).
+            state.resume_at = to.min(film_times.1.saturating_sub(500));
+            state.film = None;
+        } else if let Some((_, film)) = state.film.as_mut() {
+            film.seek(to);
+        }
+        film_click = false;
+    }
+    if film_click {
+        if film_ended {
+            // Again, from the start: a new helper for the same file.
+            state.film = None;
+        } else if let Some((_, film)) = state.film.as_mut() {
+            let paused = film.is_paused();
+            film.set_paused(!paused);
+        }
+    }
+    match outcome {
+        Outcome::Stay => {}
+        Outcome::Close => {
+            model.opened.viewer = None;
+            state.shown = None;
+            state.film = None;
+        }
+        Outcome::Save => model.save_viewed(),
+    }
+}
+
+fn title(ui: &mut Ui, name: &str) {
+    let width = ui.available_width();
+    let galley = paint::ellipsis_galley(ui.painter(), name, fonts::medium(14.0), INK, width);
+    let (rect, _) = ui.allocate_exact_size(vec2(width, galley.size().y), Sense::hover());
+    ui.painter().galley(rect.min, galley, INK);
+}

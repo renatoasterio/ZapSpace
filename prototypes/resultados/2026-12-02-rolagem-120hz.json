@@ -1,0 +1,266 @@
+{
+ "egui|scroll": {
+  "binary_bytes": 12688360,
+  "runs": [
+   {
+    "summary": {
+     "first_frame_ms": 204.5,
+     "footprint_mib": 69.5948486328125,
+     "peak_footprint_mib": 87.8760757446289,
+     "rss_mib": 115.71875,
+     "idle_cpu_ms": 1.807,
+     "scroll_cpu_pct": 45.59916666666666,
+     "scroll_frames": 704,
+     "idle_frames": 0,
+     "display_hz": 120.0,
+     "min_visible": 1.0,
+     "idle_frames_note": "frames while idle; non-zero means the window was still redrawing",
+     "attempts": 1,
+     "checksum": "cf89fab46ab71886"
+    },
+    "breakdown": [
+     [
+      "TOTAL",
+      73400320.0
+     ],
+     [
+      "IOSurface",
+      26214400.0
+     ],
+     [
+      "Malloc Small",
+      25165824.0
+     ],
+     [
+      "Owned physical footprint (unmapped) (graphics)",
+      4472832.0
+     ],
+     [
+      "CG Image",
+      4210688.0
+     ],
+     [
+      "Untagged",
+      2162688.0
+     ]
+    ],
+    "load": 1.4697265625
+   },
+   {
+    "summary": {
+     "first_frame_ms": 226.2,
+     "footprint_mib": 72.2979965209961,
+     "peak_footprint_mib": 109.2823486328125,
+     "rss_mib": 116.171875,
+     "idle_cpu_ms": 1.175,
+     "scroll_cpu_pct": 44.929883333333336,
+     "scroll_frames": 691,
+     "idle_frames": 0,
+     "display_hz": 120.0,
+     "min_visible": 1.0,
+     "idle_frames_note": "frames while idle; non-zero means the window was still redrawing",
+     "attempts": 1,
+     "checksum": "cf89fab46ab71886"
+    },
+    "breakdown": [],
+    "load": 1.5966796875
+   },
+   {
+    "summary": {
+     "first_frame_ms": 202.5,
+     "footprint_mib": 69.7510757446289,
+     "peak_footprint_mib": 100.9073257446289,
+     "rss_mib": 115.796875,
+     "idle_cpu_ms": 1.932,
+     "scroll_cpu_pct": 44.76256666666667,
+     "scroll_frames": 696,
+     "idle_frames": 0,
+     "display_hz": 120.0,
+     "min_visible": 1.0,
+     "idle_frames_note": "frames while idle; non-zero means the window was still redrawing",
+     "attempts": 1,
+     "checksum": "cf89fab46ab71886"
+    },
+    "breakdown": [],
+    "load": 2.44287109375
+   }
+  ],
+  "wanted": 3
+ },
+ "SwiftUI, LazyVStack|scroll": {
+  "binary_bytes": 434680,
+  "runs": [
+   {
+    "summary": {
+     "first_frame_ms": 337.1,
+     "footprint_mib": 75.36042785644531,
+     "peak_footprint_mib": 77.59480285644531,
+     "rss_mib": 146.75,
+     "idle_cpu_ms": 2.298,
+     "scroll_cpu_pct": 46.30611666666666,
+     "scroll_frames": 0,
+     "idle_frames": 0,
+     "display_hz": 120.0,
+     "min_visible": 1.0,
+     "idle_frames_note": "frames while idle; non-zero means the window was still redrawing",
+     "attempts": 1,
+     "checksum": "cf89fab46ab71886"
+    },
+    "breakdown": [
+     [
+      "TOTAL",
+      78643200.0
+     ],
+     [
+      "Malloc Small",
+      48234496.0
+     ],
+     [
+      "Untagged",
+      14680064.0
+     ],
+     [
+      "CoreAnimation",
+      4603904.0
+     ],
+     [
+      "__DATA",
+      2501632.0
+     ],
+     [
+      "__DATA_DIRTY",
+      2300928.0
+     ]
+    ],
+    "load": 2.01416015625
+   },
+   {
+    "summary": {
+     "first_frame_ms": 380.1,
+     "footprint_mib": 75.65730285644531,
+     "peak_footprint_mib": 78.61042785644531,
+     "rss_mib": 147.0625,
+     "idle_cpu_ms": 1.744,
+     "scroll_cpu_pct": 46.21893333333333,
+     "scroll_frames": 0,
+     "idle_frames": 0,
+     "display_hz": 120.0,
+     "min_visible": 1.0,
+     "idle_frames_note": "frames while idle; non-zero means the window was still redrawing",
+     "attempts": 1,
+     "checksum": "cf89fab46ab71886"
+    },
+    "breakdown": [],
+    "load": 2.33642578125
+   },
+   {
+    "summary": {
+     "first_frame_ms": 431.4,
+     "footprint_mib": 75.2823257446289,
+     "peak_footprint_mib": 77.5323257446289,
+     "rss_mib": 146.6875,
+     "idle_cpu_ms": 2.039,
+     "scroll_cpu_pct": 45.91168333333333,
+     "scroll_frames": 0,
+     "idle_frames": 0,
+     "display_hz": 120.0,
+     "min_visible": 1.0,
+     "idle_frames_note": "frames while idle; non-zero means the window was still redrawing",
+     "attempts": 1,
+     "checksum": "cf89fab46ab71886"
+    },
+    "breakdown": [],
+    "load": 3.04345703125
+   }
+  ],
+  "wanted": 3
+ },
+ "SwiftUI, List|scroll": {
+  "binary_bytes": 434680,
+  "runs": [
+   {
+    "summary": {
+     "first_frame_ms": 485.1,
+     "footprint_mib": 76.67292785644531,
+     "peak_footprint_mib": 79.32917785644531,
+     "rss_mib": 132.8125,
+     "idle_cpu_ms": 1.267,
+     "scroll_cpu_pct": 75.36245000000001,
+     "scroll_frames": 0,
+     "idle_frames": 0,
+     "display_hz": 120.0,
+     "min_visible": 1.0,
+     "idle_frames_note": "frames while idle; non-zero means the window was still redrawing",
+     "attempts": 1,
+     "checksum": "cf89fab46ab71886"
+    },
+    "breakdown": [
+     [
+      "TOTAL",
+      80740352.0
+     ],
+     [
+      "Malloc Small",
+      52428800.0
+     ],
+     [
+      "Untagged",
+      12582912.0
+     ],
+     [
+      "CoreAnimation",
+      4784128.0
+     ],
+     [
+      "__DATA",
+      2452480.0
+     ],
+     [
+      "__DATA_DIRTY",
+      2300928.0
+     ]
+    ],
+    "load": 2.29052734375
+   },
+   {
+    "summary": {
+     "first_frame_ms": 370.9,
+     "footprint_mib": 76.2198257446289,
+     "peak_footprint_mib": 78.3917007446289,
+     "rss_mib": 148.984375,
+     "idle_cpu_ms": 2.145,
+     "scroll_cpu_pct": 67.73696666666667,
+     "scroll_frames": 0,
+     "idle_frames": 0,
+     "display_hz": 120.0,
+     "min_visible": 1.0,
+     "idle_frames_note": "frames while idle; non-zero means the window was still redrawing",
+     "attempts": 1,
+     "checksum": "cf89fab46ab71886"
+    },
+    "breakdown": [],
+    "load": 2.3134765625
+   },
+   {
+    "summary": {
+     "first_frame_ms": 337.8,
+     "footprint_mib": 76.51665496826172,
+     "peak_footprint_mib": 78.81352996826172,
+     "rss_mib": 149.359375,
+     "idle_cpu_ms": 1.984,
+     "scroll_cpu_pct": 66.77331666666667,
+     "scroll_frames": 0,
+     "idle_frames": 0,
+     "display_hz": 120.0,
+     "min_visible": 1.0,
+     "idle_frames_note": "frames while idle; non-zero means the window was still redrawing",
+     "attempts": 1,
+     "checksum": "cf89fab46ab71886"
+    },
+    "breakdown": [],
+    "load": 1.78564453125
+   }
+  ],
+  "wanted": 3
+ }
+}

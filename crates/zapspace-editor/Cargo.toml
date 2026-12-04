@@ -1,0 +1,14 @@
+[package]
+name = "zapspace-editor"
+description = "The picture editor behind \"edit before sending\": crop, turn, draw, arrows, shapes, text, blur, undo"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+image.workspace = true
+tiny-skia.workspace = true
+ab_glyph.workspace = true
+thiserror.workspace = true

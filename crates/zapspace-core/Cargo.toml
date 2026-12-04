@@ -1,0 +1,31 @@
+[package]
+name = "zapspace-core"
+description = "The UI-independent engine: accounts, connections, supervision, notifications policy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+zapspace-model.workspace = true
+zapspace-store.workspace = true
+zapspace-wa.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+fastrand.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+hkdf = "0.13"
+sha2 = "0.11"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# The master key lives in the login Keychain.
+security-framework = "3"
+
+[dev-dependencies]
+tempfile.workspace = true
+async-channel.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

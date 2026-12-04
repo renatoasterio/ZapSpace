@@ -1,0 +1,2515 @@
+//! The conversation: header, messages and the box to write in.
+//!
+//! The messages are drawn by hand and only the ones on screen are laid out and
+//! painted. Every loaded row is measured once, when it arrives or when the
+//! window changes width, so the scroll bar is exact and loading older messages
+//! never makes the text jump under the reader's eyes.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use eframe::egui::{
+    self, Align, Align2, Color32, CornerRadius, Galley, Key, KeyboardShortcut, Layout, Margin, Modifiers, Painter,
+    Rect, Role, Sense, Shape, Stroke, TextEdit, Ui, WidgetInfo, pos2, vec2,
+};
+use zapspace_core::Problem;
+use zapspace_model::{
+    AccountId, DeliveryStatus, Jid, LinkState, MediaPart, Message, MessageId, MessageKind, Timestamp,
+};
+
+use super::icons::{self, Icon};
+use super::media::{self, Movers, Previews, Thumbs};
+use super::paint;
+use crate::fonts;
+use crate::format;
+use crate::open::{Busy, Opened, Want};
+use crate::record::{Recorder, Recording, Review};
+use crate::state::{Find, Model, Person};
+use crate::theme::{AVATARS, Palette, account_color, mix, on_color};
+use crate::thread::{Change, Row, Thread};
+
+/// Space between a bubble and the edge of the conversation.
+const MARGIN: f32 = 20.0;
+const PAD_X: f32 = 12.0;
+const PAD_TOP: f32 = 7.0;
+const PAD_BOTTOM: f32 = 6.0;
+/// Room above the first bubble of a run, and above the others.
+const GAP_RUN: f32 = 10.0;
+const GAP_INSIDE: f32 = 2.0;
+const DAY_HEIGHT: f32 = 42.0;
+const LIST_PAD: f32 = 12.0;
+/// How close to the first loaded message the reader gets before the next page is read.
+const LOAD_AHEAD: f32 = 400.0;
+const RADIUS: u8 = 12;
+/// How far the tail of the first bubble of a run sticks out.
+const TAIL: f32 = 7.0;
+
+/// The room between the name of the sender and a picture under it.
+const ABOVE_PICTURE: f32 = 3.0;
+
+const BODY: f32 = 14.5;
+const SMALL: f32 = 11.0;
+/// The room the delivery mark takes at the end of the time.
+const MARK: f32 = 20.0;
+
+/// What the conversation remembers between frames.
+#[derive(Default)]
+pub struct View {
+    key: Option<(AccountId, Jid)>,
+    /// The bubble width the row heights were measured for.
+    wrap: f32,
+    /// Go to the newest message on the next frame.
+    stick: bool,
+    /// Rows added at the start since the last frame; the scroll position is moved by their height.
+    prepended: usize,
+    offset: f32,
+    at_bottom: bool,
+    /// Messages that arrived while the reader was up in the history.
+    unseen: usize,
+    /// Put the cursor in the composer on the next frame.
+    pub focus_composer: bool,
+    /// Go to the oldest loaded message on the next frame.
+    jump_top: bool,
+    /// Put the cursor in the box of the search inside the chat on the next frame.
+    focus_find: bool,
+    /// The first message in view last frame, to notice when the text moves.
+    first_seen: Option<i64>,
+    /// The preview pictures of the photos and videos on screen.
+    thumbs: Thumbs,
+    movers: Movers,
+    /// Where the sticker button was drawn this frame: the panel opens from it.
+    pub sticker_button: Option<Rect>,
+    /// The voice note being recorded for this chat. Leaving the chat throws it away: a
+    /// recording never follows the user into another conversation.
+    recorder: Option<Recorder>,
+    /// The voice note that was stopped, to be heard before it is sent.
+    review: Option<Review>,
+    /// Make a voice up instead of opening the microphone (the scripted demo).
+    pretend_microphone: bool,
+    /// A sheet a message asked for, until the window opens it.
+    pub asked: Option<Asked>,
+    /// The list of people open over the box, while an "@" word is being written in a group.
+    point: Option<Pointing>,
+    /// The "@" whose list the user closed: it stays closed while that word is written.
+    point_closed: Option<usize>,
+    /// Where the cursor goes on the next frame, in characters: after a name just written.
+    point_cursor: Option<usize>,
+    /// The message being pulled to the right, to answer it.
+    swipe: Swipe,
+}
+
+/// A message pulled to the right is answered: with the mouse held down on it, or with two
+/// fingers on the trackpad.
+#[derive(Default)]
+struct Swipe {
+    row: Option<i64>,
+    /// How far it has been pulled, in points.
+    pull: f32,
+    /// What the trackpad has added up, and when it last moved.
+    wheel: f32,
+    wheel_at: f64,
+    /// The trackpad goes on by itself after the fingers leave: nothing is heard until then.
+    rest_until: f64,
+}
+
+/// How far a message follows the pull, and from where letting go answers it.
+const SWIPE_MOST: f32 = 76.0;
+const SWIPE_ANSWERS: f32 = 48.0;
+/// The trackpad is taken to have stopped after this long without moving.
+const SWIPE_STILL: f64 = 0.25;
+/// The round mark at the left of a line, which picks its message.
+const PICK_MARK: f32 = 7.5;
+/// What a message's menu is made of.
+const MENU_WIDTH: f32 = 264.0;
+const MENU_ROW: f32 = 34.0;
+const EMOJI_CELL: f32 = 34.0;
+
+/// The people an "@" word being written may be about.
+#[derive(Default)]
+struct Pointing {
+    /// Where the word starts (its "@") and where the cursor is, in bytes.
+    at: usize,
+    end: usize,
+    /// Empty while the group has not said yet who is in it.
+    people: Vec<Person>,
+    chosen: usize,
+    /// Where the list was drawn.
+    rect: Option<Rect>,
+}
+
+/// How many people the list shows at a time.
+const POINT_MOST: usize = 6;
+/// The box an answer shows the answered message in, above its own words.
+const QUOTE_HEIGHT: f32 = 44.0;
+const QUOTE_GAP: f32 = 5.0;
+const QUOTE_INSET: f32 = 11.0;
+/// For how long a message gone to from its answer stands out.
+const JUMP_SHOWN: f64 = 1.6;
+
+impl View {
+    /// `pretend_microphone`: voice notes are made up instead of recorded (the scripted demo).
+    pub fn new(pretend_microphone: bool) -> Self {
+        Self { pretend_microphone, ..Self::default() }
+    }
+
+    pub fn jump_to_top(&mut self) {
+        self.jump_top = true;
+    }
+
+    /// Put the cursor in the box of the search inside the chat (Cmd+F).
+    pub fn focus_find(&mut self) {
+        self.focus_find = true;
+    }
+
+    /// Go to the newest message on the next frame (what the user sends is there).
+    pub fn stick_to_newest(&mut self) {
+        self.stick = true;
+    }
+
+    fn reset_for(&mut self, key: (AccountId, Jid)) {
+        *self = Self {
+            key: Some(key),
+            stick: true,
+            at_bottom: true,
+            focus_composer: true,
+            pretend_microphone: self.pretend_microphone,
+            ..Self::default()
+        };
+    }
+}
+
+/// What the conversation asks the window to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    /// Open the window for choosing files to send.
+    Attach,
+    /// Open the sticker panel, or close it.
+    Stickers,
+    /// Show what is known of who the chat is with.
+    Contact,
+    /// Call who the chat is with.
+    Call,
+    /// The same, with the camera.
+    VideoCall,
+}
+
+/// What the user did in the header.
+enum Header {
+    Nothing,
+    Close,
+    Contact,
+    Call,
+    /// The same, with the camera.
+    VideoCall,
+    /// Look for words in this chat.
+    Find,
+}
+
+/// What the account the conversation belongs to looks like.
+struct Who {
+    /// Its position among the model's accounts.
+    tab: usize,
+    label: String,
+    color: Color32,
+    link: LinkState,
+    problem: Option<Problem>,
+}
+
+pub fn show(ui: &mut Ui, model: &mut Model, view: &mut View) -> Option<Action> {
+    let palette = Palette::of_ui(ui);
+    let (Some((tab_index, _)), Some(thread)) = (model.current_chat(), model.thread.as_ref()) else {
+        placeholder(ui, model, &palette);
+        return None;
+    };
+    let tab = &model.tabs[tab_index];
+    let who = Who {
+        tab: tab_index,
+        label: tab.profile.label.clone(),
+        color: account_color(tab.profile.color),
+        link: tab.link.clone(),
+        problem: tab.problem,
+    };
+    let key = (thread.account, thread.chat.clone());
+    if view.key.as_ref() != Some(&key) {
+        view.reset_for(key);
+    }
+
+    match header(ui, model, &palette, &who) {
+        Header::Close => {
+            model.close_chat();
+            return None;
+        }
+        Header::Contact => return Some(Action::Contact),
+        Header::Call => return Some(Action::Call),
+        Header::VideoCall => return Some(Action::VideoCall),
+        Header::Find => {
+            model.open_find();
+            view.focus_find = true;
+        }
+        Header::Nothing => {}
+    }
+    if let Some(action) = banner(ui, &palette, &who) {
+        match action {
+            Banner::Reconnect => model.connect(who.tab),
+        }
+    }
+    let action = if model.picked.is_some() {
+        pick_bar(ui, model, view, &palette, &who);
+        None
+    } else {
+        composer(ui, model, view, &palette, &who)
+    };
+
+    // What happened to the rows since the last frame decides where to scroll.
+    match model.take_change() {
+        Change::Reset => view.stick = true,
+        Change::Appended(count) => {
+            if view.at_bottom {
+                // Follow the new message exactly, whatever the scroll area thinks of its own position.
+                view.stick = true;
+            } else {
+                view.unseen += count;
+            }
+        }
+        Change::Updated | Change::Nothing => {}
+    }
+    messages(ui, model, view, &palette, &who);
+    action
+}
+
+/// What stands in the place of the box while messages are being picked: how many there
+/// are, and what to do with them.
+fn pick_bar(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, who: &Who) {
+    let count = model.picked.as_ref().map_or(0, Vec::len);
+    // Taken here, so that the same key does not go on to close the conversation.
+    let mut leave = ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape));
+    egui::Panel::bottom("pick_bar")
+        .frame(egui::Frame::new().fill(palette.canvas).inner_margin(Margin {
+            left: 20,
+            right: 20,
+            top: 12,
+            bottom: 18,
+        }))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let said = if count == 1 {
+                    "1 mensagem selecionada".to_owned()
+                } else {
+                    format!("{count} mensagens selecionadas")
+                };
+                ui.label(egui::RichText::new(said).font(fonts::semibold(14.0)).color(palette.text));
+                ui.label(
+                    egui::RichText::new("Clique nas mensagens para escolher mais.")
+                        .font(fonts::regular(12.5))
+                        .color(palette.weak),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if super::dialogs::primary(ui, "Encaminhar…", who.color, count > 0).clicked() {
+                        let messages = model.picked_messages();
+                        if !messages.is_empty() {
+                            view.asked = Some(Asked::Forward(messages));
+                        }
+                    }
+                    if super::dialogs::secondary(ui, "Cancelar").clicked() {
+                        leave = true;
+                    }
+                });
+            });
+        });
+    if leave {
+        model.picked = None;
+    }
+}
+
+/// The canvas behind the messages: plain, with a breath of the account's colour at the top.
+fn paint_canvas(painter: &Painter, rect: Rect, account: Color32, palette: &Palette) {
+    if palette.neon {
+        let turn = crate::theme::beat(painter.ctx(), 28.0);
+        paint::aurora(painter, rect, account, palette, turn);
+        return;
+    }
+    painter.rect_filled(rect, 0.0, palette.canvas);
+    let band = Rect::from_min_size(rect.min, vec2(rect.width(), rect.height().min(380.0)));
+    let (top, bottom) = (palette.wash(account), palette.canvas);
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(band.left_top(), top);
+    mesh.colored_vertex(band.right_top(), top);
+    mesh.colored_vertex(band.right_bottom(), bottom);
+    mesh.colored_vertex(band.left_bottom(), bottom);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    painter.add(Shape::mesh(mesh));
+}
+
+/// Nothing is open: say where the user is and what the keys are.
+fn placeholder(ui: &mut Ui, model: &Model, palette: &Palette) {
+    let rect = ui.available_rect_before_wrap();
+    ui.allocate_rect(rect, Sense::hover());
+    let account = model.scope_tab().map(|tab| account_color(tab.profile.color));
+    let painter = ui.painter();
+    paint_canvas(painter, rect, account.unwrap_or(palette.accent), palette);
+
+    let center = pos2(rect.center().x, rect.center().y - 40.0);
+    let mark = Rect::from_center_size(pos2(center.x, center.y - 62.0), vec2(84.0, 84.0));
+    let (title, detail) = match model.scope_tab() {
+        Some(tab) => {
+            let color = account_color(tab.profile.color);
+            paint::tile(painter, mark, 26.0, color, &format::first_letter(&tab.profile.label), on_color(color));
+            (tab.profile.label.clone(), "Escolha uma conversa na lista para ver e escrever mensagens por este número.")
+        }
+        None => {
+            let colors: Vec<Color32> = model.tabs.iter().take(4).map(|tab| account_color(tab.profile.color)).collect();
+            paint::mosaic(painter, mark, 26.0, palette.raised, mix(palette.raised, palette.text, 0.10), &colors);
+            (
+                "Todas as suas conversas".to_owned(),
+                "Escolha uma conversa na lista. Cada uma sai pelo número a que pertence.",
+            )
+        }
+    };
+    painter.text(pos2(center.x, center.y + 2.0), Align2::CENTER_CENTER, title, fonts::bold(22.0), palette.text);
+    let detail_height = paint::centered(
+        painter,
+        center.x,
+        center.y + 20.0,
+        detail,
+        fonts::regular(13.5),
+        palette.weak,
+        (rect.width() - 48.0).min(520.0),
+    );
+
+    // The keys, as a short list: a key cap and what it does.
+    let rows = [("⌘0", "Todas as contas"), ("⌘1 a ⌘9", "Uma conta"), ("⌘F", "Pesquisar"), ("Esc", "Fechar a conversa")];
+    let mut y = center.y + 20.0 + detail_height + 44.0;
+    for (keys, what) in rows {
+        let galley = painter.layout_no_wrap(keys.to_owned(), fonts::medium(12.0), palette.weak);
+        let cap = Rect::from_min_size(pos2(center.x - 92.0, y - 12.0), vec2(66.0, 24.0));
+        painter.rect_filled(cap, 7.0, palette.raised);
+        painter.galley(cap.center() - galley.size() / 2.0, galley, palette.weak);
+        painter.text(pos2(cap.right() + 12.0, y), Align2::LEFT_CENTER, what, fonts::regular(13.0), palette.weak);
+        y += 30.0;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Header and banner
+// ---------------------------------------------------------------------------
+
+/// The header. Returns whether the user asked to close the conversation, or to see who
+/// it is with (a click on the picture or the name).
+fn header(ui: &mut Ui, model: &Model, palette: &Palette, who: &Who) -> Header {
+    let Some(thread) = model.thread.as_ref() else {
+        return Header::Nothing;
+    };
+    let row = model.current_row();
+    let title = row.map_or_else(
+        || format::phone_text(&thread.chat).unwrap_or_else(|| thread.chat.user().to_owned()),
+        |row| row.title.clone(),
+    );
+    let initials = row.map_or_else(|| format::initials(&title), |row| row.initials.clone());
+    let tint = row.map_or(0, |row| row.tint);
+    let subtitle = if thread.chat.is_group() {
+        "Grupo".to_owned()
+    } else {
+        row.and_then(|row| format::chat_phone(&row.chat))
+            .or_else(|| format::phone_text(&thread.chat))
+            .filter(|phone| *phone != title)
+            .unwrap_or_default()
+    };
+    let face =
+        model.tabs.get(who.tab).and_then(|tab| model.faces.borrow_mut().get(ui.ctx(), &tab.handle, &thread.chat));
+
+    let mut close = false;
+    let mut contact = false;
+    let mut call = false;
+    let mut video_call = false;
+    let mut find = false;
+    egui::Panel::top("conversation_header")
+        .exact_size(66.0)
+        .frame(egui::Frame::new().fill(palette.panel).stroke(egui::Stroke::new(1.0, palette.line)))
+        .show(ui, |ui| {
+            let rect = ui.max_rect();
+            ui.allocate_rect(rect, Sense::hover());
+            let center = pos2(rect.left() + 38.0, rect.center().y);
+            match face {
+                Some(texture) => paint::face(ui.painter(), center, 21.0, texture),
+                None => paint::avatar(ui.painter(), center, 21.0, tint, &initials),
+            }
+
+            // The close button, at the far right.
+            let button = Rect::from_center_size(pos2(rect.right() - 28.0, rect.center().y), vec2(32.0, 32.0));
+            let response = ui.interact(button, ui.make_persistent_id("close_conversation"), Sense::click());
+            response.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Fechar a conversa"));
+            let painter = ui.painter();
+            if response.hovered() {
+                painter.rect_filled(button, 10.0, palette.hover);
+            }
+            icons::draw(
+                painter,
+                button.center(),
+                15.0,
+                Icon::Close,
+                if response.hovered() { palette.text } else { palette.weak },
+            );
+            close = response
+                .on_hover_text("Fechar a conversa (Esc)")
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked();
+
+            // Which number the user writes from: the most important thing in this header.
+            let painter = ui.painter();
+            let chip_galley =
+                painter.layout_no_wrap(format!("via {}", who.label), fonts::medium(12.5), palette.chip_text(who.color));
+            let chip_width = chip_galley.size().x + 38.0;
+            let chip = Rect::from_min_size(
+                pos2(button.left() - 10.0 - chip_width, rect.center().y - 14.0),
+                vec2(chip_width, 28.0),
+            );
+            painter.rect_filled(chip, 14.0, palette.chip_fill(who.color));
+            painter.circle_filled(pos2(chip.left() + 15.0, chip.center().y), 5.0, who.color);
+            painter.galley(
+                pos2(chip.left() + 26.0, chip.center().y - chip_galley.size().y / 2.0),
+                chip_galley,
+                palette.chip_text(who.color),
+            );
+
+            // Look for words in the whole history of this chat.
+            let glass = Rect::from_center_size(pos2(chip.left() - 26.0, rect.center().y), vec2(32.0, 32.0));
+            let response = ui.interact(glass, ui.make_persistent_id("find_in_chat"), Sense::click());
+            response.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Buscar nesta conversa"));
+            let painter = ui.painter();
+            if response.hovered() {
+                painter.rect_filled(glass, 10.0, palette.hover);
+            }
+            let color = if response.hovered() { palette.text } else { palette.weak };
+            icons::draw(painter, glass.center(), 17.0, Icon::Search, color);
+            find = response
+                .on_hover_text("Buscar nesta conversa (⌘F)")
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked();
+
+            // The call buttons. A group is asked about first: it rings for everybody.
+            let taken;
+            let group = thread.chat.is_group();
+            {
+                let phone = Rect::from_center_size(pos2(glass.left() - 22.0, rect.center().y), vec2(32.0, 32.0));
+                let response = ui.interact(phone, ui.make_persistent_id("call_contact"), Sense::click());
+                response.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Ligar"));
+                let painter = ui.painter();
+                if response.hovered() {
+                    painter.rect_filled(phone, 10.0, palette.hover);
+                }
+                let color = if response.hovered() { palette.text } else { palette.weak };
+                icons::draw(painter, phone.center(), 17.0, Icon::Phone, color);
+                call = response
+                    .on_hover_text(if group {
+                        "Ligar para o grupo (só voz), pelo microfone deste computador"
+                    } else {
+                        "Ligar (só voz), pelo microfone deste computador"
+                    })
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked();
+                let camera = Rect::from_center_size(pos2(phone.left() - 22.0, rect.center().y), vec2(32.0, 32.0));
+                taken = camera.left();
+                let response = ui.interact(camera, ui.make_persistent_id("video_call_contact"), Sense::click());
+                response.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Ligar com vídeo"));
+                let painter = ui.painter();
+                if response.hovered() {
+                    painter.rect_filled(camera, 10.0, palette.hover);
+                }
+                let color = if response.hovered() { palette.text } else { palette.weak };
+                icons::draw(painter, camera.center(), 18.0, Icon::Camera, color);
+                video_call = response
+                    .on_hover_text(if group {
+                        "Ligar para o grupo com vídeo, pela câmera e pelo microfone deste computador"
+                    } else {
+                        "Ligar com vídeo, pela câmera e pelo microfone deste computador"
+                    })
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked();
+            }
+
+            let text_left = rect.left() + 72.0;
+            let room = taken - 14.0 - text_left;
+            // The picture and the name are one button: who this is.
+            let person =
+                Rect::from_min_max(pos2(rect.left() + 10.0, rect.top() + 8.0), pos2(taken - 14.0, rect.bottom() - 8.0));
+            let asked = ui.interact(person, ui.make_persistent_id("contact_details"), Sense::click());
+            asked.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Ver os dados do contato"));
+            if asked.hovered() {
+                ui.painter().rect_filled(person, 12.0, mix(palette.panel, palette.text, 0.05));
+                match face {
+                    Some(texture) => paint::face(ui.painter(), center, 21.0, texture),
+                    None => paint::avatar(ui.painter(), center, 21.0, tint, &initials),
+                }
+            }
+            contact = asked.on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
+            let painter = ui.painter();
+            let title_y = if subtitle.is_empty() { rect.center().y } else { rect.center().y - 9.0 };
+            paint::ellipsized(painter, pos2(text_left, title_y), &title, fonts::semibold(16.5), palette.text, room);
+            if !subtitle.is_empty() {
+                paint::ellipsized(
+                    painter,
+                    pos2(text_left, rect.center().y + 11.0),
+                    &subtitle,
+                    fonts::regular(12.5),
+                    palette.weak,
+                    room,
+                );
+            }
+        });
+    if close {
+        Header::Close
+    } else if contact {
+        Header::Contact
+    } else if call {
+        Header::Call
+    } else if video_call {
+        Header::VideoCall
+    } else if find {
+        Header::Find
+    } else {
+        Header::Nothing
+    }
+}
+
+enum Banner {
+    Reconnect,
+}
+
+/// The strip under the header when the account is not simply online.
+fn banner(ui: &mut Ui, palette: &Palette, who: &Who) -> Option<Banner> {
+    let (text, button) = match (&who.link, who.problem) {
+        (_, Some(Problem::Storage)) => (
+            "Não foi possível gravar no disco (ele pode estar cheio). Mensagens novas podem não ser salvas.".to_owned(),
+            None,
+        ),
+        (_, Some(Problem::Internal)) => ("Esta conta teve um erro interno e parou.".to_owned(), Some("Conectar")),
+        (LinkState::Reconnecting { attempt }, _) => (
+            format!("Sem conexão. Tentando de novo (tentativa {attempt}). O que você escrever sai assim que voltar."),
+            None,
+        ),
+        (LinkState::Stopped, _) => ("Esta conta está pausada e não recebe mensagens.".to_owned(), Some("Conectar")),
+        (LinkState::LoggedOut, _) => ("O celular desvinculou esta conta.".to_owned(), Some("Vincular de novo")),
+        (LinkState::Blocked(zapspace_model::BlockReason::TemporaryBan), _) => (
+            "O WhatsApp restringiu este número por um tempo. Espere antes de tentar de novo.".to_owned(),
+            Some("Tentar de novo"),
+        ),
+        (LinkState::Blocked(zapspace_model::BlockReason::ClientOutdated), _) => {
+            ("A versão do ZapSpace ficou antiga para o WhatsApp atual. É preciso atualizar.".to_owned(), None)
+        }
+        (LinkState::Blocked(zapspace_model::BlockReason::Other(why)), _) => {
+            (format!("Conta bloqueada: {why}"), Some("Tentar de novo"))
+        }
+        _ => return None,
+    };
+    let mut action = None;
+    egui::Panel::top("conversation_banner")
+        .exact_size(38.0)
+        .frame(egui::Frame::new().fill(palette.warning).inner_margin(Margin::symmetric(16, 6)))
+        .show(ui, |ui| {
+            ui.horizontal_centered(|ui| {
+                ui.label(egui::RichText::new(text).font(fonts::regular(12.5)).color(palette.warning_text));
+                if let Some(label) = button {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button(label).clicked() {
+                            action = Some(Banner::Reconnect);
+                        }
+                    });
+                }
+            });
+        });
+    action
+}
+
+// ---------------------------------------------------------------------------
+// Composer
+// ---------------------------------------------------------------------------
+
+/// Writes the name of somebody chosen from the list where the "@" word was, and leaves
+/// the cursor after it.
+fn write_name(draft: &mut String, at: usize, end: usize, who: &Person, view: &mut View) {
+    if draft.get(at..end).is_none() {
+        return;
+    }
+    draft.replace_range(at..end, &format!("@{} ", who.name));
+    view.point_cursor = Some(draft[..at].chars().count() + who.name.chars().count() + 2);
+    view.point = None;
+}
+
+/// The list of people over the box. Returns the one clicked, with the place of the word
+/// their name goes in.
+fn point_list(
+    ui: &Ui,
+    view: &mut View,
+    palette: &Palette,
+    accent: Color32,
+    pill: Rect,
+) -> Option<(usize, usize, Person)> {
+    let point = view.point.as_mut()?;
+    const LINE: f32 = 40.0;
+    let lines = point.people.len().max(1) as f32;
+    let size = vec2(pill.width().min(320.0), lines * LINE + 12.0);
+    let rect = Rect::from_min_size(pos2(pill.left(), pill.top() - size.y - 8.0), size);
+    point.rect = Some(rect);
+    let mut clicked = None;
+    egui::Area::new(egui::Id::unique("point-list")).order(egui::Order::Foreground).fixed_pos(rect.min).show(
+        ui.ctx(),
+        |ui| {
+            let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+            let painter = ui.painter();
+            painter.rect_filled(rect.expand(1.0), 13.0, palette.line);
+            painter.rect_filled(rect, 12.0, palette.panel);
+            if point.people.is_empty() {
+                painter.text(
+                    pos2(rect.left() + 16.0, rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    "Buscando quem está no grupo…",
+                    fonts::regular(13.5),
+                    palette.weak,
+                );
+                ui.ctx().request_repaint_after(Duration::from_millis(300));
+                return;
+            }
+            for (index, person) in point.people.iter().enumerate() {
+                let line = Rect::from_min_size(
+                    pos2(rect.left() + 6.0, rect.top() + 6.0 + index as f32 * LINE),
+                    vec2(size.x - 12.0, LINE),
+                );
+                let response = ui.interact(line, egui::Id::unique(("point-line", index)), Sense::click());
+                if response.hovered() && ui.input(|input| input.pointer.delta() != egui::Vec2::ZERO) {
+                    point.chosen = index;
+                }
+                if index == point.chosen {
+                    painter.rect_filled(line, 9.0, palette.chip_fill(accent));
+                }
+                let badge = pos2(line.left() + 20.0, line.center().y);
+                painter.circle_filled(badge, 13.0, palette.raised);
+                painter.text(
+                    badge,
+                    egui::Align2::CENTER_CENTER,
+                    format::first_letter(&person.name),
+                    fonts::semibold(12.5),
+                    palette.text,
+                );
+                paint::ellipsized(
+                    painter,
+                    pos2(line.left() + 42.0, line.center().y),
+                    &person.name,
+                    fonts::medium(14.0),
+                    palette.text,
+                    line.width() - 52.0,
+                );
+                if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    clicked = Some((point.at, point.end, person.clone()));
+                }
+            }
+        },
+    );
+    clicked
+}
+
+fn composer(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, who: &Who) -> Option<Action> {
+    let online = who.link.is_online();
+    let mut send = false;
+    let mut action = None;
+    // What is being made ready for this chat: it is read before the box takes hold of the model.
+    let preparing: Vec<(u64, String)> = model
+        .attach_target()
+        .map(|target| model.attach.preparing_for(&target).map(|job| (job.id, job.name.clone())).collect())
+        .unwrap_or_default();
+    let picking = model.attach.picking;
+    let shelf_open = model.shelf.open;
+    view.sticker_button = None;
+    let mut cancel_preparing = false;
+    // Asked for only while there is something to hear: it makes sure the folder exists.
+    let scratch = view.review.as_ref().and_then(|_| model.scratch_dir());
+    let mut take = Take::Going;
+    let mut record = false;
+    let editing = model.editing_here();
+    if model.editing.is_some() && !editing {
+        // The chat changed under it: the message stays as it is.
+        model.cancel_edit();
+    }
+    let mut cancel_edit = editing && ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape));
+    let replying = model.replying.clone().filter(|_| !editing);
+    let mut cancel_reply = replying.is_some() && ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape));
+    // Who can be pointed at: asked only once an "@" is in the box of a group.
+    let people = if model.draft_mut().is_some_and(|draft| draft.contains('@')) && !editing {
+        model.people_to_point_at()
+    } else {
+        None
+    };
+    let mut pointed: Vec<Person> = Vec::new();
+    let draft = model.draft_mut()?;
+    let has_text = !draft.trim().is_empty();
+    egui::Panel::bottom("composer")
+        .frame(egui::Frame::new().fill(palette.canvas).inner_margin(Margin {
+            left: 20,
+            right: 20,
+            top: 10,
+            bottom: 18,
+        }))
+        .show(ui, |ui| {
+            if !online && !matches!(who.link, LinkState::Reconnecting { .. }) {
+                ui.label(
+                    egui::RichText::new("Sem conexão com este número: o texto fica guardado e sai quando voltar.")
+                        .font(fonts::regular(12.0))
+                        .color(palette.warning_text),
+                );
+                ui.add_space(4.0);
+            }
+            if !preparing.is_empty() {
+                cancel_preparing = preparing_line(ui, palette, &preparing);
+            }
+            if editing {
+                ui.horizontal(|ui| {
+                    ui.add_space(2.0 * 48.0);
+                    ui.label(
+                        egui::RichText::new("Editando a mensagem enviada").font(fonts::semibold(12.0)).color(who.color),
+                    );
+                    if ui.link(egui::RichText::new("Cancelar").font(fonts::regular(12.0))).clicked() {
+                        cancel_edit = true;
+                    }
+                });
+                ui.add_space(4.0);
+            }
+            if let Some(replying) = &replying {
+                ui.horizontal(|ui| {
+                    ui.add_space(2.0 * 48.0);
+                    let room = (ui.available_width() - 150.0).max(120.0);
+                    let (block, _) = ui.allocate_exact_size(vec2(room, QUOTE_HEIGHT), Sense::hover());
+                    let painter = ui.painter();
+                    painter.rect_filled(block, 7.0, palette.raised);
+                    let edge = Rect::from_min_size(block.min, vec2(3.5, QUOTE_HEIGHT));
+                    painter.rect_filled(edge, egui::CornerRadius { nw: 7, sw: 7, ne: 0, se: 0 }, who.color);
+                    let inner = room - QUOTE_INSET - 8.0;
+                    let wrote = format!("Respondendo a {}", replying.who);
+                    let wrote = painter.layout_job(one_line(wrote, fonts::semibold(12.5), who.color, inner));
+                    let said = one_line(quote_words(&replying.quote), fonts::regular(13.0), palette.weak, inner);
+                    let said = painter.layout_job(said);
+                    painter.galley(block.min + vec2(QUOTE_INSET, 5.0), wrote, palette.text);
+                    painter.galley(block.min + vec2(QUOTE_INSET, 23.0), said, palette.weak);
+                    if ui.link(egui::RichText::new("Cancelar").font(fonts::regular(12.0))).clicked() {
+                        cancel_reply = true;
+                    }
+                });
+                ui.add_space(6.0);
+            }
+            if let Some(recorder) = &view.recorder {
+                take = recording_row(ui, palette, who, recorder);
+                return;
+            }
+            if let Some(review) = &mut view.review {
+                take = review_row(ui, palette, who, review, scratch.as_deref());
+                return;
+            }
+            let button = 46.0;
+            let gap = ui.spacing().item_spacing.x + 2.0;
+            // The attach and sticker buttons sit at the left of the box, the send button at its right.
+            let field_width = (ui.available_width() - 3.0 * button - 3.0 * gap).max(120.0);
+            // The pill is as tall as the send button when it holds one line, and grows with the text.
+            let font = fonts::regular(15.0);
+            let line = ui.painter().layout_no_wrap("Ag".to_owned(), font.clone(), palette.text).size().y;
+            let pad_y = ((button - 2.0 - line) / 2.0).ceil().max(8.0);
+            let pill = ui
+                .horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.add_space(2.0 * (button + gap));
+                    egui::Frame::new()
+                        .fill(palette.raised)
+                        .stroke(egui::Stroke::new(1.0, palette.line))
+                        .corner_radius(23)
+                        .inner_margin(Margin::symmetric(18, pad_y as i8))
+                        .show(ui, |ui| {
+                            ui.set_width(field_width - 36.0);
+                            egui::ScrollArea::vertical().max_height(132.0).auto_shrink([false, true]).show(ui, |ui| {
+                                // The keys that work the list of people are taken before the box sees them.
+                                let mut pick = None;
+                                if let Some(point) = view.point.as_mut().filter(|point| !point.people.is_empty()) {
+                                    let last = point.people.len() - 1;
+                                    let (down, up, take, leave) = ui.input_mut(|input| {
+                                        (
+                                            input.consume_key(Modifiers::NONE, Key::ArrowDown),
+                                            input.consume_key(Modifiers::NONE, Key::ArrowUp),
+                                            input.consume_key(Modifiers::NONE, Key::Enter)
+                                                | input.consume_key(Modifiers::NONE, Key::Tab),
+                                            input.consume_key(Modifiers::NONE, Key::Escape),
+                                        )
+                                    });
+                                    if down {
+                                        point.chosen = if point.chosen >= last { 0 } else { point.chosen + 1 };
+                                    }
+                                    if up {
+                                        point.chosen = if point.chosen == 0 { last } else { point.chosen - 1 };
+                                    }
+                                    if take {
+                                        pick = point
+                                            .people
+                                            .get(point.chosen)
+                                            .cloned()
+                                            .map(|who| (point.at, point.end, who));
+                                    } else if leave {
+                                        view.point_closed = Some(point.at);
+                                        view.point = None;
+                                    }
+                                }
+                                if let Some((at, end, who)) = pick {
+                                    write_name(draft, at, end, &who, view);
+                                    pointed.push(who);
+                                }
+                                let edit = TextEdit::multiline(&mut *draft)
+                                    .id_salt("composer_text")
+                                    .font(font)
+                                    .hint_text(format!("Escrever como {}", who.label))
+                                    .desired_rows(1)
+                                    .desired_width(f32::INFINITY)
+                                    .frame(egui::Frame::NONE)
+                                    .return_key(Some(KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter)));
+                                let output = edit.show(ui);
+                                let response = output.response.response;
+                                if let Some(index) = view.point_cursor.take() {
+                                    let cursor = egui::text::CCursor::new(index);
+                                    let mut state = output.state;
+                                    state.cursor.set_char_range(Some(egui::text::CCursorRange::one(cursor)));
+                                    state.store(ui.ctx(), response.id);
+                                    ui.ctx().request_repaint();
+                                } else if response.has_focus() {
+                                    // The word under the cursor says whether the list is open, and of whom.
+                                    let cursor = output.cursor_range.map(|range| range.primary.index.0);
+                                    let end = cursor.map(|cursor| {
+                                        draft.char_indices().nth(cursor).map_or(draft.len(), |(byte, _)| byte)
+                                    });
+                                    let word = end.and_then(|end| Some((end, format::pointing_word(draft, end)?)));
+                                    view.point = match (word, &people) {
+                                        (Some((end, (at, word))), Some(people)) if view.point_closed != Some(at) => {
+                                            let wanted = format::fold(word);
+                                            let mut found: Vec<Person> = people
+                                                .iter()
+                                                .filter(|person| {
+                                                    let name = format::fold(&person.name);
+                                                    name.split_whitespace().any(|part| part.starts_with(&wanted))
+                                                        || name.starts_with(&wanted)
+                                                })
+                                                .take(POINT_MOST)
+                                                .cloned()
+                                                .collect();
+                                            found.dedup();
+                                            let before = view.point.take().filter(|before| before.at == at);
+                                            let chosen = before.as_ref().map_or(0, |before| before.chosen);
+                                            let waiting = people.is_empty();
+                                            (waiting || !found.is_empty()).then(|| Pointing {
+                                                at,
+                                                end,
+                                                chosen: chosen.min(found.len().saturating_sub(1)),
+                                                people: found,
+                                                rect: before.and_then(|before| before.rect),
+                                            })
+                                        }
+                                        (Some(_), Some(_)) => None,
+                                        _ => {
+                                            view.point_closed = None;
+                                            None
+                                        }
+                                    };
+                                } else if !view
+                                    .point
+                                    .as_ref()
+                                    .and_then(|point| point.rect)
+                                    .zip(ui.input(|input| input.pointer.latest_pos()))
+                                    .is_some_and(|(rect, pointer)| rect.contains(pointer))
+                                {
+                                    // The box lost the cursor, and not to a click on the list.
+                                    view.point = None;
+                                }
+                                if std::mem::take(&mut view.focus_composer) {
+                                    response.request_focus();
+                                }
+                                if response.has_focus()
+                                    && ui.input(|input| input.key_pressed(Key::Enter) && !input.modifiers.shift)
+                                {
+                                    send = true;
+                                }
+                            });
+                        })
+                        .response
+                        .rect
+                })
+                .inner;
+            if let Some((at, end, who)) = point_list(ui, view, palette, who.color, pill) {
+                write_name(draft, at, end, &who, view);
+                view.focus_composer = true;
+                pointed.push(who);
+            }
+            // The attach button, level with the bottom edge of the box.
+            let rect = Rect::from_min_size(
+                pos2(pill.left() - 2.0 * (gap + button), pill.bottom() - button),
+                vec2(button, button),
+            );
+            let response = ui.interact(rect, egui::Id::unique("composer-attach"), Sense::click());
+            response.widget_info(|| WidgetInfo::labeled(Role::Button, !picking, "Anexar"));
+            let hovered = response.hovered() && !picking;
+            ui.painter().circle_filled(
+                rect.center(),
+                button / 2.0,
+                if hovered { palette.selected } else { palette.raised },
+            );
+            let ink = if hovered { palette.text } else { palette.weak };
+            icons::draw(ui.painter(), rect.center(), 22.0, Icon::Paperclip, ink);
+            let response = response
+                .on_hover_text("Anexar fotos, vídeos, áudios e arquivos")
+                .on_hover_cursor(if picking { egui::CursorIcon::Default } else { egui::CursorIcon::PointingHand });
+            if response.clicked() && !picking {
+                action = Some(Action::Attach);
+            }
+
+            // The sticker button, between the attach button and the box.
+            let rect =
+                Rect::from_min_size(pos2(pill.left() - gap - button, pill.bottom() - button), vec2(button, button));
+            view.sticker_button = Some(rect);
+            let response = ui.interact(rect, egui::Id::unique("composer-stickers"), Sense::click());
+            response.widget_info(|| WidgetInfo::selected(Role::Button, true, shelf_open, "Figurinhas"));
+            let lit = response.hovered() || shelf_open;
+            ui.painter().circle_filled(
+                rect.center(),
+                button / 2.0,
+                if lit { palette.selected } else { palette.raised },
+            );
+            icons::draw(
+                ui.painter(),
+                rect.center(),
+                22.0,
+                Icon::Sticker,
+                if lit { palette.text } else { palette.weak },
+            );
+            if response.on_hover_text("Figurinhas").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                action = Some(Action::Stickers);
+            }
+
+            // The send button sits beside the pill, level with its bottom edge. With nothing typed
+            // it is the microphone: a voice note is what there is to send.
+            let rect = Rect::from_min_size(pos2(pill.right() + gap, pill.bottom() - button), vec2(button, button));
+            let response = ui.interact(rect, egui::Id::unique("composer-send"), Sense::click());
+            let label = if has_text { "Enviar" } else { "Gravar nota de voz" };
+            response.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
+            let fill = match (has_text, response.hovered()) {
+                (false, false) => palette.raised,
+                (false, true) => palette.selected,
+                (true, true) => mix(who.color, Color32::WHITE, 0.14),
+                (true, false) => who.color,
+            };
+            ui.painter().circle_filled(rect.center(), button / 2.0, fill);
+            if has_text {
+                icons::draw(ui.painter(), rect.center() + vec2(1.0, 0.0), 22.0, Icon::Send, on_color(who.color));
+            } else {
+                let ink = if response.hovered() { palette.text } else { palette.weak };
+                icons::draw(ui.painter(), rect.center(), 22.0, Icon::Mic, ink);
+            }
+            let response = response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(if has_text {
+                "Enviar (Enter)"
+            } else {
+                "Gravar uma nota de voz"
+            });
+            if response.clicked() {
+                if has_text {
+                    send = true;
+                    view.focus_composer = true;
+                } else {
+                    record = true;
+                }
+            }
+        });
+    if record {
+        let longest = Duration::from_millis(u64::from(zapspace_media::voice::MAX_MS));
+        let started = if view.pretend_microphone { Ok(Recorder::pretend(longest)) } else { Recorder::start(longest) };
+        match started {
+            Ok(recorder) => view.recorder = Some(recorder),
+            Err(error) => model.notice = Some(error.text().to_owned()),
+        }
+    }
+    match take {
+        Take::Going => {}
+        Take::Discard => {
+            view.recorder = None;
+            view.review = None;
+            view.focus_composer = true;
+        }
+        Take::Lost => {
+            view.recorder = None;
+            model.notice = Some("O microfone parou de responder e a gravação foi descartada.".to_owned());
+        }
+        Take::CannotPlay => model.notice = Some("Não foi possível tocar a gravação.".to_owned()),
+        Take::Stop => {
+            // Stopped to be heard first. One that cannot be sent is said so now, not after the listening.
+            if let Some(recording) = view.recorder.take().map(Recorder::finish) {
+                match unfit(&recording) {
+                    Some(why) => model.notice = Some(why.to_owned()),
+                    None => view.review = Some(Review::new(recording, view.pretend_microphone)),
+                }
+            }
+        }
+        Take::Send => {
+            let recording =
+                view.recorder.take().map(Recorder::finish).or_else(|| view.review.take().map(Review::into_recording));
+            if let Some(recording) = recording {
+                match unfit(&recording) {
+                    Some(why) => model.notice = Some(why.to_owned()),
+                    None => {
+                        model.send_voice(recording);
+                        view.stick = true;
+                    }
+                }
+            }
+            view.focus_composer = true;
+        }
+    }
+    if cancel_preparing && let Some(target) = model.attach_target() {
+        for job in model.attach.preparing_for(&target) {
+            model.attach.cancel_preparing(job.id);
+        }
+    }
+    if cancel_edit {
+        model.cancel_edit();
+        view.focus_composer = true;
+    }
+    if cancel_reply {
+        model.replying = None;
+        view.focus_composer = true;
+    }
+    for person in pointed {
+        model.point_at(person);
+    }
+    if send && model.send_draft() {
+        view.stick = true;
+        view.focus_composer = true;
+    }
+    action
+}
+
+/// What the user did with the recording this frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Take {
+    Going,
+    Send,
+    /// Stop recording and keep what was said, to hear it before sending.
+    Stop,
+    Discard,
+    /// The recording under review could not be played.
+    CannotPlay,
+    /// The microphone went away.
+    Lost,
+}
+
+/// Why a recording cannot be sent, if it cannot.
+fn unfit(recording: &Recording) -> Option<&'static str> {
+    if recording.is_silent() {
+        Some(
+            "O microfone não captou nenhum som. Veja se o ZapSpace tem permissão em Ajustes do Sistema, \
+             Privacidade e Segurança, Microfone.",
+        )
+    } else if recording.duration() < Duration::from_millis(u64::from(zapspace_media::voice::MIN_MS)) {
+        Some("A gravação ficou curta demais para enviar.")
+    } else {
+        None
+    }
+}
+
+/// The round button at the left end of the box that throws the voice note away.
+fn discard_button(ui: &mut Ui, palette: &Palette, rect: Rect) -> bool {
+    let response = ui.interact(rect, egui::Id::unique("composer-discard"), Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Descartar a gravação"));
+    let hovered = response.hovered();
+    ui.painter().circle_filled(
+        rect.center(),
+        rect.width() / 2.0,
+        if hovered { palette.selected } else { palette.raised },
+    );
+    icons::draw(ui.painter(), rect.center(), 22.0, Icon::Trash, if hovered { palette.alert } else { palette.weak });
+    response.on_hover_text("Descartar a gravação (Esc)").on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+        || ui.input(|input| input.key_pressed(Key::Escape))
+}
+
+/// The round button at the right end of the box that sends the voice note.
+fn send_voice_button(ui: &mut Ui, who: &Who, rect: Rect) -> bool {
+    let response = ui.interact(rect, egui::Id::unique("composer-send-voice"), Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Enviar a nota de voz"));
+    let fill = if response.hovered() { mix(who.color, Color32::WHITE, 0.14) } else { who.color };
+    ui.painter().circle_filled(rect.center(), rect.width() / 2.0, fill);
+    icons::draw(ui.painter(), rect.center() + vec2(1.0, 0.0), 22.0, Icon::Send, on_color(who.color));
+    response.on_hover_text("Enviar a nota de voz").on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}
+
+/// A small round button inside the pill of the voice note: stop, play.
+fn pill_button(ui: &mut Ui, who: &Who, center: egui::Pos2, id: &'static str, icon: Icon, label: &'static str) -> bool {
+    let rect = Rect::from_center_size(center, vec2(34.0, 34.0));
+    let response = ui.interact(rect, egui::Id::unique(id), Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
+    let fill = if response.hovered() { mix(who.color, Color32::WHITE, 0.14) } else { who.color };
+    ui.painter().circle_filled(center, 15.0, fill);
+    icons::draw(ui.painter(), center, 17.0, icon, on_color(who.color));
+    response.on_hover_text(label).on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}
+
+/// The message box while a stopped voice note waits: throw it away at the left, hear it in the
+/// middle, send it at the right.
+fn review_row(
+    ui: &mut Ui,
+    palette: &Palette,
+    who: &Who,
+    review: &mut Review,
+    scratch: Option<&std::path::Path>,
+) -> Take {
+    let button = 46.0;
+    let gap = ui.spacing().item_spacing.x + 2.0;
+    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), button), Sense::hover());
+    let mut take = Take::Going;
+    let trash = Rect::from_min_size(row.min, vec2(button, button));
+    if discard_button(ui, palette, trash) {
+        take = Take::Discard;
+    }
+    let send = Rect::from_min_size(pos2(row.right() - button, row.top()), vec2(button, button));
+    if send_voice_button(ui, who, send) {
+        take = Take::Send;
+    }
+
+    let pill =
+        Rect::from_min_max(pos2(trash.right() + gap, row.top() + 1.0), pos2(send.left() - gap, row.bottom() - 1.0));
+    ui.painter().rect_filled(pill, pill.height() / 2.0, palette.raised);
+    let progress = review.progress();
+    let (icon, label) = if progress.is_some() { (Icon::Stop, "Parar") } else { (Icon::Play, "Ouvir a gravação") };
+    if pill_button(ui, who, pos2(pill.left() + 23.0, pill.center().y), "composer-hear", icon, label)
+        && !review.toggle(scratch)
+    {
+        take = Take::CannotPlay;
+    }
+    let painter = ui.painter();
+    let length = format::duration_text(review.duration().as_millis().min(u128::from(u32::MAX)) as u32);
+    let length = painter.layout_no_wrap(length, fonts::medium(15.0), palette.text);
+    let text_at = pos2(pill.left() + 48.0, pill.center().y - length.size().y / 2.0);
+    let bars_from = text_at.x + length.size().x.max(40.0) + 16.0;
+    painter.galley(text_at, length, palette.text);
+
+    // The whole voice, from its start at the left; what was heard takes the account's colour.
+    let (pitch, bar) = (4.0, 2.5);
+    let count = ((pill.right() - 20.0 - bars_from) / pitch).floor().max(0.0) as usize;
+    let levels = review.levels();
+    let tall = pill.height() - 18.0;
+    let heard = progress.unwrap_or(0.0) * count as f32;
+    for index in 0..count {
+        let level = if levels.is_empty() { 0 } else { levels[(index * levels.len() / count).min(levels.len() - 1)] };
+        let half = (f32::from(level) / 100.0 * tall / 2.0).max(1.0);
+        let ink = if (index as f32) < heard { who.color } else { palette.text.gamma_multiply(0.55) };
+        let x = bars_from + index as f32 * pitch;
+        painter.rect_filled(Rect::from_center_size(pos2(x, pill.center().y), vec2(bar, half * 2.0)), 1.0, ink);
+    }
+    if progress.is_some() {
+        ui.ctx().request_repaint_after(Duration::from_millis(60));
+    }
+    take
+}
+
+/// The message box while a voice note is being recorded: throw it away at the left, how long
+/// it is and how loud the voice comes in, and send at the right.
+fn recording_row(ui: &mut Ui, palette: &Palette, who: &Who, recorder: &Recorder) -> Take {
+    recorder.tick();
+    let button = 46.0;
+    let gap = ui.spacing().item_spacing.x + 2.0;
+    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), button), Sense::hover());
+    let mut take = Take::Going;
+
+    let rect = Rect::from_min_size(row.min, vec2(button, button));
+    if discard_button(ui, palette, rect) {
+        take = Take::Discard;
+    }
+    let left = rect.right() + gap;
+
+    let rect = Rect::from_min_size(pos2(row.right() - button, row.top()), vec2(button, button));
+    if send_voice_button(ui, who, rect) {
+        take = Take::Send;
+    }
+
+    let pill = Rect::from_min_max(pos2(left, row.top() + 1.0), pos2(rect.left() - gap, row.bottom() - 1.0));
+    ui.painter().rect_filled(pill, pill.height() / 2.0, palette.raised);
+    // Stop here to hear it before it goes.
+    let stop_at = pos2(pill.right() - 23.0, pill.center().y);
+    if pill_button(ui, who, stop_at, "composer-stop", Icon::Stop, "Parar e ouvir antes de enviar") {
+        take = Take::Stop;
+    }
+    let pill = Rect::from_min_max(pill.min, pos2(pill.right() - 30.0, pill.bottom()));
+    let painter = ui.painter();
+    // The light that says "recording" breathes, so a still window is not mistaken for a stuck one.
+    let beat = (ui.input(|input| input.time) * 3.2).sin() as f32 * 0.5 + 0.5;
+    painter.circle_filled(
+        pos2(pill.left() + 22.0, pill.center().y),
+        5.0,
+        palette.alert.gamma_multiply(0.45 + 0.55 * beat),
+    );
+    let length = format::duration_text(recorder.elapsed().as_millis().min(u128::from(u32::MAX)) as u32);
+    let length = painter.layout_no_wrap(length, fonts::medium(15.0), palette.text);
+    let text_at = pos2(pill.left() + 36.0, pill.center().y - length.size().y / 2.0);
+    let bars_from = text_at.x + length.size().x.max(40.0) + 16.0;
+    painter.galley(text_at, length, palette.text);
+
+    // The voice, newest at the right, running to the left as it is spoken.
+    let (pitch, bar) = (4.0, 2.5);
+    let room = ((pill.right() - 20.0 - bars_from) / pitch).floor().max(0.0) as usize;
+    let levels = recorder.meter(room);
+    let tall = pill.height() - 18.0;
+    for (index, level) in levels.iter().rev().enumerate() {
+        let x = pill.right() - 20.0 - index as f32 * pitch;
+        let half = (f32::from(*level) / 100.0 * tall / 2.0).max(1.0);
+        let ink = if *level > 4 { who.color } else { palette.weak.gamma_multiply(0.6) };
+        painter.rect_filled(Rect::from_center_size(pos2(x, pill.center().y), vec2(bar, half * 2.0)), 1.0, ink);
+    }
+
+    ui.ctx().request_repaint_after(Duration::from_millis(60));
+    if recorder.is_broken() {
+        return Take::Lost;
+    }
+    if recorder.is_full() {
+        return Take::Send;
+    }
+    take
+}
+
+/// "Preparando 2 arquivos…" above the box, with a way to give up. Returns whether the user did.
+fn preparing_line(ui: &mut Ui, palette: &Palette, jobs: &[(u64, String)]) -> bool {
+    let text = match jobs {
+        [(_, name)] => format!("Preparando \"{name}\"…"),
+        many => format!("Preparando {} arquivos…", many.len()),
+    };
+    let mut cancel = false;
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(text).font(fonts::regular(12.0)).color(palette.weak));
+        let button = egui::Button::new(egui::RichText::new("Cancelar").font(fonts::medium(12.0)).color(palette.text))
+            .frame(false);
+        cancel = ui.add(button).on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
+    });
+    ui.add_space(4.0);
+    cancel
+}
+
+// ---------------------------------------------------------------------------
+// Messages
+// ---------------------------------------------------------------------------
+
+/// A message laid out: the text blocks and how big the bubble is.
+struct Bubble<'a> {
+    sender: Option<Arc<Galley>>,
+    label: Option<Arc<Galley>>,
+    body: Option<Arc<Galley>>,
+    /// The message it answers: who wrote it, and what it said.
+    quote: Option<(Arc<Galley>, Arc<Galley>)>,
+    time: Arc<Galley>,
+    mark_width: f32,
+    /// The web addresses in `body`.
+    links: Vec<format::Link>,
+    /// The time sits at the end of the last line of text instead of under it.
+    inline: bool,
+    /// What takes the place of the text: a picture, or the card of a sound or of a file.
+    media: Option<media::Plan<'a>>,
+    /// The message is a picture and nothing else, so its time is written on the picture.
+    stamped: bool,
+    /// The message is a sound and nothing else, so its time shares the line that says how long it is.
+    tucked: bool,
+    size: egui::Vec2,
+}
+
+impl<'a> Bubble<'a> {
+    fn build(painter: &Painter, row: &'a Row, max_width: f32, palette: &Palette) -> Self {
+        let message = &row.message;
+        let media = media::plan(message, max_width, PAD_X);
+        let picture = media.as_ref().is_some_and(media::Plan::is_picture);
+        // A picture sets the width of its bubble, and what is written under it wraps to that width.
+        let width = match &media {
+            Some(plan) if picture => plan.size.x + 2.0 * media::FRAME_PAD,
+            _ => max_width,
+        };
+        let inner = (width - 2.0 * PAD_X).max(80.0);
+        let sender = row.show_sender.then(|| {
+            let index = format::tint_index(&message.sender, AVATARS.len());
+            let color = if palette.dark { mix(AVATARS[index], Color32::WHITE, 0.4) } else { AVATARS[index] };
+            painter.layout(sender_name(row), fonts::semibold(12.5), color, inner)
+        });
+        let label = (message.kind != MessageKind::Text && media.is_none()).then(|| {
+            let name = format::kind_label(message.kind);
+            painter.layout(
+                if message.kind == MessageKind::Revoked { name.to_owned() } else { format!("[{name}]") },
+                fonts::regular(BODY - 1.0),
+                palette.weak,
+                inner,
+            )
+        });
+        let quote = message.quote.as_ref().map(|quote| {
+            let room = (inner - QUOTE_INSET - 8.0).max(60.0);
+            let who = row.quote_who.clone().unwrap_or_default();
+            (
+                painter.layout_job(one_line(who, fonts::semibold(12.5), palette.link(), room)),
+                painter.layout_job(one_line(quote_words(quote), fonts::regular(13.0), palette.weak, room)),
+            )
+        });
+        let quote_room = if quote.is_some() { QUOTE_HEIGHT + QUOTE_GAP } else { 0.0 };
+        let quote_width =
+            quote.as_ref().map_or(0.0, |(who, said)| who.size().x.max(said.size().x).max(110.0) + QUOTE_INSET + 8.0);
+        let words = message.text.as_deref().filter(|text| !text.is_empty());
+        let links = words.map(format::links).unwrap_or_default();
+        let body = words.map(|text| {
+            // People pointed at stand out; a span that does not fit the words any more is let go.
+            let people: Vec<_> = row.mentions.iter().filter(|span| text.get((*span).clone()).is_some()).collect();
+            if links.is_empty() && people.is_empty() {
+                return painter.layout(text.to_owned(), fonts::regular(BODY), palette.text, inner);
+            }
+            // The same text, with its web addresses in the colour of something to click
+            // and the people it points at in the colour of a name.
+            let plain = egui::TextFormat::simple(fonts::regular(BODY), palette.text);
+            let linked = egui::TextFormat {
+                color: palette.link(),
+                underline: egui::Stroke::new(1.0, palette.link()),
+                ..plain.clone()
+            };
+            let pointed = egui::TextFormat {
+                color: palette.link(),
+                background: palette.link().gamma_multiply(0.16),
+                ..plain.clone()
+            };
+            let mut marks: Vec<(std::ops::Range<usize>, &egui::TextFormat)> =
+                links.iter().map(|link| (link.bytes.clone(), &linked)).collect();
+            marks.extend(people.into_iter().map(|span| (span.clone(), &pointed)));
+            marks.sort_by_key(|(span, _)| span.start);
+            let mut job = egui::text::LayoutJob::default();
+            job.wrap.max_width = inner;
+            let mut at = 0;
+            for (span, format) in marks {
+                // One inside another (an address that looks like a person): the first stands.
+                if span.start < at {
+                    continue;
+                }
+                job.append(&text[at..span.start], 0.0, plain.clone());
+                job.append(&text[span.clone()], 0.0, format.clone());
+                at = span.end;
+            }
+            job.append(&text[at..], 0.0, plain);
+            painter.layout_job(job)
+        });
+        let stamped = picture && body.is_none();
+        let tucked = body.is_none() && media.as_ref().is_some_and(media::Plan::is_sound);
+        let time = painter.layout_no_wrap(
+            if message.edited { format!("editada {}", row.time) } else { row.time.clone() },
+            fonts::regular(SMALL),
+            if stamped { media::STAMP_INK } else { palette.weak },
+        );
+        let mark_width = if message.from_me { MARK } else { 0.0 };
+        let foot = time.size().x + mark_width;
+
+        // The time goes at the end of the last line of text when it fits there.
+        let last_line = body.as_ref().and_then(|body| body.rows.last()).map(|last| last.rect().max.x);
+        let inline = label.is_none() && last_line.is_some_and(|end| end + 10.0 + foot <= inner);
+
+        let size = match &media {
+            Some(plan) if picture => {
+                let mut height = match &sender {
+                    Some(sender) => PAD_TOP + sender.size().y + ABOVE_PICTURE,
+                    None if quote.is_some() => PAD_TOP,
+                    None => media::FRAME_PAD,
+                } + quote_room
+                    + plan.size.y;
+                match &body {
+                    Some(body) => {
+                        height += media::CAPTION_GAP + body.size().y + PAD_BOTTOM;
+                        if !inline {
+                            height += time.size().y + 1.0;
+                        }
+                    }
+                    None => height += media::FRAME_PAD,
+                }
+                vec2(width, height)
+            }
+            _ => {
+                let widest =
+                    [&sender, &label, &body].into_iter().flatten().map(|galley| galley.size().x).fold(0.0, f32::max);
+                let widest = media.as_ref().map_or(widest, |plan| widest.max(plan.size.x)).max(quote_width.min(inner));
+                let content = match (inline, last_line) {
+                    (true, Some(end)) => widest.max(end + 10.0 + foot),
+                    _ => widest.max(foot),
+                };
+                let mut height = PAD_TOP + PAD_BOTTOM + quote_room;
+                for galley in [&sender, &label].into_iter().flatten() {
+                    height += galley.size().y + 2.0;
+                }
+                if let Some(plan) = &media {
+                    height += plan.size.y + if tucked { 0.0 } else { media::CARD_GAP };
+                }
+                if let Some(body) = &body {
+                    height += body.size().y;
+                }
+                if !inline && !tucked {
+                    height += time.size().y + 1.0;
+                }
+                vec2(content + 2.0 * PAD_X, height)
+            }
+        };
+        Self { sender, label, body, quote, links, time, mark_width, inline, media, stamped, tucked, size }
+    }
+
+    /// What a row takes in the list: the day separator, if any, the room above, and the bubble.
+    fn row_height(&self, row: &Row) -> f32 {
+        self.size.y
+            + gap(row)
+            + if row.starts_day { DAY_HEIGHT } else { 0.0 }
+            + if row.reactions.is_empty() { 0.0 } else { REACTIONS_ROOM }
+    }
+}
+
+/// The room above a bubble: more where a new run starts.
+fn gap(row: &Row) -> f32 {
+    if row.starts_run { GAP_RUN } else { GAP_INSIDE }
+}
+
+fn sender_name(row: &Row) -> String {
+    let message = &row.message;
+    message
+        .sender_name
+        .clone()
+        .filter(|name| !name.trim().is_empty())
+        .or_else(|| format::phone_text(&message.sender))
+        .unwrap_or_else(|| message.sender.user().to_owned())
+}
+
+/// Words on one line of at most `room`, cut short with "…".
+fn one_line(text: String, font: egui::FontId, color: Color32, room: f32) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::simple_singleline(text, font, color);
+    job.wrap = egui::text::TextWrapping { max_width: room, max_rows: 1, break_anywhere: true, ..Default::default() };
+    job
+}
+
+/// What a quote says on its one line: the words, or what kind of thing it was.
+fn quote_words(quote: &zapspace_model::Quote) -> String {
+    let words = quote.text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let kind = format::kind_label(quote.kind);
+    match (words.is_empty(), kind.is_empty()) {
+        (false, true) => words,
+        (false, false) => format!("{kind}: {words}"),
+        (true, false) => kind.to_owned(),
+        (true, true) => "Mensagem".to_owned(),
+    }
+}
+
+fn bubble_max(width: f32) -> f32 {
+    (width * 0.66).clamp(260.0, 620.0)
+}
+
+fn messages(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, who: &Who) {
+    let Some(thread) = model.thread.as_mut() else {
+        return;
+    };
+    let width = ui.available_width();
+    let max_width = bubble_max(width);
+    let rect = ui.available_rect_before_wrap();
+    paint_canvas(ui.painter(), rect, who.color, palette);
+
+    if thread.is_empty() {
+        ui.painter().text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            "Nenhuma mensagem aqui ainda. Escreva abaixo para começar.",
+            fonts::regular(13.5),
+            palette.weak,
+        );
+        ui.allocate_rect(rect, Sense::hover());
+        return;
+    }
+
+    // Measure what has no height yet: new rows, rows whose neighbours changed what is drawn
+    // above them, or everything after a change of width.
+    if (view.wrap - max_width).abs() > 0.5 {
+        for row in thread.rows_mut() {
+            row.height = 0.0;
+        }
+        view.wrap = max_width;
+    }
+    // How much the first row that was already loaded grew or shrank, when older rows were put before it.
+    let mut first_old_delta = 0.0;
+    {
+        let painter = ui.painter().clone();
+        for (index, row) in thread.rows_mut().iter_mut().enumerate() {
+            let key = row.layout_key();
+            if row.height <= 0.0 || row.measured_key != key {
+                let before = row.height;
+                let height = Bubble::build(&painter, row, max_width, palette).row_height(row);
+                row.height = height;
+                row.measured_key = key;
+                if before > 0.0 && index == view.prepended {
+                    first_old_delta = row.height - before;
+                }
+            }
+        }
+    }
+
+    // Older rows were added above what the reader sees: move by their height, and by the change
+    // in the row that used to be first (it may have lost its day separator or its name).
+    let mut forced_offset = None;
+    if view.prepended > 0 {
+        let added: f32 = thread.rows().iter().take(view.prepended).map(|row| row.height).sum();
+        forced_offset = Some(view.offset + added + first_old_delta);
+        view.prepended = 0;
+    }
+    // A scroll area that sticks to the bottom ignores any other offset asked for, so it is
+    // told to let go for the frame in which the reader is taken somewhere else.
+    let mut leaves_bottom = false;
+    if std::mem::take(&mut view.jump_top) {
+        view.stick = false;
+        forced_offset = Some(0.0);
+        leaves_bottom = true;
+    }
+    // The search found a message: it goes to the middle of what is seen.
+    if let Some(seq) = model.find_goal.take()
+        && let Some(index) = thread.rows().iter().position(|row| row.seq == seq)
+    {
+        let above: f32 = LIST_PAD + thread.rows()[..index].iter().map(|row| row.height).sum::<f32>();
+        let spare = (ui.available_height() - thread.rows()[index].height).max(0.0);
+        view.stick = false;
+        view.prepended = 0;
+        forced_offset = Some((above - spare / 2.0).max(0.0));
+        leaves_bottom = true;
+        ui.ctx().request_repaint();
+    }
+    if std::mem::take(&mut view.stick) {
+        // Every height is known, so the end of the conversation is an exact position.
+        let total = 2.0 * LIST_PAD + thread.rows().iter().map(|row| row.height).sum::<f32>();
+        forced_offset = Some((total - ui.available_height()).max(0.0));
+        ui.ctx().request_repaint();
+    }
+
+    let mut wants_older = false;
+    let mut area = egui::ScrollArea::vertical()
+        .id_salt(("messages", thread.account, thread.chat.as_str()))
+        .auto_shrink([false, false])
+        .stick_to_bottom(!leaves_bottom);
+    if let Some(offset) = forced_offset {
+        area = area.vertical_scroll_offset(offset);
+    }
+    // The scroll area takes any position past the end it knew last frame for an overscroll: it
+    // springs back from it and then coasts, asking for a frame sixty times a second for seconds.
+    // A position asked for here is past that end whenever rows were just added, and it is where
+    // the reader has to be, so the elastic is off for the one frame that moves them.
+    let elastic = ui.spacing().scroll.kinetic.rubber_band;
+    if forced_offset.is_some() && elastic {
+        ui.spacing_mut().scroll.kinetic.rubber_band = false;
+    }
+    let thread_ref: &Thread = thread;
+    let loaded = thread_ref.rows().len();
+    let archive = Arc::clone(model.tabs[who.tab].handle.archive());
+    view.thumbs.begin_frame();
+    view.movers.begin_frame();
+    for (account, seq) in model.thumbed.drain(..) {
+        view.thumbs.forget(account, seq);
+    }
+    let opened = &model.opened;
+    let sending = &model.sending;
+    let found = model.find.as_ref().and_then(Find::seq);
+    // A message gone to from its answer stands out for a moment, as a hit of the search does.
+    let jumped = model.jumped.filter(|(_, since)| since.elapsed().as_secs_f64() < JUMP_SHOWN);
+    if let Some((_, since)) = jumped {
+        let left = (JUMP_SHOWN - since.elapsed().as_secs_f64()).max(0.0);
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(left + 0.02));
+    }
+    let found = jumped.map(|(seq, _)| seq).or(found);
+    let picked = model.picked.as_deref();
+    let mut acts = Vec::new();
+    let mut previews =
+        Previews::new(&mut view.thumbs, &mut view.movers, &model.sticker_files, &archive, thread_ref.account);
+    let output = area.show_viewport(ui, |ui, viewport| {
+        if viewport.min.y < LOAD_AHEAD && thread_ref.older().is_some() {
+            wants_older = true;
+        }
+        draw_rows(
+            ui,
+            viewport,
+            thread_ref,
+            max_width,
+            palette,
+            who,
+            &mut previews,
+            opened,
+            sending,
+            found,
+            picked,
+            &mut view.swipe,
+            &mut acts,
+        )
+    });
+    if forced_offset.is_some() && elastic {
+        ui.spacing_mut().scroll.kinetic.rubber_band = true;
+    }
+    view.offset = output.state.clamped_offset().y;
+    if output.inner != view.first_seen {
+        tracing::debug!(first = ?output.inner, offset = view.offset, loaded, "the first message in view changed");
+        view.first_seen = output.inner;
+    }
+    if let Some(wanted) = forced_offset
+        && (view.offset - wanted).abs() > 1.0
+    {
+        tracing::debug!(wanted, actual = view.offset, "the scroll position did not take the offset asked for");
+    }
+    let furthest = (output.content_size.y - output.inner_rect.height()).max(0.0);
+    view.at_bottom = view.offset >= furthest - 6.0;
+    if view.at_bottom {
+        view.unseen = 0;
+    }
+
+    for act in acts {
+        match act {
+            RowAct::Open(message, part, want) => model.open_media(&message, part, want),
+            RowAct::Retry(id) => {
+                model.retry_send(&id);
+                view.stick = true;
+            }
+            RowAct::Discard(id) => model.discard_send(&id),
+            RowAct::Cancel(id) => model.cancel_send(&id),
+            RowAct::Edit(id, text) => {
+                model.begin_edit(&id, &text);
+                view.focus_composer = true;
+            }
+            RowAct::Revoke(id) => model.revoke_message(&id),
+            RowAct::Preview(id) => model.preview_sticker(&id),
+            RowAct::React(id, emoji) => model.react(&id, emoji),
+            RowAct::Ask(asked) => view.asked = Some(asked),
+            RowAct::Reply(id) => {
+                model.begin_reply(&id);
+                view.focus_composer = true;
+            }
+            RowAct::Jump(id) => model.show_message(&id),
+            RowAct::Pick(id) => model.toggle_pick(&id),
+        }
+    }
+    if wants_older {
+        let added = model.load_older();
+        if added > 0 {
+            view.prepended += added;
+            ui.ctx().request_repaint();
+        }
+    }
+    fade_under_header(ui.painter(), output.inner_rect, palette);
+    if palette.neon {
+        let area = output.inner_rect;
+        let turn = crate::theme::beat(ui.ctx(), 7.0);
+        paint::streak(ui.painter(), area.left_top(), area.width(), who.color, turn);
+    }
+    if !view.at_bottom {
+        jump_button(ui, output.inner_rect, view, palette, who);
+    }
+    find_box(ui, output.inner_rect, model, view, palette);
+}
+
+/// The box of the search inside the chat, over the top right corner of the messages.
+fn find_box(ui: &mut Ui, area: Rect, model: &mut Model, view: &mut View, palette: &Palette) {
+    let Some(find) = model.find.as_mut() else {
+        view.focus_find = false;
+        return;
+    };
+    let size = vec2(area.width().min(380.0) - 24.0, 42.0);
+    let at = pos2(area.right() - size.x - 16.0, area.top() + 12.0);
+    let (mut changed, mut step, mut close) = (false, 0_isize, false);
+    egui::Area::new(egui::Id::unique("find_in_chat_box")).order(egui::Order::Foreground).fixed_pos(at).show(
+        ui.ctx(),
+        |ui| {
+            let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+            let painter = ui.painter().clone();
+            painter.rect_filled(rect.translate(vec2(0.0, 2.0)).expand(1.0), 13.0, Color32::from_black_alpha(40));
+            painter.rect_filled(rect, 12.0, palette.panel);
+            painter.rect_stroke(rect, 12.0, Stroke::new(1.0, palette.hover), egui::StrokeKind::Inside);
+            icons::draw(&painter, pos2(rect.left() + 20.0, rect.center().y), 16.0, Icon::Search, palette.weak);
+
+            // From the right: close, newer, older, and how many there are.
+            let mut right = rect.right() - 6.0;
+            let mut button = |ui: &mut Ui, name: &str, icon: Icon, hint: &str, on: bool| {
+                let spot = Rect::from_center_size(pos2(right - 15.0, rect.center().y), vec2(28.0, 28.0));
+                right -= 30.0;
+                let sense = if on { Sense::click() } else { Sense::hover() };
+                let response = ui.interact(spot, ui.make_persistent_id(name), sense);
+                response.widget_info(|| WidgetInfo::labeled(Role::Button, on, hint));
+                let lit = on && response.hovered();
+                if lit {
+                    painter.rect_filled(spot, 9.0, palette.hover);
+                }
+                let color = if lit {
+                    palette.text
+                } else if on {
+                    palette.weak
+                } else {
+                    mix(palette.panel, palette.weak, 0.4)
+                };
+                icons::draw(&painter, spot.center(), 14.0, icon, color);
+                on && response.on_hover_text(hint).on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+            };
+            let some = find.count() > 0;
+            close = button(ui, "find_close", Icon::Close, "Fechar a busca (Esc)", true);
+            if button(ui, "find_newer", Icon::ChevronDown, "Mais recente (Shift+Enter)", some) {
+                step = -1;
+            }
+            if button(ui, "find_older", Icon::ChevronUp, "Mais antiga (Enter)", some) {
+                step = 1;
+            }
+            let count = if find.query.trim().is_empty() {
+                String::new()
+            } else if !some {
+                "Nada encontrado".to_owned()
+            } else {
+                format!("{} de {}{}", find.place(), find.count(), if find.full() { "+" } else { "" })
+            };
+            let galley = painter.layout_no_wrap(count, fonts::regular(12.5), palette.weak);
+            right -= 6.0 + galley.size().x;
+            painter.galley(pos2(right, rect.center().y - galley.size().y / 2.0), galley, palette.weak);
+
+            let edit_area = Rect::from_min_max(pos2(rect.left() + 38.0, rect.top()), pos2(right - 8.0, rect.bottom()));
+            let mut edit_ui =
+                ui.new_child(egui::UiBuilder::new().max_rect(edit_area).layout(Layout::left_to_right(Align::Center)));
+            let response = edit_ui.add(
+                TextEdit::singleline(&mut find.query)
+                    .hint_text("Buscar nesta conversa")
+                    .font(fonts::regular(14.0))
+                    .desired_width(edit_area.width())
+                    .frame(egui::Frame::NONE),
+            );
+            changed = response.changed();
+            let (enter, shift, escape) = ui
+                .input(|input| (input.key_pressed(Key::Enter), input.modifiers.shift, input.key_pressed(Key::Escape)));
+            if response.lost_focus() && enter {
+                // Enter in a one-line box lets go of it: the search goes on, and so does the cursor.
+                step = if shift { -1 } else { 1 };
+                response.request_focus();
+            } else if (response.has_focus() || response.lost_focus()) && escape {
+                close = true;
+            }
+            if std::mem::take(&mut view.focus_find) {
+                response.request_focus();
+            }
+        },
+    );
+    if close {
+        model.close_find();
+        view.focus_composer = true;
+    } else if changed {
+        model.find_changed();
+    } else if step != 0 {
+        model.find_step(step);
+    }
+}
+
+/// A soft shadow under the header, so that messages scrolling beneath it fade out instead of being cut.
+fn fade_under_header(painter: &Painter, area: Rect, palette: &Palette) {
+    let band = Rect::from_min_size(area.min, vec2(area.width(), 14.0));
+    let top = Color32::from_black_alpha(if palette.dark { 70 } else { 22 });
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(band.left_top(), top);
+    mesh.colored_vertex(band.right_top(), top);
+    mesh.colored_vertex(band.right_bottom(), Color32::TRANSPARENT);
+    mesh.colored_vertex(band.left_bottom(), Color32::TRANSPARENT);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    painter.add(Shape::mesh(mesh));
+}
+
+/// The round button that takes the reader to the newest message.
+fn jump_button(ui: &mut Ui, area: Rect, view: &mut View, palette: &Palette, who: &Who) {
+    let center = pos2(area.right() - 40.0, area.bottom() - 38.0);
+    let rect = Rect::from_center_size(center, vec2(42.0, 42.0));
+    let response = ui.interact(rect, ui.make_persistent_id("jump_to_newest"), Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Ir para a mensagem mais recente"));
+    let painter = ui.painter();
+    painter.circle_filled(center + vec2(0.0, 2.0), 21.0, Color32::from_black_alpha(70));
+    painter.circle_filled(center, 21.0, if response.hovered() { palette.selected } else { palette.raised });
+    icons::draw(painter, center, 18.0, Icon::ChevronDown, palette.text);
+    if view.unseen > 0 {
+        let text = format::badge_text(view.unseen.min(u32::MAX as usize) as u32);
+        paint::pill(painter, pos2(rect.right() + 4.0, rect.top() + 2.0), &text, who.color, on_color(who.color));
+    }
+    if response.on_hover_text("Ir para a mensagem mais recente").clicked() {
+        view.stick = true;
+        ui.ctx().request_repaint();
+    }
+}
+
+/// Paints the rows that are in `viewport`. Returns the `seq` of the first one.
+/// What the user asked of a message, from its bubble.
+enum RowAct {
+    /// See, hear, look at or keep the file it carries.
+    Open(Box<Message>, MediaPart, Want),
+    /// Send again one that failed.
+    Retry(MessageId),
+    /// Throw away one that failed.
+    Discard(MessageId),
+    /// Give up on one that has not gone out yet.
+    Cancel(MessageId),
+    /// Put the words of one that was sent in the box, to rewrite them.
+    Edit(MessageId, String),
+    /// Take back, for everyone, one that was sent.
+    Revoke(MessageId),
+    /// Bring the file of a sticker or a photo that has no picture, to show it.
+    Preview(MessageId),
+    /// Answer one with an emoji, or take the answer back.
+    React(MessageId, Option<&'static str>),
+    /// Something the window opens a sheet for.
+    Ask(Asked),
+    /// Make the next text an answer to this one.
+    Reply(MessageId),
+    /// Go to the message this one answers.
+    Jump(MessageId),
+    /// Pick it to be sent on with others, or let go of it.
+    Pick(MessageId),
+}
+
+/// What a message asks the window to open a sheet for.
+pub enum Asked {
+    /// The whole list of emojis, to answer the message with one.
+    Emojis(MessageId),
+    /// The list of chats, to send the messages on to some of them.
+    Forward(Vec<Message>),
+}
+
+/// The emojis offered to answer a message with. Any other arrives and is shown; these
+/// are the ones a click gives.
+const QUICK_REACTIONS: [&str; 6] = ["👍", "❤️", "😂", "😮", "😢", "🙏"];
+/// The room the reactions of a message take under its bubble.
+const REACTIONS_ROOM: f32 = 18.0;
+
+/// For how long after it was sent a text can be rewritten (WhatsApp allows 15 minutes).
+const CAN_EDIT_MS: i64 = 14 * 60 * 1000;
+/// For how long after it was sent a message can be taken back for everyone (WhatsApp allows about two days).
+const CAN_REVOKE_MS: i64 = 47 * 60 * 60 * 1000;
+
+#[allow(clippy::too_many_arguments)]
+fn draw_rows(
+    ui: &mut Ui,
+    viewport: Rect,
+    thread: &Thread,
+    max_width: f32,
+    palette: &Palette,
+    who: &Who,
+    previews: &mut Previews<'_>,
+    opened: &Opened,
+    sending: &HashMap<(AccountId, MessageId), u8>,
+    found: Option<i64>,
+    picked: Option<&[MessageId]>,
+    swipe: &mut Swipe,
+    acts: &mut Vec<RowAct>,
+) -> Option<i64> {
+    let rows = thread.rows();
+    let count = rows.len();
+    let mut tops = Vec::with_capacity(count + 1);
+    let mut y = LIST_PAD;
+    for row in rows {
+        tops.push(y);
+        y += row.height;
+    }
+    tops.push(y);
+
+    let width = ui.available_width();
+    let (_, area) = ui.allocate_space(vec2(width, y + LIST_PAD));
+    let origin = area.min;
+    let painter = ui.painter().clone();
+    let now = Timestamp::now();
+    let (clock, pressed) = ui.input(|input| (input.time, input.pointer.any_down()));
+    if swipe.row.is_some() && swipe.wheel > 0.0 {
+        // Drawn until it is over: the trackpad's movement arrives a little in each frame.
+        ui.ctx().request_repaint();
+    }
+    // A pull of the trackpad that stopped short goes back.
+    if swipe.row.is_some() && swipe.wheel > 0.0 && !pressed && clock - swipe.wheel_at > SWIPE_STILL {
+        swipe.row = None;
+        swipe.pull = 0.0;
+        swipe.wheel = 0.0;
+    }
+
+    let first = tops[..count].partition_point(|&top| top < viewport.min.y).saturating_sub(1);
+    let first_seq = rows.get(first).map(|row| row.seq);
+    for index in first..count {
+        if tops[index] > viewport.max.y {
+            break;
+        }
+        let row = &rows[index];
+        let message = &row.message;
+        let mut top = origin.y + tops[index];
+        if row.starts_day {
+            let label = thread.clock().day_label(message.timestamp, now);
+            let galley = painter.layout_no_wrap(label, fonts::medium(11.5), palette.weak);
+            let pill = Rect::from_center_size(
+                pos2(origin.x + width / 2.0, top + DAY_HEIGHT / 2.0 + 2.0),
+                galley.size() + vec2(24.0, 11.0),
+            );
+            painter.rect_filled(pill, 11.0, mix(palette.canvas, palette.raised, 0.8));
+            painter.galley(pill.center() - galley.size() / 2.0, galley, palette.weak);
+            top += DAY_HEIGHT;
+        }
+        top += gap(row);
+
+        let bubble = Bubble::build(&painter, row, max_width, palette);
+        let pull = if swipe.row == Some(row.seq) { swipe.pull } else { 0.0 };
+        let left = pull + if message.from_me { origin.x + width - MARGIN - bubble.size.x } else { origin.x + MARGIN };
+        let rect = Rect::from_min_size(pos2(left, top), bubble.size);
+        // What reached the server, and is still a message, can be answered, sent on and picked.
+        let there = !matches!(message.status, DeliveryStatus::Pending | DeliveryStatus::Failed) || !message.from_me;
+        let whole = there && !matches!(message.kind, MessageKind::Revoked | MessageKind::System);
+        let fill = if message.from_me { palette.outgoing(who.color) } else { palette.incoming };
+        let band = Rect::from_min_max(pos2(origin.x, rect.top() - 1.0), pos2(origin.x + width, rect.bottom() + 1.0));
+        if picked.is_some_and(|picked| picked.contains(&message.id)) {
+            painter.rect_filled(band, 0.0, who.color.gamma_multiply(0.2));
+        }
+        // The line itself, under everything on it: pulled to the right it answers the message,
+        // and its left end picks the message, to send it on with others.
+        let lane = ui.interact(band, ui.make_persistent_id(("lane", row.seq)), Sense::drag());
+        let over = whole && ui.rect_contains_pointer(band);
+        if whole && (picked.is_some() || over) {
+            let mark = pos2(origin.x + MARGIN / 2.0 + 1.0, rect.center().y);
+            let spot = Rect::from_min_max(pos2(origin.x, band.top()), pos2(origin.x + MARGIN + 2.0, band.bottom()));
+            let chosen = picked.is_some_and(|picked| picked.contains(&message.id));
+            let mut near = false;
+            if picked.is_none() {
+                let margin = ui
+                    .interact(spot, ui.make_persistent_id(("margin", row.seq)), Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Selecionar para encaminhar");
+                margin.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, false, "Selecionar a mensagem"));
+                near = margin.hovered();
+                if margin.clicked() {
+                    acts.push(RowAct::Pick(message.id.clone()));
+                }
+            }
+            if chosen {
+                painter.circle_filled(mark, PICK_MARK, who.color);
+                icons::draw(&painter, mark, 13.0, Icon::Check, on_color(who.color));
+            } else {
+                let ink = if near || picked.is_some() { palette.text } else { palette.weak.gamma_multiply(0.7) };
+                painter.circle_stroke(mark, PICK_MARK - 0.75, Stroke::new(1.5, ink));
+            }
+        }
+        if pull > 0.0 {
+            // The arrow that says what letting go will do, once it is far enough.
+            let ready = pull >= SWIPE_ANSWERS;
+            let at = pos2(rect.left() - 24.0, rect.center().y);
+            let ink =
+                if ready { on_color(who.color) } else { palette.weak.gamma_multiply((pull / SWIPE_ANSWERS).min(1.0)) };
+            if ready {
+                painter.circle_filled(at, 14.0, who.color);
+            }
+            icons::draw(&painter, at, 17.0, Icon::Undo, ink);
+        }
+        paint_bubble(&painter, rect, fill, message.from_me, row.starts_run, palette);
+        if found == Some(row.seq) {
+            // The message the search is at.
+            painter.rect_stroke(rect.expand(3.0), 15.0, Stroke::new(2.0, palette.accent), egui::StrokeKind::Outside);
+        }
+        if !row.reactions.is_empty() {
+            paint_reactions(&painter, rect, row, palette);
+        }
+
+        let Bubble { sender, label, body, quote, links, time, mark_width, inline, mut media, stamped, tucked, .. } =
+            bubble;
+        if let Some(plan) = media.as_mut().filter(|plan| plan.phase == media::Phase::Sending) {
+            plan.percent = sending.get(&(thread.account, message.id.clone())).copied();
+        }
+        let picture = media.as_ref().is_some_and(media::Plan::is_picture);
+        let has_sender = sender.is_some();
+        let mut cursor =
+            rect.top() + if picture && !has_sender && quote.is_none() { media::FRAME_PAD } else { PAD_TOP };
+        let text_left = rect.left() + PAD_X;
+        for galley in [sender, label].into_iter().flatten() {
+            let height = galley.size().y;
+            painter.galley(pos2(text_left, cursor), galley, palette.text);
+            cursor += height + if picture { ABOVE_PICTURE } else { 2.0 };
+        }
+        let mut quote_rect = None;
+        if let Some((wrote, said)) = quote {
+            let block = Rect::from_min_size(pos2(text_left, cursor), vec2(rect.width() - 2.0 * PAD_X, QUOTE_HEIGHT));
+            painter.rect_filled(block, 7.0, palette.text.gamma_multiply(0.08));
+            let edge = Rect::from_min_size(block.min, vec2(3.5, QUOTE_HEIGHT));
+            painter.rect_filled(edge, egui::CornerRadius { nw: 7, sw: 7, ne: 0, se: 0 }, palette.link());
+            painter.galley(block.min + vec2(QUOTE_INSET, 5.0), wrote, palette.text);
+            painter.galley(block.min + vec2(QUOTE_INSET, 23.0), said, palette.weak);
+            cursor += QUOTE_HEIGHT + QUOTE_GAP;
+            quote_rect = Some(block);
+        }
+        let mut picture_rect = None;
+        let mut card_bottom = cursor;
+        // What a click on the attachment does, once the message is all here (or all sent).
+        let by_default =
+            media.as_ref().filter(|plan| plan.phase == media::Phase::Done).and_then(|_| Want::by_default(message));
+        let busy = match by_default {
+            Some((_, part)) => opened.busy_at(thread.account, &thread.chat, &message.id, part),
+            None => Busy::Idle,
+        };
+        let mut media_rect = None;
+        if let Some(plan) = &media {
+            let side = if picture { media::FRAME_PAD } else { PAD_X };
+            let block =
+                Rect::from_min_size(pos2(rect.left() + side, cursor), vec2(rect.width() - 2.0 * side, plan.size.y));
+            if picture {
+                let radius = media::radius(RADIUS, message.from_me, row.starts_run && !has_sender);
+                let sticker = message.kind == MessageKind::Sticker && plan.phase == media::Phase::Done;
+                let photo = message.kind == MessageKind::Image && plan.phase == media::Phase::Done;
+                // A sticker that moves is played from its file; anything else, and that one
+                // until its file is here, shows the small picture kept with the message.
+                let moving = if sticker { previews.moving(ui.ctx(), row.seq, &message.id) } else { None };
+                let preview = moving.or_else(|| previews.of(ui.ctx(), row.seq));
+                // A sticker comes without a picture: its file is small, and is brought to show it,
+                // and to play it when it moves.
+                let unseen = preview.is_none() && previews.lacks(row.seq);
+                // The small picture a photo comes with is a few dozen pixels: its file is
+                // brought too, once, and a preview that fills the bubble is kept in its place.
+                let coarse = photo
+                    && !message.from_me
+                    && preview.is_some_and(|(_, size)| size.max_elem() < media::COARSE_SIDE)
+                    && message.media.as_ref().is_some_and(|info| {
+                        let side = info.width.max(info.height) as f32;
+                        // A picture that says no size may be any size.
+                        side == 0.0 || side > media::COARSE_SIDE
+                    });
+                let unplayed = message.media.as_ref().is_some_and(|info| info.animated);
+                if ((sticker && (unseen || unplayed)) || (photo && (unseen || coarse)))
+                    && !previews.has_file(&message.id)
+                {
+                    acts.push(RowAct::Preview(message.id.clone()));
+                }
+                plan.paint_picture(&painter, palette, block, radius, preview, busy);
+                picture_rect = Some(block);
+                cursor += plan.size.y + media::CAPTION_GAP;
+            } else {
+                let reserve = if tucked { time.size().x + mark_width + 10.0 } else { 0.0 };
+                plan.paint_card(&painter, palette, block, who.color, reserve, busy);
+                card_bottom = block.bottom();
+                cursor += plan.size.y + media::CARD_GAP;
+            }
+            media_rect = Some(block);
+        }
+        let body_text = message.text.clone().filter(|text| !text.is_empty());
+        let mut body_bottom = cursor;
+        // Drawn further down, once the bubble has its click target: the words go over it.
+        let mut words = None;
+        if let Some(body) = body {
+            let height = body.size().y;
+            words = Some((pos2(text_left, cursor), body));
+            cursor += height;
+            body_bottom = cursor;
+        }
+        if stamped {
+            // A picture alone: the time is on the picture, in its corner.
+            if let Some(block) = picture_rect {
+                media::stamp(&painter, block, &time, message.from_me.then_some(message.status));
+            }
+        } else {
+            let time_width = time.size().x;
+            let time_height = time.size().y;
+            let stamp_right = rect.right() - PAD_X;
+            // At the end of the last line of text or of a sound's card, or on a line of its own.
+            let time_top = if tucked {
+                card_bottom - time_height
+            } else if inline {
+                body_bottom - time_height - 1.0
+            } else {
+                body_bottom + 1.0
+            };
+            painter.galley(pos2(stamp_right - mark_width - time_width, time_top), time, palette.weak);
+            if message.from_me {
+                let mid = pos2(stamp_right, time_top + time_height * 0.58);
+                paint::delivery_mark(&painter, mid, message.status, palette.weak);
+            }
+        }
+
+        // The click target is the whole bubble: it carries the context menu and what a screen reader says.
+        let response = ui.interact(rect, ui.make_persistent_id(("bubble", row.seq)), Sense::click_and_drag());
+        response.widget_info(|| {
+            let who_wrote = if message.from_me { "Você".to_owned() } else { sender_name(row) };
+            let kind = format::kind_label(message.kind);
+            let text = match &body_text {
+                Some(caption) if message.kind != MessageKind::Text => format!("{kind}: {caption}"),
+                Some(text) => text.clone(),
+                None => kind.to_owned(),
+            };
+            let status =
+                if message.from_me { format!(". {}", format::status_text(message.status)) } else { String::new() };
+            WidgetInfo::labeled(Role::Label, true, format!("{who_wrote}, {}: {text}{status}", row.time))
+        });
+        let mut menu = |ui: &mut Ui| {
+            ui.set_width(MENU_WIDTH);
+            ui.spacing_mut().item_spacing = vec2(0.0, 1.0);
+            let plain = !matches!(message.kind, MessageKind::Revoked | MessageKind::System);
+            // Anything that reached the server can be answered with an emoji.
+            if there && plain {
+                let mine = row.reactions.iter().find(|reaction| reaction.mine).map(|reaction| reaction.emoji.as_str());
+                match emoji_row(ui, palette, who.color, mine) {
+                    Some(Reacted::With(emoji, chosen)) => {
+                        acts.push(RowAct::React(message.id.clone(), (!chosen).then_some(emoji)));
+                        ui.close();
+                    }
+                    Some(Reacted::More) => {
+                        acts.push(RowAct::Ask(Asked::Emojis(message.id.clone())));
+                        ui.close();
+                    }
+                    None => {}
+                }
+                // One given from the phone with another emoji can still be taken back.
+                if mine.is_some_and(|mine| !QUICK_REACTIONS.contains(&mine))
+                    && menu_item(ui, palette, Icon::Close, "Tirar a reação", false)
+                {
+                    acts.push(RowAct::React(message.id.clone(), None));
+                    ui.close();
+                }
+                menu_rule(ui, palette);
+            }
+            if there && plain {
+                if menu_item(ui, palette, Icon::Undo, "Responder", false) {
+                    acts.push(RowAct::Reply(message.id.clone()));
+                    ui.close();
+                }
+                // What reached the server can be sent on to other chats.
+                if menu_item(ui, palette, Icon::Redo, "Encaminhar…", false) {
+                    acts.push(RowAct::Ask(Asked::Forward(vec![message.clone()])));
+                    ui.close();
+                }
+            }
+            if let Some(text) = &body_text
+                && menu_item(ui, palette, Icon::Copy, "Copiar texto", false)
+            {
+                ui.ctx().copy_text(text.clone());
+                ui.close();
+            }
+            if there && plain && menu_item(ui, palette, Icon::Check, "Selecionar", false) {
+                acts.push(RowAct::Pick(message.id.clone()));
+                ui.close();
+            }
+            if let Some((want, part)) = by_default {
+                menu_rule(ui, palette);
+                let icon = match message.kind {
+                    MessageKind::Image | MessageKind::Sticker => Icon::Photo,
+                    MessageKind::Document => Icon::File,
+                    _ => Icon::Play,
+                };
+                if menu_item(ui, palette, icon, want.verb(), false) {
+                    acts.push(RowAct::Open(Box::new(message.clone()), part, want));
+                    ui.close();
+                }
+                if part == MediaPart::StickerSound && menu_item(ui, palette, Icon::Photo, "Ver a figurinha", false) {
+                    acts.push(RowAct::Open(Box::new(message.clone()), MediaPart::Main, Want::View));
+                    ui.close();
+                }
+                if message.kind == MessageKind::Sticker
+                    && menu_item(ui, palette, Icon::Sticker, Want::Keep.verb(), false)
+                {
+                    acts.push(RowAct::Open(Box::new(message.clone()), MediaPart::Main, Want::Keep));
+                    ui.close();
+                }
+                if menu_item(ui, palette, Icon::ChevronDown, "Salvar em Downloads", false) {
+                    acts.push(RowAct::Open(Box::new(message.clone()), MediaPart::Main, Want::Save));
+                    ui.close();
+                }
+            }
+            if message.from_me && message.status == DeliveryStatus::Pending {
+                menu_rule(ui, palette);
+                if menu_item(ui, palette, Icon::Close, "Cancelar o envio", false) {
+                    acts.push(RowAct::Cancel(message.id.clone()));
+                    ui.close();
+                }
+            }
+            if message.from_me && message.status == DeliveryStatus::Failed {
+                menu_rule(ui, palette);
+                menu_note(ui, palette, "Não foi possível enviar esta mensagem.");
+                if menu_item(ui, palette, Icon::Rotate, "Tentar de novo", false) {
+                    acts.push(RowAct::Retry(message.id.clone()));
+                    ui.close();
+                }
+                if menu_item(ui, palette, Icon::Trash, "Descartar", true) {
+                    acts.push(RowAct::Discard(message.id.clone()));
+                    ui.close();
+                }
+            }
+            // What went out can still be changed for a while: WhatsApp's own limits, kept a little short.
+            let went_out = message.from_me
+                && !matches!(message.status, DeliveryStatus::Pending | DeliveryStatus::Failed)
+                && message.kind != MessageKind::Revoked;
+            let age = now.as_millis().saturating_sub(message.timestamp.as_millis());
+            if went_out && age < CAN_REVOKE_MS {
+                menu_rule(ui, palette);
+                if let (MessageKind::Text, Some(text), true) = (message.kind, &body_text, age < CAN_EDIT_MS)
+                    && menu_item(ui, palette, Icon::Pencil, "Editar", false)
+                {
+                    acts.push(RowAct::Edit(message.id.clone(), text.clone()));
+                    ui.close();
+                }
+                // Asked twice, in the same place: it cannot be undone.
+                let asked_id = ui.make_persistent_id(("revoke-asked", row.seq));
+                let asked = ui.data(|data| data.get_temp::<f64>(asked_id)).is_some_and(|at| clock - at < REVOKE_ASKED);
+                if asked {
+                    if menu_item(ui, palette, Icon::Trash, "Confirmar: apagar para todos", true) {
+                        ui.data_mut(|data| data.remove::<f64>(asked_id));
+                        acts.push(RowAct::Revoke(message.id.clone()));
+                        ui.close();
+                    }
+                    ui.ctx().request_repaint_after(Duration::from_secs_f64(REVOKE_ASKED));
+                } else if menu_item(ui, palette, Icon::Trash, "Apagar para todos", true) {
+                    ui.data_mut(|data| data.insert_temp(asked_id, clock));
+                }
+            }
+            menu_rule(ui, palette);
+            menu_note(ui, palette, &thread.clock().full(message.timestamp));
+        };
+        response.context_menu(&mut menu);
+        // Kept until the menu, which says what it does through the same list, is done with.
+        let mut later = Vec::new();
+        // Twice on the bubble, beside its words: answer it.
+        if picked.is_none() && response.double_clicked() && message.kind != MessageKind::System {
+            later.push(RowAct::Reply(message.id.clone()));
+        }
+        let mut pulled = lane.dragged() || response.dragged();
+        let mut let_go = lane.drag_stopped() || response.drag_stopped();
+        // The message it answers is a button: it goes there.
+        if let (Some(block), Some(quote)) = (quote_rect, &message.quote) {
+            let button = ui
+                .interact(block, ui.make_persistent_id(("quote", row.seq)), Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            button.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Ir para a mensagem respondida"));
+            if button.clicked() {
+                later.push(RowAct::Jump(quote.id.clone()));
+            }
+        }
+        // The words are a target of their own: dragging over them selects text (Cmd+C copies
+        // it), and a web address in them opens in the browser.
+        if let Some((at, body)) = words {
+            let spot = Rect::from_min_size(at, body.size());
+            let text = ui.interact(spot, ui.make_persistent_id(("words", row.seq)), Sense::click_and_drag());
+            let link_under =
+                |pointer: Option<egui::Pos2>| pointer.and_then(|pointer| link_at(&body, &links, pointer - at));
+            let hovered = link_under(text.hover_pos());
+            let text = match hovered {
+                Some(link) => text.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(link.url.as_str()),
+                None => text.on_hover_cursor(egui::CursorIcon::Text),
+            };
+            if text.clicked()
+                && let Some(link) = link_under(text.interact_pointer_pos())
+            {
+                ui.ctx().open_url(egui::OpenUrl::new_tab(&link.url));
+            }
+            text.context_menu(&mut menu);
+            egui::text_selection::LabelSelectionState::label_text_selection(
+                ui,
+                &text,
+                at,
+                body,
+                palette.text,
+                egui::Stroke::NONE,
+            );
+        }
+        // The attachment is a button of its own, over the bubble.
+        if let (Some(block), Some((want, part))) = (media_rect, by_default) {
+            let button = ui
+                .interact(block, ui.make_persistent_id(("attachment", row.seq)), Sense::click_and_drag())
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            pulled |= button.dragged();
+            let_go |= button.drag_stopped();
+            button.widget_info(|| WidgetInfo::labeled(Role::Button, true, want.verb()));
+            button.context_menu(&mut menu);
+            if button.clicked() {
+                acts.push(RowAct::Open(Box::new(message.clone()), part, want));
+            }
+        }
+        if whole && picked.is_none() {
+            // Held and pulled to the right, the message follows the pointer; let go far enough, it is answered.
+            if pulled
+                && let (Some(from), Some(at)) =
+                    ui.input(|input| (input.pointer.press_origin(), input.pointer.interact_pos()))
+            {
+                let moved = at - from;
+                if swipe.row == Some(row.seq) || (moved.x > 6.0 && moved.x > moved.y.abs() * 1.5) {
+                    swipe.row = Some(row.seq);
+                    swipe.pull = moved.x.clamp(0.0, SWIPE_MOST);
+                    swipe.wheel = 0.0;
+                }
+            }
+            if let_go && swipe.row == Some(row.seq) {
+                if swipe.pull >= SWIPE_ANSWERS {
+                    later.push(RowAct::Reply(message.id.clone()));
+                }
+                swipe.row = None;
+                swipe.pull = 0.0;
+            }
+            // Two fingers to the right on the trackpad do the same.
+            let slid = ui.input(|input| input.smooth_scroll_delta);
+            if over && !pressed && clock >= swipe.rest_until && slid.x != 0.0 && slid.x.abs() > slid.y.abs() * 1.5 {
+                if swipe.row != Some(row.seq) || clock - swipe.wheel_at > SWIPE_STILL {
+                    swipe.wheel = 0.0;
+                }
+                swipe.wheel = (swipe.wheel + slid.x).max(0.0);
+                swipe.wheel_at = clock;
+                swipe.row = (swipe.wheel > 0.0).then_some(row.seq);
+                swipe.pull = swipe.wheel.min(SWIPE_MOST);
+                if swipe.wheel >= SWIPE_ANSWERS + 12.0 {
+                    later.push(RowAct::Reply(message.id.clone()));
+                    swipe.row = None;
+                    swipe.pull = 0.0;
+                    swipe.wheel = 0.0;
+                    swipe.rest_until = clock + 1.0;
+                }
+                ui.ctx().request_repaint();
+            }
+        }
+        acts.extend(later);
+        // While messages are being picked, the whole line is one target, over everything else.
+        if let Some(picked) = picked
+            && whole
+        {
+            let chosen = picked.contains(&message.id);
+            let line = ui
+                .interact(band, ui.make_persistent_id(("pick", row.seq)), Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            line.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, chosen, "Selecionar a mensagem"));
+            if line.clicked() {
+                acts.push(RowAct::Pick(message.id.clone()));
+            }
+        }
+    }
+    first_seq
+}
+
+/// For how long "Apagar para todos" waits for its second click.
+const REVOKE_ASKED: f64 = 5.0;
+
+/// What the row of emojis of a message's menu was clicked for.
+enum Reacted {
+    /// One of the quick ones; `true` when it was the one already given, which takes it back.
+    With(&'static str, bool),
+    /// The "+" at the end: the whole list.
+    More,
+}
+
+/// The emojis at the top of a message's menu, with a "+" at the end that opens all of them.
+fn emoji_row(ui: &mut Ui, palette: &Palette, account: Color32, mine: Option<&str>) -> Option<Reacted> {
+    let mut reacted = None;
+    let cells = QUICK_REACTIONS.len() + 1;
+    let (row, _) = ui.allocate_exact_size(vec2(MENU_WIDTH, EMOJI_CELL + 8.0), Sense::hover());
+    let step = row.width() / cells as f32;
+    for (index, emoji) in QUICK_REACTIONS.into_iter().enumerate() {
+        let center = pos2(row.left() + step * (index as f32 + 0.5), row.center().y);
+        let cell = Rect::from_center_size(center, vec2(EMOJI_CELL, EMOJI_CELL));
+        let chosen = mine == Some(emoji);
+        let response = ui
+            .interact(cell, ui.make_persistent_id(("react", index)), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(if chosen { "Tirar a reação" } else { "Reagir" });
+        response.widget_info(|| WidgetInfo::selected(Role::Button, true, chosen, emoji));
+        if chosen {
+            ui.painter().circle_filled(center, EMOJI_CELL / 2.0, account.gamma_multiply(0.45));
+        } else if response.hovered() {
+            ui.painter().circle_filled(center, EMOJI_CELL / 2.0, palette.hover);
+        }
+        let size = if response.hovered() { 24.0 } else { 21.0 };
+        ui.painter().text(center, Align2::CENTER_CENTER, emoji, fonts::regular(size), palette.text);
+        if response.clicked() {
+            reacted = Some(Reacted::With(emoji, chosen));
+        }
+    }
+    let center = pos2(row.right() - step / 2.0, row.center().y);
+    let cell = Rect::from_center_size(center, vec2(EMOJI_CELL, EMOJI_CELL));
+    let more = ui
+        .interact(cell, ui.make_persistent_id("react-more"), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("Mais emojis");
+    more.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Mais emojis"));
+    let fill = if more.hovered() { mix(palette.hover, palette.text, 0.12) } else { palette.hover };
+    ui.painter().circle_filled(center, EMOJI_CELL / 2.0 - 2.0, fill);
+    icons::draw(ui.painter(), center, 16.0, Icon::Plus, palette.text);
+    if more.clicked() {
+        reacted = Some(Reacted::More);
+    }
+    reacted
+}
+
+/// One thing a message's menu does: an icon and what it says, lit under the pointer.
+fn menu_item(ui: &mut Ui, palette: &Palette, icon: Icon, label: &str, destroys: bool) -> bool {
+    let (rect, response) = ui.allocate_exact_size(vec2(MENU_WIDTH, MENU_ROW), Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
+    let ink = if destroys { palette.alert } else { palette.text };
+    if response.hovered() {
+        let fill = if destroys { palette.alert.gamma_multiply(0.16) } else { palette.hover };
+        ui.painter().rect_filled(rect, 8.0, fill);
+    }
+    let icon_ink = if destroys { palette.alert } else { mix(palette.weak, palette.text, 0.35) };
+    icons::draw(ui.painter(), pos2(rect.left() + 20.0, rect.center().y), 17.0, icon, icon_ink);
+    ui.painter().text(pos2(rect.left() + 42.0, rect.center().y), Align2::LEFT_CENTER, label, fonts::regular(14.0), ink);
+    response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}
+
+/// A thin line between the parts of a message's menu.
+fn menu_rule(ui: &mut Ui, palette: &Palette) {
+    let (rect, _) = ui.allocate_exact_size(vec2(MENU_WIDTH, 9.0), Sense::hover());
+    ui.painter().hline(rect.x_range().shrink(6.0), rect.center().y, Stroke::new(1.0, palette.line));
+}
+
+/// Words of a message's menu that do nothing: when it was sent, why it did not go.
+fn menu_note(ui: &mut Ui, palette: &Palette, text: &str) {
+    let (rect, _) = ui.allocate_exact_size(vec2(MENU_WIDTH, 24.0), Sense::hover());
+    ui.painter().text(
+        pos2(rect.left() + 12.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        text,
+        fonts::regular(12.0),
+        palette.weak,
+    );
+}
+
+/// The emojis a message was answered with, in a pill that hangs from the bubble's lower edge.
+fn paint_reactions(painter: &Painter, bubble: Rect, row: &Row, palette: &Palette) {
+    let mut text: String = row.reactions.iter().take(4).map(|reaction| reaction.emoji.as_str()).collect();
+    let people: u32 = row.reactions.iter().map(|reaction| reaction.count).sum();
+    if people > 1 {
+        text.push_str(&format!(" {people}"));
+    }
+    let mine = row.reactions.iter().any(|reaction| reaction.mine);
+    let galley = painter.layout_no_wrap(text, fonts::regular(12.5), palette.text);
+    let size = galley.size() + vec2(14.0, 6.0);
+    let top = bubble.bottom() - 5.0;
+    let left = if row.message.from_me { bubble.right() - 10.0 - size.x } else { bubble.left() + 10.0 };
+    let pill = Rect::from_min_size(pos2(left, top), size);
+    let edge = if mine { mix(palette.raised, palette.text, 0.35) } else { palette.canvas };
+    painter.rect(pill, size.y / 2.0, palette.raised, egui::Stroke::new(1.5, edge), egui::StrokeKind::Outside);
+    painter.galley(pill.min + vec2(7.0, 3.0), galley, palette.text);
+}
+
+/// The web address under a point of a laid out text, if the point is on one. `at` is counted
+/// from the text's top left corner.
+fn link_at<'l>(body: &egui::Galley, links: &'l [format::Link], at: egui::Vec2) -> Option<&'l format::Link> {
+    if links.is_empty() {
+        return None;
+    }
+    // Past the end of a line there is no letter, though the nearest one is the line's last.
+    let row = body.rows.iter().find(|row| row.rect().y_range().contains(at.y))?;
+    if !row.rect().x_range().contains(at.x) {
+        return None;
+    }
+    let index = body.cursor_from_pos(at).index.0;
+    links.iter().find(|link| link.chars.start <= index && index <= link.chars.end)
+}
+
+/// The bubble: a rounded rectangle with a hairline of shadow under it, and, on the first
+/// one of a run, a tail at its top corner that points to whoever is talking.
+fn paint_bubble(painter: &Painter, rect: Rect, fill: Color32, from_me: bool, tail: bool, palette: &Palette) {
+    let mut round = CornerRadius::same(RADIUS);
+    if tail {
+        if from_me {
+            round.ne = 0;
+        } else {
+            round.nw = 0;
+        }
+    }
+    let shadow = Color32::from_black_alpha(if palette.dark { 70 } else { 26 });
+    painter.rect_filled(rect.translate(vec2(0.0, 1.0)), round, shadow);
+    painter.rect_filled(rect, round, fill);
+    if palette.neon {
+        // A thin edge of light, as on glass.
+        let edge = if from_me { mix(fill, Color32::WHITE, 0.30) } else { palette.line };
+        painter.rect_stroke(rect, round, egui::Stroke::new(1.0, edge), egui::StrokeKind::Inside);
+    }
+    if tail {
+        let (edge, out) = if from_me { (rect.right(), TAIL) } else { (rect.left(), -TAIL) };
+        let points = vec![pos2(edge + out, rect.top()), pos2(edge, rect.top()), pos2(edge, rect.top() + 9.0)];
+        painter.add(Shape::convex_polygon(points, fill, egui::Stroke::NONE));
+    }
+}

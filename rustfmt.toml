@@ -1,0 +1,3 @@
+# The code is written for 120 columns; the default 100 would reflow most of it.
+max_width = 120
+use_small_heuristics = "Max"

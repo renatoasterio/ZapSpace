@@ -1,0 +1,1146 @@
+//! Pure translation between whatsapp-rust's types and ours.
+//!
+//! No I/O and nothing async in here: every function depends on its arguments
+//! only, so all of it is tested without a connection. The rules that matter:
+//!
+//! * A chat is keyed by the JID WhatsApp gives, without the device suffix.
+//!   (Unifying a person's phone-number and LID chats is on the roadmap.)
+//! * Protocol traffic that is not a chat message (key distribution,
+//!   reactions…) produces no message. Edits and revokes become changes to the
+//!   message they name ([`live_change`]). Anything else we cannot show becomes an
+//!   `Unsupported` message, because a visible placeholder beats a message the
+//!   user never learns about.
+//! * Debug output of the converted values never contains message text; the
+//!   model types already guarantee that.
+
+use whatsapp_rust::proto_helpers::MessageExt as _;
+use whatsapp_rust::types::events::{
+    ArchiveUpdate, ConnectFailureReason, ContactUpdate, InboundMessage, MarkChatAsReadUpdate, MuteUpdate, PinUpdate,
+    Receipt,
+};
+use whatsapp_rust::types::presence::ReceiptType;
+use whatsapp_rust::waproto::whatsapp as wa;
+use whatsapp_rust::waproto::whatsapp::web_message_info::Status as WaStatus;
+use zapspace_model::{
+    BlockReason, Change, ChatMeta, ContactInfo, DeliveryStatus, Jid, LinkState, MediaInfo, Message, MessageChange,
+    MessageId, MessageKind, Quote, Timestamp,
+};
+
+/// Year 9999: what "muted forever" is stored as.
+pub(super) const FOREVER_SECS: i64 = 253_402_300_799;
+
+// -- identifiers -------------------------------------------------------------
+
+/// Our key for a JID of the library: `user@server`, without device or agent.
+pub fn jid(jid: &whatsapp_rust::Jid) -> Jid {
+    Jid::new(jid.to_non_ad_string())
+}
+
+/// The library's JID for one of ours. `None` when the text is not a JID, which
+/// is the caller's cue to refuse the command rather than send somewhere odd.
+pub fn wa_jid(jid: &Jid) -> Option<whatsapp_rust::Jid> {
+    jid.as_str().parse().ok()
+}
+
+fn timestamp(value: whatsapp_rust::Timestamp) -> Timestamp {
+    Timestamp::from_millis(value.as_millis())
+}
+
+fn seconds(value: Option<u64>) -> Timestamp {
+    let secs = i64::try_from(value.unwrap_or(0)).unwrap_or(i64::MAX).min(FOREVER_SECS);
+    Timestamp::from_secs(secs)
+}
+
+fn non_empty(value: Option<&str>) -> Option<String> {
+    value.map(str::trim).filter(|text| !text.is_empty()).map(str::to_owned)
+}
+
+// -- message content ---------------------------------------------------------
+
+/// What a protobuf message shows, or `None` when it is protocol traffic and not
+/// a message at all.
+pub fn describe(message: &wa::Message) -> Option<(MessageKind, Option<String>)> {
+    let base = message.get_base_message();
+
+    if let Some(text) = base.conversation.as_deref() {
+        return Some((MessageKind::Text, Some(text.to_owned())));
+    }
+    if let Some(extended) = base.extended_text_message.as_option() {
+        return Some((MessageKind::Text, extended.text.clone()));
+    }
+    if let Some(image) = base.image_message.as_option() {
+        return Some((MessageKind::Image, non_empty(image.caption.as_deref())));
+    }
+    if let Some(video) = base.video_message.as_option() {
+        return Some((MessageKind::Video, non_empty(video.caption.as_deref())));
+    }
+    if let Some(video_note) = base.ptv_message.as_option() {
+        return Some((MessageKind::Video, non_empty(video_note.caption.as_deref())));
+    }
+    if let Some(audio) = base.audio_message.as_option() {
+        let kind = if audio.ptt == Some(true) { MessageKind::Voice } else { MessageKind::Audio };
+        return Some((kind, None));
+    }
+    if let Some(document) = base.document_message.as_option() {
+        // The file name is what people search a document by when it has no caption.
+        let text = non_empty(document.caption.as_deref())
+            .or_else(|| non_empty(document.file_name.as_deref()))
+            .or_else(|| non_empty(document.title.as_deref()));
+        return Some((MessageKind::Document, text));
+    }
+    if base.sticker_message.is_set() {
+        return Some((MessageKind::Sticker, None));
+    }
+    if let Some(location) = base.location_message.as_option() {
+        let text = non_empty(location.name.as_deref()).or_else(|| non_empty(location.address.as_deref()));
+        return Some((MessageKind::Location, text));
+    }
+    if let Some(live) = base.live_location_message.as_option() {
+        return Some((MessageKind::Location, non_empty(live.caption.as_deref())));
+    }
+    if let Some(contact) = base.contact_message.as_option() {
+        return Some((MessageKind::Contact, non_empty(contact.display_name.as_deref())));
+    }
+    if let Some(contacts) = base.contacts_array_message.as_option() {
+        return Some((MessageKind::Contact, non_empty(contacts.display_name.as_deref())));
+    }
+    for poll in [&base.poll_creation_message, &base.poll_creation_message_v2, &base.poll_creation_message_v3] {
+        if let Some(poll) = poll.as_option() {
+            return Some((MessageKind::Poll, non_empty(poll.name.as_deref())));
+        }
+    }
+
+    // Traffic that rides on the message channel but is not a chat message.
+    // (Edits and revokes are protocol messages too: see `live_change`.)
+    let protocol_only = base.protocol_message.is_set()
+        || base.sender_key_distribution_message.is_set()
+        || base.fast_ratchet_key_sender_key_distribution_message.is_set()
+        || base.reaction_message.is_set()
+        || base.enc_reaction_message.is_set()
+        || base.poll_update_message.is_set()
+        || base.pin_in_chat_message.is_set()
+        || base.keep_in_chat_message.is_set()
+        || base.secret_encrypted_message.is_set()
+        || base.placeholder_message.is_set();
+    if protocol_only {
+        return None;
+    }
+
+    // Something we do not render yet (a business template, a list, a button…).
+    // Showing "unsupported" is better than hiding a customer's message, unless
+    // there was nothing in it but bookkeeping.
+    //
+    // "Something in it" is judged by what would go on the wire: a field that is
+    // present but empty (a `ButtonsMessage` with nothing set) is content, which
+    // comparing with an empty message would not tell.
+    let mut bare = base.clone();
+    bare.message_context_info = Default::default();
+    let has_content = !whatsapp_rust::waproto::codec::message_to_vec(&bare).is_empty();
+    has_content.then_some((MessageKind::Unsupported, None))
+}
+
+fn mime(declared: Option<&str>, fallback: &str) -> String {
+    non_empty(declared).unwrap_or_else(|| fallback.to_owned())
+}
+
+fn bytes(value: Option<&[u8]>) -> Option<Vec<u8>> {
+    value.filter(|bytes| !bytes.is_empty()).map(<[u8]>::to_vec)
+}
+
+/// What the sender declared about an attachment: its type, size, pixels, length
+/// and the small preview picture that travels with the message. The window can
+/// lay a bubble out from this before any byte is downloaded.
+pub fn media_info(message: &wa::Message) -> Option<MediaInfo> {
+    let base = message.get_base_message();
+
+    if let Some(image) = base.image_message.as_option() {
+        return Some(MediaInfo {
+            mime: mime(image.mimetype.as_deref(), "image/jpeg"),
+            size: image.file_length.unwrap_or(0),
+            width: image.width.unwrap_or(0),
+            height: image.height.unwrap_or(0),
+            thumbnail: bytes(image.jpeg_thumbnail.as_deref()),
+            ..MediaInfo::default()
+        });
+    }
+    for video in [&base.video_message, &base.ptv_message] {
+        if let Some(video) = video.as_option() {
+            return Some(MediaInfo {
+                mime: mime(video.mimetype.as_deref(), "video/mp4"),
+                size: video.file_length.unwrap_or(0),
+                width: video.width.unwrap_or(0),
+                height: video.height.unwrap_or(0),
+                duration_ms: video.seconds.unwrap_or(0).saturating_mul(1000),
+                animated: video.gif_playback == Some(true),
+                thumbnail: bytes(video.jpeg_thumbnail.as_deref()),
+                ..MediaInfo::default()
+            });
+        }
+    }
+    if let Some(audio) = base.audio_message.as_option() {
+        return Some(MediaInfo {
+            mime: mime(audio.mimetype.as_deref(), "audio/ogg; codecs=opus"),
+            size: audio.file_length.unwrap_or(0),
+            duration_ms: audio.seconds.unwrap_or(0).saturating_mul(1000),
+            waveform: bytes(audio.waveform.as_deref()),
+            ..MediaInfo::default()
+        });
+    }
+    if let Some(document) = base.document_message.as_option() {
+        return Some(MediaInfo {
+            mime: mime(document.mimetype.as_deref(), "application/octet-stream"),
+            file_name: non_empty(document.file_name.as_deref()).or_else(|| non_empty(document.title.as_deref())),
+            size: document.file_length.unwrap_or(0),
+            thumbnail: bytes(document.jpeg_thumbnail.as_deref()),
+            ..MediaInfo::default()
+        });
+    }
+    if let Some(sticker) = base.sticker_message.as_option() {
+        // A sticker that makes a sound says how long the sound is.
+        let sound_ms = match &sticker.audio {
+            Some(wa::message::sticker_message::Audio::AudioMessage(audio)) => {
+                audio.seconds.unwrap_or(0).saturating_mul(1000).max(1)
+            }
+            _ => 0,
+        };
+        return Some(MediaInfo {
+            duration_ms: sound_ms,
+            mime: mime(sticker.mimetype.as_deref(), "image/webp"),
+            size: sticker.file_length.unwrap_or(0),
+            width: sticker.width.unwrap_or(0),
+            height: sticker.height.unwrap_or(0),
+            animated: sticker.is_animated == Some(true),
+            thumbnail: bytes(sticker.png_thumbnail.as_deref()),
+            ..MediaInfo::default()
+        });
+    }
+    None
+}
+
+/// The protobuf to keep next to a message, if it is worth the space. A bare
+/// text is fully described by the message itself; everything else (media keys,
+/// quoted replies, polls, unsupported kinds) is not.
+fn raw_to_keep(message: &wa::Message, kind: MessageKind) -> Option<Vec<u8>> {
+    let bare_text = kind == MessageKind::Text && message.get_base_message().conversation.is_some();
+    (!bare_text).then(|| whatsapp_rust::waproto::codec::message_to_vec(message))
+}
+
+// -- live messages -------------------------------------------------------------
+
+/// The message this one answers, from what it carries of it. `chat` stands for the
+/// author when none is named: in a chat of two, an answer need not say whose it was.
+pub fn quote_of(message: &wa::Message, chat: &Jid) -> Option<Quote> {
+    let base = message.get_base_message();
+    macro_rules! context_of {
+        ($($part:ident),*) => {
+            None$(.or_else(|| base.$part.as_option().and_then(|part| part.context_info.as_option())))*
+        };
+    }
+    let context = context_of!(
+        extended_text_message,
+        image_message,
+        video_message,
+        ptv_message,
+        audio_message,
+        document_message,
+        sticker_message,
+        location_message,
+        contact_message
+    )?;
+    let id = non_empty(context.stanza_id.as_deref())?;
+    let (kind, text) = context.quoted_message.as_option().and_then(describe).unwrap_or((MessageKind::Text, None));
+    Some(Quote {
+        id: MessageId::new(id),
+        sender: non_empty(context.participant.as_deref()).map(Jid::from).unwrap_or_else(|| chat.clone()),
+        kind,
+        text: text.unwrap_or_default().chars().take(Quote::LONGEST).collect(),
+    })
+}
+
+/// A message that arrived over the open connection (or from the offline queue).
+pub fn live_message(inbound: &InboundMessage) -> Option<Message> {
+    let info = &inbound.info;
+    let source = &info.source;
+    let (kind, text) = describe(&inbound.message)?;
+    let from_me = source.is_from_me;
+    Some(Message {
+        id: MessageId::new(info.id.as_str()),
+        chat: jid(&source.chat),
+        sender: jid(&source.sender),
+        sender_name: if from_me { None } else { non_empty(Some(info.push_name.as_str())) },
+        from_me,
+        timestamp: timestamp(info.timestamp),
+        kind,
+        text,
+        // Echoes of what we sent from the phone have already left it.
+        status: if from_me { DeliveryStatus::Sent } else { DeliveryStatus::Delivered },
+        edited: false,
+        media: media_info(&inbound.message),
+        raw: raw_to_keep(&inbound.message, kind),
+        quote: quote_of(&inbound.message, &jid(&source.chat)),
+    })
+}
+
+/// What an arriving protocol message does to a message that already exists:
+/// its author changed the words, or took it back. `None` for everything else.
+///
+/// Who asked is the sender of *this* stanza, never what is written inside it:
+/// the archive compares that with the author it knows.
+pub fn live_change(inbound: &InboundMessage) -> Option<MessageChange> {
+    use wa::message::protocol_message::Type;
+
+    let source = &inbound.info.source;
+    let base = inbound.message.get_base_message();
+    // An emoji in answer to a message: anybody's to give, and an empty one takes it back.
+    if let Some(reaction) = base.reaction_message.as_option() {
+        let id = reaction.key.as_option()?.id.as_deref().filter(|id| !id.is_empty())?;
+        return Some(MessageChange {
+            chat: jid(&source.chat),
+            id: MessageId::new(id),
+            by: jid(&source.sender),
+            by_me: source.is_from_me,
+            change: Change::Reacted(non_empty(reaction.text.as_deref())),
+        });
+    }
+    let protocol = base.protocol_message.as_option()?;
+    let id = protocol.key.as_option()?.id.as_deref().filter(|id| !id.is_empty())?;
+    let change = match protocol.r#type? {
+        Type::REVOKE => Change::Revoked,
+        Type::MESSAGE_EDIT => {
+            let (_, text) = describe(protocol.edited_message.as_option()?)?;
+            Change::Edited(text.unwrap_or_default())
+        }
+        _ => return None,
+    };
+    Some(MessageChange {
+        chat: jid(&source.chat),
+        id: MessageId::new(id),
+        by: jid(&source.sender),
+        by_me: source.is_from_me,
+        change,
+    })
+}
+
+// -- history -------------------------------------------------------------------
+
+fn history_status(status: Option<WaStatus>) -> DeliveryStatus {
+    match status {
+        Some(WaStatus::ERROR) => DeliveryStatus::Failed,
+        Some(WaStatus::DELIVERY_ACK) => DeliveryStatus::Delivered,
+        Some(WaStatus::READ) => DeliveryStatus::Read,
+        Some(WaStatus::PLAYED) => DeliveryStatus::Played,
+        // Pending, acknowledged by the server, unknown, or something added later:
+        // in every case the message left the phone.
+        _ => DeliveryStatus::Sent,
+    }
+}
+
+/// The old messages of one conversation of a history sync. `me` is the
+/// account's own JID, needed because the phone leaves it out of its own
+/// messages.
+pub fn history_messages(conversation: &wa::Conversation, me: Option<&Jid>) -> Vec<Message> {
+    let chat = Jid::new(&conversation.id);
+    let mut out = Vec::with_capacity(conversation.messages.len());
+    for entry in &conversation.messages {
+        let Some(web) = entry.message.as_option() else { continue };
+        let (Some(inner), Some(key)) = (web.message.as_option(), web.key.as_option()) else {
+            // Group events and the like have no body: nothing to show yet.
+            continue;
+        };
+        let Some(id) = key.id.as_deref().filter(|id| !id.is_empty()) else { continue };
+        let Some((kind, text)) = describe(inner) else { continue };
+
+        let from_me = key.from_me == Some(true);
+        let sender = if from_me {
+            me.cloned().unwrap_or_else(|| chat.clone())
+        } else {
+            non_empty(key.participant.as_deref().or(web.participant.as_deref()))
+                .map(Jid::from)
+                .unwrap_or_else(|| chat.clone())
+        };
+        out.push(Message {
+            id: MessageId::new(id),
+            chat: chat.clone(),
+            sender,
+            sender_name: if from_me { None } else { non_empty(web.push_name.as_deref()) },
+            from_me,
+            timestamp: seconds(web.message_timestamp),
+            kind,
+            text,
+            status: if from_me { history_status(web.status) } else { DeliveryStatus::Delivered },
+            edited: false,
+            media: media_info(inner),
+            raw: raw_to_keep(inner, kind),
+            quote: quote_of(inner, &chat),
+        });
+    }
+    out
+}
+
+/// Name, pin, archive, mute and unread count of one conversation of a history
+/// sync. People the phone has no name for stay nameless here; the push name
+/// they chose travels with their messages.
+pub fn conversation_meta(conversation: &wa::Conversation) -> ChatMeta {
+    let mut meta = ChatMeta::new(Jid::new(&conversation.id));
+    meta.name = non_empty(conversation.name.as_deref()).or_else(|| non_empty(conversation.display_name.as_deref()));
+    meta.pinned = Some(conversation.pinned.is_some_and(|order| order > 0));
+    meta.archived = Some(conversation.archived == Some(true));
+    meta.muted_until = Some(match conversation.mute_end_time {
+        None | Some(0) => None,
+        end => Some(seconds(end)),
+    });
+    let unread = conversation.unread_count.unwrap_or(0);
+    meta.unread = Some(if conversation.marked_as_unread == Some(true) { unread.max(1) } else { unread });
+    meta
+}
+
+// -- who people are ------------------------------------------------------------------
+
+/// The digits of a phone-number address. `None` for any other kind.
+fn phone_of(jid: &Jid) -> Option<String> {
+    let user = jid.user();
+    (jid.server() == "s.whatsapp.net" && !user.is_empty() && user.bytes().all(|byte| byte.is_ascii_digit()))
+        .then(|| user.to_owned())
+}
+
+/// Two addresses of one person, in either order: the phone number behind the one
+/// that hides it. `None` when they are not such a pair.
+pub fn hidden_number(one: &Jid, other: &Jid) -> Option<ContactInfo> {
+    let (hidden, open) = if one.server() == "lid" { (one, other) } else { (other, one) };
+    if hidden.server() != "lid" {
+        return None;
+    }
+    let phone = phone_of(open)?;
+    Some(ContactInfo { phone: Some(phone), ..ContactInfo::new(hidden.clone()) })
+}
+
+/// A name the address book has, told under every address of the person, since a
+/// chat may be kept under any of them.
+fn named(addresses: &[Option<Jid>], name: Option<String>) -> Vec<ContactInfo> {
+    let phone = addresses.iter().flatten().find_map(phone_of);
+    let mut seen: Vec<&Jid> = Vec::new();
+    let mut contacts = Vec::new();
+    for jid in addresses.iter().flatten() {
+        if !jid.is_person() || seen.contains(&jid) {
+            continue;
+        }
+        seen.push(jid);
+        let phone = if jid.server() == "lid" { phone.clone() } else { None };
+        let contact = ContactInfo { name: name.clone(), phone, ..ContactInfo::new(jid.clone()) };
+        if !contact.says_nothing() {
+            contacts.push(contact);
+        }
+    }
+    contacts
+}
+
+fn text_jid(text: Option<&str>) -> Option<Jid> {
+    non_empty(text).map(Jid::new)
+}
+
+/// An entry of the phone's address book that was added or changed.
+pub fn contact_update(update: &ContactUpdate) -> Vec<ContactInfo> {
+    let action = &update.action;
+    let name = non_empty(action.full_name.as_deref()).or_else(|| non_empty(action.first_name.as_deref()));
+    let addresses = [Some(jid(&update.jid)), text_jid(action.lid_jid.as_deref()), text_jid(action.pn_jid.as_deref())];
+    named(&addresses, name)
+}
+
+/// What an arriving message says about addresses: the phone number of whoever
+/// wrote from an address that hides it, or of the person we wrote to.
+pub fn live_contact(inbound: &InboundMessage) -> Option<ContactInfo> {
+    let source = &inbound.info.source;
+    if source.is_from_me {
+        if source.is_group {
+            return None;
+        }
+        return hidden_number(&jid(&source.chat), &jid(source.recipient_alt.as_ref()?));
+    }
+    hidden_number(&jid(&source.sender), &jid(source.sender_alt.as_ref()?))
+}
+
+/// The two addresses of the person a conversation of the history is with.
+pub fn conversation_contact(conversation: &wa::Conversation) -> Option<ContactInfo> {
+    let id = Jid::new(&conversation.id);
+    [conversation.pn_jid.as_deref(), conversation.lid_jid.as_deref()]
+        .into_iter()
+        .filter_map(text_jid)
+        .find_map(|other| hidden_number(&id, &other))
+}
+
+/// What a chunk of history says besides its conversations: the names people gave
+/// themselves, address pairs, and address book entries.
+pub fn history_contacts(rest: &wa::HistorySync) -> Vec<ContactInfo> {
+    let mut contacts = Vec::new();
+    for entry in &rest.pushnames {
+        // "-" is what the phone writes for a person who has no name.
+        let push_name = non_empty(entry.pushname.as_deref()).filter(|name| name != "-");
+        if let (Some(jid), Some(push_name)) = (text_jid(entry.id.as_deref()), push_name)
+            && jid.is_person()
+        {
+            contacts.push(ContactInfo { push_name: Some(push_name), ..ContactInfo::new(jid) });
+        }
+    }
+    for pair in &rest.phone_number_to_lid_mappings {
+        if let (Some(pn), Some(lid)) = (text_jid(pair.pn_jid.as_deref()), text_jid(pair.lid_jid.as_deref())) {
+            contacts.extend(hidden_number(&lid, &pn));
+        }
+    }
+    for entry in &rest.inline_contacts {
+        let name = non_empty(entry.full_name.as_deref()).or_else(|| non_empty(entry.first_name.as_deref()));
+        contacts.extend(named(&[text_jid(entry.lid_jid.as_deref()), text_jid(entry.pn_jid.as_deref())], name));
+    }
+    contacts
+}
+
+// -- chat settings that change on the phone ------------------------------------------
+
+pub fn pin_meta(update: &PinUpdate) -> ChatMeta {
+    let mut meta = ChatMeta::new(jid(&update.jid));
+    meta.pinned = Some(update.action.pinned == Some(true));
+    meta
+}
+
+pub fn archive_meta(update: &ArchiveUpdate) -> ChatMeta {
+    let mut meta = ChatMeta::new(jid(&update.jid));
+    meta.archived = Some(update.action.archived == Some(true));
+    meta
+}
+
+pub fn mute_meta(update: &MuteUpdate) -> ChatMeta {
+    let mut meta = ChatMeta::new(jid(&update.jid));
+    let action = &update.action;
+    meta.muted_until = Some(if action.muted == Some(true) {
+        // Milliseconds; zero or negative means "until I turn it back on".
+        match action.mute_end_timestamp {
+            Some(end) if end > 0 => Some(Timestamp::from_millis(end.min(FOREVER_SECS * 1000))),
+            _ => Some(Timestamp::from_secs(FOREVER_SECS)),
+        }
+    } else {
+        None
+    });
+    meta
+}
+
+pub fn read_meta(update: &MarkChatAsReadUpdate) -> ChatMeta {
+    let mut meta = ChatMeta::new(jid(&update.jid));
+    // "Marked as unread" has no count; one is enough for the badge.
+    meta.unread = Some(if update.action.read == Some(false) { 1 } else { 0 });
+    meta
+}
+
+// -- receipts ---------------------------------------------------------------------
+
+/// What a receipt says about messages we sent, or `None` for receipts that are
+/// about something else (our own reads on another device, retries…).
+pub fn receipt(receipt: &Receipt) -> Option<(Jid, Vec<MessageId>, DeliveryStatus)> {
+    if receipt.source.is_from_me {
+        return None;
+    }
+    let status = match receipt.r#type {
+        ReceiptType::Delivered => DeliveryStatus::Delivered,
+        ReceiptType::Sent => DeliveryStatus::Sent,
+        ReceiptType::Read => DeliveryStatus::Read,
+        ReceiptType::Played => DeliveryStatus::Played,
+        _ => return None,
+    };
+    if receipt.message_ids.is_empty() {
+        return None;
+    }
+    let ids = receipt.message_ids.iter().map(|id| MessageId::new(id.as_str())).collect();
+    Some((jid(&receipt.source.chat), ids, status))
+}
+
+/// What a refused connection means for the account, or `None` for the two codes
+/// that are only the server being busy, which the library retries by itself.
+///
+/// The library reports a revoked device as a logout of its own as well; the
+/// answer is the same either way, so seeing both is harmless.
+pub fn refusal(reason: ConnectFailureReason) -> Option<LinkState> {
+    if reason.is_logged_out() {
+        Some(LinkState::LoggedOut)
+    } else if reason == ConnectFailureReason::TempBanned {
+        Some(LinkState::Blocked(BlockReason::TemporaryBan))
+    } else if reason == ConnectFailureReason::ClientOutdated {
+        Some(LinkState::Blocked(BlockReason::ClientOutdated))
+    } else if reason.should_reconnect() {
+        None
+    } else {
+        Some(LinkState::Blocked(BlockReason::Other(format!("connection refused ({reason:?})"))))
+    }
+}
+
+#[cfg(test)]
+// The library's protocol types are `#[non_exhaustive]`, so a test cannot build
+// them with a struct literal (not even with `..Default::default()`): it makes a
+// default value and sets the fields it cares about.
+#[allow(clippy::field_reassign_with_default)]
+mod tests {
+    use std::sync::Arc;
+
+    use whatsapp_rust::protobuf::MessageField;
+    use whatsapp_rust::types::message::{MessageInfo, MessageSource};
+
+    use super::*;
+
+    #[test]
+    fn refused_connections_are_told_apart() {
+        // A revoked or locked device must be linkable again, so it is a logout.
+        for reason in [ConnectFailureReason::LoggedOut, ConnectFailureReason::AccountLocked] {
+            assert_eq!(refusal(reason), Some(LinkState::LoggedOut));
+        }
+        assert_eq!(refusal(ConnectFailureReason::TempBanned), Some(LinkState::Blocked(BlockReason::TemporaryBan)));
+        assert_eq!(
+            refusal(ConnectFailureReason::ClientOutdated),
+            Some(LinkState::Blocked(BlockReason::ClientOutdated))
+        );
+        // The server being busy is not the account's problem.
+        assert_eq!(refusal(ConnectFailureReason::ServiceUnavailable), None);
+        assert_eq!(refusal(ConnectFailureReason::InternalServerError), None);
+        assert!(matches!(refusal(ConnectFailureReason::BadUserAgent), Some(LinkState::Blocked(BlockReason::Other(_)))));
+    }
+
+    const ALICE: &str = "5511911112222@s.whatsapp.net";
+    const BOB: &str = "5511933334444@s.whatsapp.net";
+    const GROUP: &str = "120363025246125486@g.us";
+    const HIDDEN: &str = "79595088924837@lid";
+
+    #[test]
+    fn the_number_behind_a_hidden_address_comes_from_a_pair_in_either_order() {
+        let (hidden, alice, group) = (Jid::new(HIDDEN), Jid::new(ALICE), Jid::new(GROUP));
+        for found in [hidden_number(&hidden, &alice), hidden_number(&alice, &hidden)] {
+            let found = found.unwrap();
+            assert_eq!((found.jid.as_str(), found.phone.as_deref()), (HIDDEN, Some("5511911112222")));
+            assert_eq!((found.name, found.push_name), (None, None));
+        }
+        assert_eq!(hidden_number(&alice, &Jid::new(BOB)), None);
+        assert_eq!(hidden_number(&hidden, &group), None);
+        assert_eq!(hidden_number(&hidden, &hidden), None);
+    }
+
+    #[test]
+    fn a_history_chunk_says_who_people_are() {
+        let mut rest = wa::HistorySync::default();
+        let mut pushname = wa::Pushname::default();
+        pushname.id = Some(ALICE.into());
+        pushname.pushname = Some("ali".into());
+        let mut nameless = wa::Pushname::default();
+        nameless.id = Some(BOB.into());
+        nameless.pushname = Some("-".into());
+        rest.pushnames = vec![pushname, nameless];
+        let mut pair = wa::PhoneNumberToLIDMapping::default();
+        pair.pn_jid = Some(BOB.into());
+        pair.lid_jid = Some(HIDDEN.into());
+        rest.phone_number_to_lid_mappings = vec![pair];
+        let mut saved = wa::InlineContact::default();
+        saved.pn_jid = Some(BOB.into());
+        saved.lid_jid = Some(HIDDEN.into());
+        saved.full_name = Some("Bob Eletricista".into());
+        rest.inline_contacts = vec![saved];
+
+        let told = history_contacts(&rest);
+        let about = |jid: &str| -> Vec<&ContactInfo> { told.iter().filter(|c| c.jid.as_str() == jid).collect() };
+        assert_eq!(about(ALICE).len(), 1);
+        assert_eq!(about(ALICE)[0].push_name.as_deref(), Some("ali"));
+        // The pair, and the saved name under both addresses of the person.
+        assert_eq!(about(HIDDEN).len(), 2);
+        assert!(about(HIDDEN).iter().all(|c| c.phone.as_deref() == Some("5511933334444")));
+        assert!(about(HIDDEN).iter().any(|c| c.name.as_deref() == Some("Bob Eletricista")));
+        assert_eq!(about(BOB).len(), 1, "a person without a name is not given a dash for one");
+        assert_eq!(about(BOB)[0].name.as_deref(), Some("Bob Eletricista"));
+
+        let mut conversation = wa::Conversation::default();
+        conversation.id = HIDDEN.into();
+        conversation.pn_jid = Some(ALICE.into());
+        assert_eq!(conversation_contact(&conversation).unwrap().phone.as_deref(), Some("5511911112222"));
+        conversation.id = GROUP.into();
+        assert_eq!(conversation_contact(&conversation), None);
+    }
+
+    fn about(id: &str, kind: wa::message::protocol_message::Type) -> wa::message::ProtocolMessage {
+        let mut key = wa::MessageKey::default();
+        key.id = Some(id.into());
+        let mut protocol = wa::message::ProtocolMessage::default();
+        protocol.key = MessageField::some(key);
+        protocol.r#type = Some(kind);
+        protocol
+    }
+
+    #[test]
+    fn an_edit_and_a_revoke_name_the_message_and_who_asked() {
+        use wa::message::protocol_message::Type;
+
+        let mut edit = about("3EB0ALVO", Type::MESSAGE_EDIT);
+        edit.edited_message = MessageField::some(text("agora certo"));
+        let mut message = wa::Message::default();
+        message.protocol_message = MessageField::some(edit);
+        let change = live_change(&inbound(message, dm_from(ALICE), "3EB0OUTRO", 5)).unwrap();
+        assert_eq!((change.chat.as_str(), change.id.as_str(), change.by.as_str()), (ALICE, "3EB0ALVO", ALICE));
+        assert!(!change.by_me);
+        assert_eq!(change.change, Change::Edited("agora certo".into()));
+        assert!(!format!("{change:?}").contains("agora certo"), "the words stay out of the logs");
+
+        // From the phone of this account, in a group.
+        let mut source = MessageSource::default();
+        source.chat = wa_jid_of(GROUP);
+        source.sender = wa_jid_of(BOB);
+        source.is_from_me = true;
+        let mut message = wa::Message::default();
+        message.protocol_message = MessageField::some(about("3EB0MEU", Type::REVOKE));
+        let change = live_change(&inbound(message, source, "3EB0X", 6)).unwrap();
+        assert_eq!((change.chat.as_str(), change.id.as_str(), change.by_me), (GROUP, "3EB0MEU", true));
+        assert_eq!(change.change, Change::Revoked);
+
+        // Other protocol traffic, an edit without its new content and ordinary messages change nothing.
+        let mut message = wa::Message::default();
+        message.protocol_message = MessageField::some(wa::message::ProtocolMessage::default());
+        assert!(live_change(&inbound(message, dm_from(ALICE), "3EB0Y", 7)).is_none());
+        let mut message = wa::Message::default();
+        message.protocol_message = MessageField::some(about("3EB0ALVO", Type::MESSAGE_EDIT));
+        assert!(live_change(&inbound(message, dm_from(ALICE), "3EB0Z", 8)).is_none());
+        assert!(live_change(&inbound(text("oi"), dm_from(ALICE), "3EB0W", 9)).is_none());
+    }
+
+    fn wa_jid_of(text: &str) -> whatsapp_rust::Jid {
+        text.parse().unwrap()
+    }
+
+    fn text(body: &str) -> wa::Message {
+        let mut message = wa::Message::default();
+        message.conversation = Some(body.to_owned());
+        message
+    }
+
+    fn inbound(message: wa::Message, source: MessageSource, id: &str, secs: i64) -> InboundMessage {
+        let mut info = MessageInfo::default();
+        info.id = id.into();
+        info.source = source;
+        info.timestamp = whatsapp_rust::Timestamp::from_secs(secs).unwrap();
+        InboundMessage::builder().message(Arc::new(message)).info(Arc::new(info)).build()
+    }
+
+    fn dm_from(who: &str) -> MessageSource {
+        let mut source = MessageSource::default();
+        source.chat = wa_jid_of(who);
+        source.sender = wa_jid_of(who);
+        source
+    }
+
+    // -- describe --------------------------------------------------------------
+
+    #[test]
+    fn text_in_every_shape_is_text() {
+        assert_eq!(describe(&text("oi")), Some((MessageKind::Text, Some("oi".into()))));
+
+        let mut extended = wa::message::ExtendedTextMessage::default();
+        extended.text = Some("com link https://x.y".into());
+        let mut message = wa::Message::default();
+        message.extended_text_message = MessageField::some(extended);
+        assert_eq!(describe(&message), Some((MessageKind::Text, Some("com link https://x.y".into()))));
+    }
+
+    #[test]
+    fn wrappers_are_looked_through() {
+        let mut ephemeral = wa::message::FutureProofMessage::default();
+        ephemeral.message = MessageField::some(text("some sozinha"));
+        let mut message = wa::Message::default();
+        message.ephemeral_message = MessageField::some(ephemeral);
+        assert_eq!(describe(&message), Some((MessageKind::Text, Some("some sozinha".into()))));
+    }
+
+    #[test]
+    fn media_keeps_its_caption_and_voice_notes_are_told_apart() {
+        let mut image = wa::message::ImageMessage::default();
+        image.caption = Some("  o recibo  ".into());
+        let mut message = wa::Message::default();
+        message.image_message = MessageField::some(image);
+        assert_eq!(describe(&message), Some((MessageKind::Image, Some("o recibo".into()))));
+
+        let mut no_caption = wa::message::ImageMessage::default();
+        no_caption.caption = Some("   ".into());
+        let mut message = wa::Message::default();
+        message.image_message = MessageField::some(no_caption);
+        assert_eq!(describe(&message), Some((MessageKind::Image, None)));
+
+        let mut voice = wa::message::AudioMessage::default();
+        voice.ptt = Some(true);
+        let mut message = wa::Message::default();
+        message.audio_message = MessageField::some(voice);
+        assert_eq!(describe(&message), Some((MessageKind::Voice, None)));
+
+        let mut song = wa::message::AudioMessage::default();
+        song.ptt = Some(false);
+        let mut message = wa::Message::default();
+        message.audio_message = MessageField::some(song);
+        assert_eq!(describe(&message), Some((MessageKind::Audio, None)));
+    }
+
+    #[test]
+    fn a_document_is_found_by_its_file_name_when_it_has_no_caption() {
+        let mut document = wa::message::DocumentMessage::default();
+        document.file_name = Some("contrato-2026.pdf".into());
+        let mut message = wa::Message::default();
+        message.document_message = MessageField::some(document);
+        assert_eq!(describe(&message), Some((MessageKind::Document, Some("contrato-2026.pdf".into()))));
+    }
+
+    #[test]
+    fn places_contacts_and_polls_have_their_own_kinds() {
+        let mut place = wa::message::LocationMessage::default();
+        place.name = Some("Escritório".into());
+        let mut message = wa::Message::default();
+        message.location_message = MessageField::some(place);
+        assert_eq!(describe(&message), Some((MessageKind::Location, Some("Escritório".into()))));
+
+        let mut card = wa::message::ContactMessage::default();
+        card.display_name = Some("Maria".into());
+        let mut message = wa::Message::default();
+        message.contact_message = MessageField::some(card);
+        assert_eq!(describe(&message), Some((MessageKind::Contact, Some("Maria".into()))));
+
+        let mut poll = wa::message::PollCreationMessage::default();
+        poll.name = Some("Almoço?".into());
+        let mut message = wa::Message::default();
+        message.poll_creation_message = MessageField::some(poll);
+        assert_eq!(describe(&message), Some((MessageKind::Poll, Some("Almoço?".into()))));
+
+        let mut message = wa::Message::default();
+        message.sticker_message = MessageField::some(wa::message::StickerMessage::default());
+        assert_eq!(describe(&message), Some((MessageKind::Sticker, None)));
+    }
+
+    #[test]
+    fn protocol_traffic_is_not_a_message() {
+        let mut message = wa::Message::default();
+        message.protocol_message = MessageField::some(wa::message::ProtocolMessage::default());
+        assert_eq!(describe(&message), None);
+
+        let mut message = wa::Message::default();
+        message.reaction_message = MessageField::some(wa::message::ReactionMessage::default());
+        assert_eq!(describe(&message), None);
+
+        let mut message = wa::Message::default();
+        message.sender_key_distribution_message =
+            MessageField::some(wa::message::SenderKeyDistributionMessage::default());
+        assert_eq!(describe(&message), None);
+    }
+
+    #[test]
+    fn nothing_at_all_is_not_a_message_but_something_unknown_is_shown() {
+        assert_eq!(describe(&wa::Message::default()), None);
+
+        // Only bookkeeping: still nothing.
+        let mut message = wa::Message::default();
+        message.message_context_info = MessageField::some(wa::MessageContextInfo::default());
+        assert_eq!(describe(&message), None);
+
+        // A kind we do not render: visible as unsupported, never silently dropped.
+        let mut message = wa::Message::default();
+        message.buttons_message = MessageField::some(wa::message::ButtonsMessage::default());
+        assert_eq!(describe(&message), Some((MessageKind::Unsupported, None)));
+    }
+
+    // -- live messages -----------------------------------------------------------
+
+    #[test]
+    fn an_incoming_text_becomes_a_delivered_message_with_the_senders_name() {
+        let mut info_source = dm_from(ALICE);
+        info_source.chat = wa_jid_of("5511911112222:7@s.whatsapp.net"); // a device suffix
+        let mut inbound = inbound(text("bom dia"), info_source, "3EB0AAAA", 1_700_000_000);
+        let mut info = (*inbound.info).clone();
+        info.push_name = "Alice".into();
+        inbound.info = Arc::new(info);
+
+        let message = live_message(&inbound).unwrap();
+        assert_eq!(message.id.as_str(), "3EB0AAAA");
+        assert_eq!(message.chat.as_str(), ALICE, "the device suffix is dropped");
+        assert_eq!(message.sender.as_str(), ALICE);
+        assert_eq!(message.sender_name.as_deref(), Some("Alice"));
+        assert!(!message.from_me);
+        assert_eq!(message.timestamp, Timestamp::from_secs(1_700_000_000));
+        assert_eq!(message.kind, MessageKind::Text);
+        assert_eq!(message.text.as_deref(), Some("bom dia"));
+        assert_eq!(message.status, DeliveryStatus::Delivered);
+        assert_eq!(message.raw, None, "a bare text is not stored twice");
+    }
+
+    #[test]
+    fn what_we_sent_from_the_phone_is_ours_and_has_no_sender_name() {
+        let mut source = dm_from(BOB);
+        source.is_from_me = true;
+        source.sender = wa_jid_of(ALICE);
+        let mut inbound = inbound(text("feito"), source, "3EB0BBBB", 5);
+        let mut info = (*inbound.info).clone();
+        info.push_name = "Eu".into();
+        inbound.info = Arc::new(info);
+
+        let message = live_message(&inbound).unwrap();
+        assert!(message.from_me);
+        assert_eq!(message.chat.as_str(), BOB);
+        assert_eq!(message.sender_name, None);
+        assert_eq!(message.status, DeliveryStatus::Sent);
+    }
+
+    #[test]
+    fn a_group_message_keeps_the_group_as_chat_and_the_author_as_sender() {
+        let mut source = MessageSource::default();
+        source.chat = wa_jid_of(GROUP);
+        source.sender = wa_jid_of("5511911112222:3@s.whatsapp.net");
+        source.is_group = true;
+        let message = live_message(&inbound(text("alguém aí?"), source, "3EB0CCCC", 9)).unwrap();
+        assert_eq!(message.chat.as_str(), GROUP);
+        assert_eq!(message.sender.as_str(), ALICE);
+    }
+
+    #[test]
+    fn media_keeps_its_protobuf_for_the_download_keys() {
+        let mut image = wa::message::ImageMessage::default();
+        image.caption = Some("foto".into());
+        image.media_key = Some(vec![1, 2, 3, 4]);
+        let mut message = wa::Message::default();
+        message.image_message = MessageField::some(image);
+        let stored = live_message(&inbound(message, dm_from(ALICE), "3EB0DDDD", 1)).unwrap();
+        let raw = stored.raw.expect("the keys to download it live in there");
+        assert!(!raw.is_empty());
+        assert!(raw.windows(4).any(|window| window == [1, 2, 3, 4]));
+    }
+
+    #[test]
+    fn protocol_traffic_produces_no_message() {
+        let mut message = wa::Message::default();
+        message.protocol_message = MessageField::some(wa::message::ProtocolMessage::default());
+        assert!(live_message(&inbound(message, dm_from(ALICE), "3EB0EEEE", 1)).is_none());
+    }
+
+    // -- history -----------------------------------------------------------------
+
+    fn history_entry(
+        id: &str,
+        from_me: bool,
+        participant: Option<&str>,
+        secs: u64,
+        status: Option<WaStatus>,
+        body: Option<wa::Message>,
+    ) -> wa::HistorySyncMsg {
+        let mut key = wa::MessageKey::default();
+        key.id = Some(id.to_owned());
+        key.from_me = Some(from_me);
+        key.participant = participant.map(str::to_owned);
+        let mut web = wa::WebMessageInfo::default();
+        web.key = MessageField::some(key);
+        web.message_timestamp = Some(secs);
+        web.status = status;
+        web.message = body.map(MessageField::some).unwrap_or_default();
+        let mut entry = wa::HistorySyncMsg::default();
+        entry.message = MessageField::some(web);
+        entry
+    }
+
+    #[test]
+    fn history_messages_know_who_wrote_them_and_how_far_they_got() {
+        let mut conversation = wa::Conversation::default();
+        conversation.id = GROUP.to_owned();
+        conversation.messages = vec![
+            history_entry("A1", false, Some(ALICE), 100, None, Some(text("da alice"))),
+            history_entry("B1", true, None, 200, Some(WaStatus::READ), Some(text("minha"))),
+            history_entry("C1", true, None, 300, Some(WaStatus::SERVER_ACK), Some(text("a caminho"))),
+            history_entry("D1", false, Some(BOB), 400, None, None), // a group event: no body
+            history_entry("", false, Some(BOB), 500, None, Some(text("sem id"))),
+        ];
+        let me = Jid::new(BOB);
+        let messages = history_messages(&conversation, Some(&me));
+        let summary: Vec<_> = messages
+            .iter()
+            .map(|m| (m.id.as_str().to_owned(), m.sender.as_str().to_owned(), m.from_me, m.timestamp, m.status))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("A1".to_owned(), ALICE.to_owned(), false, Timestamp::from_secs(100), DeliveryStatus::Delivered),
+                ("B1".to_owned(), BOB.to_owned(), true, Timestamp::from_secs(200), DeliveryStatus::Read),
+                ("C1".to_owned(), BOB.to_owned(), true, Timestamp::from_secs(300), DeliveryStatus::Sent),
+            ]
+        );
+        assert!(messages.iter().all(|m| m.chat.as_str() == GROUP));
+    }
+
+    #[test]
+    fn history_in_a_direct_chat_uses_the_chat_as_the_other_side() {
+        let mut conversation = wa::Conversation::default();
+        conversation.id = ALICE.to_owned();
+        conversation.messages = vec![history_entry("A1", false, None, 100, None, Some(text("oi")))];
+        let messages = history_messages(&conversation, None);
+        assert_eq!(messages[0].sender.as_str(), ALICE);
+    }
+
+    #[test]
+    fn a_conversation_becomes_chat_settings() {
+        let mut conversation = wa::Conversation::default();
+        conversation.id = ALICE.to_owned();
+        conversation.name = Some("Alice Silva".into());
+        conversation.pinned = Some(3);
+        conversation.archived = Some(false);
+        conversation.mute_end_time = Some(2_000_000_000);
+        conversation.unread_count = Some(4);
+        let meta = conversation_meta(&conversation);
+        assert_eq!(meta.jid.as_str(), ALICE);
+        assert_eq!(meta.name.as_deref(), Some("Alice Silva"));
+        assert_eq!(meta.pinned, Some(true));
+        assert_eq!(meta.archived, Some(false));
+        assert_eq!(meta.muted_until, Some(Some(Timestamp::from_secs(2_000_000_000))));
+        assert_eq!(meta.unread, Some(4));
+    }
+
+    #[test]
+    fn a_conversation_without_settings_is_unpinned_unmuted_and_read() {
+        let mut conversation = wa::Conversation::default();
+        conversation.id = BOB.to_owned();
+        let meta = conversation_meta(&conversation);
+        assert_eq!(meta.pinned, Some(false));
+        assert_eq!(meta.archived, Some(false));
+        assert_eq!(meta.muted_until, Some(None));
+        assert_eq!(meta.unread, Some(0));
+        assert_eq!(meta.name, None);
+    }
+
+    #[test]
+    fn a_chat_marked_unread_counts_at_least_one_and_the_display_name_is_a_fallback() {
+        let mut conversation = wa::Conversation::default();
+        conversation.id = ALICE.to_owned();
+        conversation.marked_as_unread = Some(true);
+        conversation.display_name = Some("Alice do Financeiro".into());
+        let meta = conversation_meta(&conversation);
+        assert_eq!(meta.unread, Some(1));
+        assert_eq!(meta.name.as_deref(), Some("Alice do Financeiro"));
+
+        // A name the phone knows wins over the display name.
+        conversation.name = Some("Alice Silva".into());
+        assert_eq!(conversation_meta(&conversation).name.as_deref(), Some("Alice Silva"));
+
+        // Already unread counts are not lowered by the flag.
+        conversation.unread_count = Some(5);
+        assert_eq!(conversation_meta(&conversation).unread, Some(5));
+    }
+
+    // -- settings changed on the phone --------------------------------------------------
+
+    fn mute_update(muted: bool, end: Option<i64>) -> MuteUpdate {
+        let mut action = wa::sync_action_value::MuteAction::default();
+        action.muted = Some(muted);
+        action.mute_end_timestamp = end;
+        MuteUpdate::builder()
+            .jid(wa_jid_of(ALICE))
+            .timestamp(whatsapp_rust::Timestamp::from_secs(1).unwrap())
+            .action(Box::new(action))
+            .from_full_sync(false)
+            .build()
+    }
+
+    #[test]
+    fn muting_for_a_while_forever_and_unmuting() {
+        let until = mute_meta(&mute_update(true, Some(1_900_000_000_000)));
+        assert_eq!(until.muted_until, Some(Some(Timestamp::from_millis(1_900_000_000_000))));
+
+        let forever = mute_meta(&mute_update(true, Some(-1)));
+        assert_eq!(forever.muted_until, Some(Some(Timestamp::from_secs(FOREVER_SECS))));
+        let forever_without_end = mute_meta(&mute_update(true, None));
+        assert_eq!(forever_without_end.muted_until, Some(Some(Timestamp::from_secs(FOREVER_SECS))));
+
+        let unmuted = mute_meta(&mute_update(false, None));
+        assert_eq!(unmuted.muted_until, Some(None));
+        assert_eq!(unmuted.jid.as_str(), ALICE);
+    }
+
+    #[test]
+    fn pin_archive_and_read_state_follow_the_phone() {
+        let mut pin = wa::sync_action_value::PinAction::default();
+        pin.pinned = Some(true);
+        let update = PinUpdate::builder()
+            .jid(wa_jid_of(ALICE))
+            .timestamp(whatsapp_rust::Timestamp::from_secs(1).unwrap())
+            .action(Box::new(pin))
+            .from_full_sync(true)
+            .build();
+        assert_eq!(pin_meta(&update).pinned, Some(true));
+
+        let mut archive = wa::sync_action_value::ArchiveChatAction::default();
+        archive.archived = Some(true);
+        let update = ArchiveUpdate::builder()
+            .jid(wa_jid_of(ALICE))
+            .timestamp(whatsapp_rust::Timestamp::from_secs(1).unwrap())
+            .action(Box::new(archive))
+            .from_full_sync(true)
+            .build();
+        assert_eq!(archive_meta(&update).archived, Some(true));
+
+        let read_update = |read: bool| {
+            let mut action = wa::sync_action_value::MarkChatAsReadAction::default();
+            action.read = Some(read);
+            MarkChatAsReadUpdate::builder()
+                .jid(wa_jid_of(ALICE))
+                .timestamp(whatsapp_rust::Timestamp::from_secs(1).unwrap())
+                .action(Box::new(action))
+                .from_full_sync(false)
+                .build()
+        };
+        assert_eq!(read_meta(&read_update(true)).unread, Some(0));
+        assert_eq!(read_meta(&read_update(false)).unread, Some(1));
+    }
+
+    // -- receipts ------------------------------------------------------------------------
+
+    fn receipt_of(kind: ReceiptType, ids: &[&str], from_me: bool) -> Receipt {
+        let mut source = dm_from(ALICE);
+        source.is_from_me = from_me;
+        Receipt::builder()
+            .source(source)
+            .message_ids(ids.iter().map(|id| (*id).into()).collect())
+            .timestamp(whatsapp_rust::Timestamp::from_secs(1).unwrap())
+            .r#type(kind)
+            .offline(false)
+            .build()
+    }
+
+    #[test]
+    fn receipts_map_to_how_far_a_message_got() {
+        let check = |kind, expected| {
+            let (chat, ids, status) = receipt(&receipt_of(kind, &["X", "Y"], false)).unwrap();
+            assert_eq!(chat.as_str(), ALICE);
+            assert_eq!(ids.iter().map(MessageId::as_str).collect::<Vec<_>>(), ["X", "Y"]);
+            assert_eq!(status, expected);
+        };
+        check(ReceiptType::Delivered, DeliveryStatus::Delivered);
+        check(ReceiptType::Read, DeliveryStatus::Read);
+        check(ReceiptType::Played, DeliveryStatus::Played);
+        check(ReceiptType::Sent, DeliveryStatus::Sent);
+    }
+
+    #[test]
+    fn receipts_about_something_else_are_ignored() {
+        assert!(receipt(&receipt_of(ReceiptType::Retry, &["X"], false)).is_none());
+        assert!(receipt(&receipt_of(ReceiptType::ReadSelf, &["X"], false)).is_none());
+        assert!(receipt(&receipt_of(ReceiptType::Read, &["X"], true)).is_none(), "our own receipt");
+        assert!(receipt(&receipt_of(ReceiptType::Read, &[], false)).is_none());
+    }
+
+    // -- identifiers -----------------------------------------------------------------------
+
+    #[test]
+    fn jids_round_trip_and_garbage_is_refused() {
+        let ours = Jid::new("5511911112222@s.whatsapp.net");
+        let theirs = wa_jid(&ours).unwrap();
+        assert_eq!(jid(&theirs), ours);
+        assert_eq!(jid(&wa_jid_of("5511911112222:9@s.whatsapp.net")), ours);
+        assert_eq!(jid(&wa_jid_of(GROUP)).as_str(), GROUP);
+        assert!(wa_jid(&Jid::new("")).is_none());
+    }
+
+    #[test]
+    fn muting_forever_cannot_overflow_a_timestamp() {
+        let mut conversation = wa::Conversation::default();
+        conversation.id = ALICE.to_owned();
+        conversation.mute_end_time = Some(u64::MAX);
+        let meta = conversation_meta(&conversation);
+        assert_eq!(meta.muted_until, Some(Some(Timestamp::from_secs(FOREVER_SECS))));
+    }
+}

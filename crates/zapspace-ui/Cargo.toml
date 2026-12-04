@@ -1,0 +1,54 @@
+[package]
+name = "zapspace-ui"
+description = "The ZapSpace window: an account rail, one chat list for all accounts or for one, drawn with egui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "zapspace-ui"
+path = "src/main.rs"
+
+[dependencies]
+zapspace-core.workspace = true
+zapspace-model.workspace = true
+zapspace-store.workspace = true
+zapspace-media.workspace = true
+zapspace-editor.workspace = true
+zapspace-wa = { workspace = true, features = ["whatsapp"] }
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tempfile.workspace = true
+qrcode.workspace = true
+eframe.workspace = true
+fontique.workspace = true
+jiff.workspace = true
+cpal.workspace = true
+async-channel.workspace = true
+
+# The Dock count and the menu bar item. The same AppKit bindings eframe already builds;
+# only safe functions of them are called.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "objc2-core-foundation",
+    "NSApplication",
+    "NSButton",
+    "NSControl",
+    "NSDockTile",
+    "NSMenu",
+    "NSMenuItem",
+    "NSResponder",
+    "NSStatusBar",
+    "NSStatusBarButton",
+    "NSStatusItem",
+    "NSView",
+] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

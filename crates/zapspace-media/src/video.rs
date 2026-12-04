@@ -1,0 +1,261 @@
+//! Videos: always converted, so that what leaves is an MP4 every WhatsApp can
+//! play, small enough to send, and without the place it was filmed.
+//!
+//! The conversion is the system's own (`avconvert`, which uses the hardware
+//! encoder), so it is fast and the program carries no codec. Whatever the source
+//! (an iPhone's HEVC `.mov`, a screen recording) the result is H.264 and AAC.
+
+use std::fs;
+use std::path::Path;
+use std::time::Duration;
+
+use zapspace_model::{MediaInfo, MessageKind, OutgoingMedia};
+
+use crate::error::MediaError;
+use crate::mp4;
+use crate::outbox::{self, Fresh};
+use crate::preview;
+use crate::tools::{self, Cancel};
+
+/// The biggest video sent as a video. Bigger ones can still go as a document.
+pub const MAX_BYTES: u64 = 16 * 1024 * 1024;
+
+/// From the best picture to the smallest: the first that fits the limit wins.
+const PRESETS: [&str; 3] = ["Preset1280x720", "Preset960x540", "Preset640x480"];
+
+/// A conversion that runs longer than this is given up on.
+const CONVERSION_LIMIT: Duration = Duration::from_secs(20 * 60);
+
+pub fn prepare(source: &Path, outbox: &Path, cancel: &Cancel) -> Result<OutgoingMedia, MediaError> {
+    if crate::gif::is_gif(source) {
+        return match crate::gif::prepare(source, outbox, cancel) {
+            // One frame: it is a picture, and goes as one.
+            Err(MediaError::Unsupported(_)) => crate::photo::prepare_file(source, outbox, cancel),
+            other => other,
+        };
+    }
+    convert(source, outbox, cancel)
+}
+
+/// The longest video a status holds: WhatsApp cuts what is longer, so a longer one is
+/// published as several, one after the other.
+pub const STATUS_PART: Duration = Duration::from_secs(59);
+
+/// An end shorter than this is not worth a part of its own.
+const SHORTEST_PART: Duration = Duration::from_millis(500);
+
+/// Prepares a video as one or more parts, none longer than `part`: the whole of it when
+/// it is short enough, or cut in order otherwise. Each part is a video of its own, ready
+/// to send. When one part fails, none is left behind.
+pub fn prepare_parts(
+    source: &Path,
+    outbox: &Path,
+    cancel: &Cancel,
+    part: Duration,
+) -> Result<Vec<OutgoingMedia>, MediaError> {
+    if crate::gif::is_gif(source) {
+        return prepare(source, outbox, cancel).map(|media| vec![media]);
+    }
+    let Some(whole) = mp4::probe(source).ok().map(|facts| facts.duration_ms).filter(|millis| *millis > 0) else {
+        // Its length cannot be read as it is: converted first, it can.
+        let media = convert(source, outbox, cancel)?;
+        if Duration::from_millis(u64::from(media.info.duration_ms)) <= part {
+            return Ok(vec![media]);
+        }
+        let parts = prepare_parts(&media.path, outbox, cancel, part);
+        let _ = fs::remove_file(&media.path);
+        return parts;
+    };
+    let whole = Duration::from_millis(u64::from(whole));
+    if whole <= part || part.is_zero() {
+        return convert(source, outbox, cancel).map(|media| vec![media]);
+    }
+    let mut parts: Vec<OutgoingMedia> = Vec::new();
+    let mut start = Duration::ZERO;
+    while start < whole {
+        let length = part.min(whole - start);
+        if length < SHORTEST_PART && !parts.is_empty() {
+            break;
+        }
+        match convert_span(source, outbox, cancel, Some((start, length))) {
+            Ok(media) => parts.push(media),
+            Err(failure) => {
+                for made in &parts {
+                    let _ = fs::remove_file(&made.path);
+                }
+                return Err(failure);
+            }
+        }
+        start += part;
+    }
+    Ok(parts)
+}
+
+/// Converts what the system reads as a movie into the MP4 that is sent.
+pub(crate) fn convert(source: &Path, outbox: &Path, cancel: &Cancel) -> Result<OutgoingMedia, MediaError> {
+    convert_span(source, outbox, cancel, None)
+}
+
+/// As [`convert`], of only a stretch of the movie: from where, and for how long.
+fn convert_span(
+    source: &Path,
+    outbox: &Path,
+    cancel: &Cancel,
+    span: Option<(Duration, Duration)>,
+) -> Result<OutgoingMedia, MediaError> {
+    let meta = fs::metadata(source)?;
+    if !meta.is_file() {
+        return Err(MediaError::Unsupported("only files can be sent, not folders"));
+    }
+    if meta.len() == 0 {
+        return Err(MediaError::Empty);
+    }
+
+    let fresh = Fresh::name(outbox, ".mp4")?;
+    let mut size = 0;
+    let stretch =
+        span.map(|(start, length)| (format!("{:.3}", start.as_secs_f64()), format!("{:.3}", length.as_secs_f64())));
+    for (attempt, preset) in PRESETS.iter().enumerate() {
+        let mut args: Vec<&std::ffi::OsStr> = vec![
+            "--preset".as_ref(),
+            preset.as_ref(),
+            "--source".as_ref(),
+            source.as_os_str(),
+            "--output".as_ref(),
+            fresh.path().as_os_str(),
+            "--replace".as_ref(),
+        ];
+        if let Some((start, length)) = &stretch {
+            let extra: [&std::ffi::OsStr; 4] =
+                ["--start".as_ref(), start.as_ref(), "--duration".as_ref(), length.as_ref()];
+            args.extend(extra);
+        }
+        tools::run("avconvert", &args, CONVERSION_LIMIT, cancel)?;
+        size = fs::metadata(fresh.path())?.len();
+        if size <= MAX_BYTES {
+            break;
+        }
+        if attempt + 1 == PRESETS.len() {
+            return Err(MediaError::TooBig { size, limit: MAX_BYTES });
+        }
+    }
+    outbox::make_private(fresh.path())?;
+
+    let facts = mp4::probe(fresh.path())?;
+    let thumbnail = preview::quicklook(fresh.path(), outbox, cancel);
+    let info = MediaInfo {
+        mime: "video/mp4".into(),
+        size,
+        width: facts.width,
+        height: facts.height,
+        duration_ms: facts.duration_ms,
+        thumbnail,
+        ..MediaInfo::default()
+    };
+    Ok(OutgoingMedia { kind: MessageKind::Video, caption: None, info, path: fresh.keep() })
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    fn fixture(name: &str) -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name)
+    }
+
+    #[test]
+    fn a_video_is_converted_measured_and_given_a_preview() {
+        let outbox = tempfile::tempdir().unwrap();
+        let media = prepare(&fixture("tiny.mp4"), outbox.path(), &Cancel::new()).unwrap();
+        assert_eq!(media.kind, MessageKind::Video);
+        assert_eq!(media.info.mime, "video/mp4");
+        assert_eq!((media.info.width, media.info.height), (160, 120));
+        assert!((1900..=2100).contains(&media.info.duration_ms), "{:?}", media.info);
+        assert_eq!(media.info.size, fs::metadata(&media.path).unwrap().len());
+        assert!(media.info.size <= MAX_BYTES);
+        assert_eq!(media.path.extension().unwrap(), "mp4");
+        assert_eq!(media.path.parent(), Some(outbox.path()));
+        let thumb = media.info.thumbnail.expect("the system draws a frame of the video");
+        assert_eq!(&thumb[..3], &[0xff, 0xd8, 0xff]);
+        assert!(thumb.len() < 20_000, "{} bytes", thumb.len());
+        // Nothing but the video is left in the outbox: the scratch folder is gone.
+        assert_eq!(fs::read_dir(outbox.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_long_video_is_cut_in_parts_in_order_and_a_short_one_is_left_whole() {
+        let outbox = tempfile::tempdir().unwrap();
+        // Two seconds, in parts of 700 ms: 700, 700 and what is left.
+        let parts =
+            prepare_parts(&fixture("tiny.mp4"), outbox.path(), &Cancel::new(), Duration::from_millis(700)).unwrap();
+        let lengths: Vec<u32> = parts.iter().map(|part| part.info.duration_ms).collect();
+        assert_eq!(parts.len(), 3, "{lengths:?}");
+        assert!(lengths[..2].iter().all(|length| (600..=800).contains(length)), "{lengths:?}");
+        assert!((450..=750).contains(&lengths[2]), "{lengths:?}");
+        assert!((1900..=2200).contains(&lengths.iter().sum::<u32>()), "nothing is lost or doubled: {lengths:?}");
+        for part in &parts {
+            assert_eq!((part.kind, part.info.width, part.info.height), (MessageKind::Video, 160, 120));
+            assert!(part.info.thumbnail.is_some());
+            assert!(part.path.is_file());
+        }
+        assert_eq!(fs::read_dir(outbox.path()).unwrap().count(), 3);
+
+        let whole = tempfile::tempdir().unwrap();
+        let one = prepare_parts(&fixture("tiny.mp4"), whole.path(), &Cancel::new(), STATUS_PART).unwrap();
+        assert_eq!(one.len(), 1);
+        assert!((1900..=2100).contains(&one[0].info.duration_ms));
+
+        // An end too short to be a part is dropped: 2 s in parts of 1.9 s is one part.
+        let short_end = tempfile::tempdir().unwrap();
+        let cut =
+            prepare_parts(&fixture("tiny.mp4"), short_end.path(), &Cancel::new(), Duration::from_millis(1900)).unwrap();
+        assert_eq!(cut.len(), 1);
+    }
+
+    #[test]
+    fn cancelling_or_a_broken_file_leaves_no_part_behind() {
+        let outbox = tempfile::tempdir().unwrap();
+        let cancel = Cancel::new();
+        cancel.cancel();
+        let stopped = prepare_parts(&fixture("tiny.mp4"), outbox.path(), &cancel, Duration::from_millis(700));
+        assert!(matches!(stopped, Err(MediaError::Cancelled)));
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("falso.mp4");
+        fs::write(&fake, b"not a video").unwrap();
+        assert!(prepare_parts(&fake, outbox.path(), &Cancel::new(), STATUS_PART).is_err());
+        assert_eq!(fs::read_dir(outbox.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_video_recorded_upright_keeps_its_orientation() {
+        let outbox = tempfile::tempdir().unwrap();
+        let media = prepare(&fixture("tiny-rotated.mp4"), outbox.path(), &Cancel::new()).unwrap();
+        assert_eq!((media.info.width, media.info.height), (120, 160), "{:?}", media.info);
+    }
+
+    #[test]
+    fn what_is_not_a_video_fails_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let outbox = tempfile::tempdir().unwrap();
+        let text = dir.path().join("falso.mp4");
+        fs::write(&text, b"not a video").unwrap();
+        assert!(prepare(&text, outbox.path(), &Cancel::new()).is_err());
+        let empty = dir.path().join("vazio.mov");
+        fs::write(&empty, b"").unwrap();
+        assert!(matches!(prepare(&empty, outbox.path(), &Cancel::new()), Err(MediaError::Empty)));
+        assert!(matches!(
+            prepare(&dir.path().join("sumiu.mp4"), outbox.path(), &Cancel::new()),
+            Err(MediaError::Io(_))
+        ));
+        assert_eq!(fs::read_dir(outbox.path()).unwrap().count(), 0, "a failed conversion leaves nothing behind");
+    }
+
+    #[test]
+    fn cancelling_stops_the_conversion_and_cleans_up() {
+        let outbox = tempfile::tempdir().unwrap();
+        let cancel = Cancel::new();
+        cancel.cancel();
+        assert!(matches!(prepare(&fixture("tiny.mp4"), outbox.path(), &cancel), Err(MediaError::Cancelled)));
+        assert_eq!(fs::read_dir(outbox.path()).unwrap().count(), 0);
+    }
+}

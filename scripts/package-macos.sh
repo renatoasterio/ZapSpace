@@ -1,0 +1,106 @@
+#!/bin/bash
+# Builds the release window and wraps it in ZapSpace.app (target/release/bundle).
+#
+#   scripts/package-macos.sh            build and assemble
+#   scripts/package-macos.sh --install  also copy it to /Applications
+#
+# Needs CMake (the calls' sound codec is built with it) and Xcode's `swiftc` (the helper that
+# decodes films). Nothing is downloaded (`--offline`). The bundle is signed ad hoc, which is enough to run
+# on the machine that built it; giving it to somebody else needs a Developer ID and notarization.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+export PATH="$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin:/opt/homebrew/bin:$PATH"
+version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+app="target/release/bundle/ZapSpace.app"
+
+if [ "${SKIP_BUILD:-0}" != 1 ]; then
+    cargo build --offline --release -p zapspace-ui
+    scripts/build-film-helper.sh release
+fi
+
+rm -rf "$app"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+cp target/release/zapspace-ui "$app/Contents/MacOS/ZapSpace"
+# The helper that plays films inside the window: the app looks for it beside itself.
+cp target/release/zapspace-film "$app/Contents/MacOS/zapspace-film"
+# And the one that is the camera and the screen of a video call.
+cp target/release/zapspace-camera "$app/Contents/MacOS/zapspace-camera"
+# And the one that posts the banners. The system takes banners only from an application, so
+# this one is a little application of its own, with ZapSpace's name and icon and no Dock icon.
+avisos="$app/Contents/Helpers/ZapSpace.app"
+mkdir -p "$avisos/Contents/MacOS" "$avisos/Contents/Resources"
+cp target/release/zapspace-notify "$avisos/Contents/MacOS/zapspace-notify"
+
+# The icon, in every size the system asks for.
+iconset=$(mktemp -d)/ZapSpace.iconset
+mkdir -p "$iconset"
+for size in 16 32 128 256 512; do
+    sips -z "$size" "$size" crates/zapspace-ui/assets/icon-1024.png --out "$iconset/icon_${size}x${size}.png" >/dev/null
+    double=$((size * 2))
+    sips -z "$double" "$double" crates/zapspace-ui/assets/icon-1024.png --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
+done
+iconutil -c icns "$iconset" -o "$app/Contents/Resources/ZapSpace.icns"
+rm -rf "$(dirname "$iconset")"
+cp "$app/Contents/Resources/ZapSpace.icns" "$avisos/Contents/Resources/ZapSpace.icns"
+
+cat > "$avisos/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key><string>ZapSpace</string>
+    <key>CFBundleDisplayName</key><string>ZapSpace</string>
+    <key>CFBundleIdentifier</key><string>br.com.asoft.zapspace.avisos</string>
+    <key>CFBundleExecutable</key><string>zapspace-notify</string>
+    <key>CFBundleIconFile</key><string>ZapSpace</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>${version}</string>
+    <key>CFBundleVersion</key><string>${version}</string>
+    <key>LSMinimumSystemVersion</key><string>12.0</string>
+    <key>LSUIElement</key><true/>
+</dict>
+</plist>
+PLIST
+
+cat > "$app/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key><string>ZapSpace</string>
+    <key>CFBundleDisplayName</key><string>ZapSpace</string>
+    <key>CFBundleIdentifier</key><string>br.com.asoft.zapspace</string>
+    <key>CFBundleExecutable</key><string>ZapSpace</string>
+    <key>CFBundleIconFile</key><string>ZapSpace</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>${version}</string>
+    <key>CFBundleVersion</key><string>${version}</string>
+    <key>CFBundleDevelopmentRegion</key><string>pt_BR</string>
+    <key>LSMinimumSystemVersion</key><string>12.0</string>
+    <key>LSApplicationCategoryType</key><string>public.app-category.social-networking</string>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>NSCameraUsageDescription</key>
+    <string>O ZapSpace usa a câmera apenas durante as ligações de vídeo que você faz ou atende.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>O ZapSpace usa o microfone só enquanto você grava uma nota de voz ou está em uma ligação.</string>
+</dict>
+</plist>
+PLIST
+
+# What is inside is signed first, then the bundle around it.
+codesign --force --sign - "$app/Contents/MacOS/zapspace-film"
+codesign --force --sign - "$app/Contents/MacOS/zapspace-camera"
+codesign --force --sign - "$avisos"
+codesign --force --sign - "$app"
+codesign --verify --strict "$app"
+echo "pronto: $app ($(du -sh "$app" | cut -f1))"
+
+if [ "${1:-}" = "--install" ]; then
+    if [ -e /Applications/ZapSpace.app ]; then
+        echo "já existe /Applications/ZapSpace.app: apague ou mova antes de instalar de novo" >&2
+        exit 1
+    fi
+    cp -R "$app" /Applications/ZapSpace.app
+    echo "instalado em /Applications/ZapSpace.app"
+fi

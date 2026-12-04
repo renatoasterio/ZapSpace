@@ -1,0 +1,2715 @@
+use std::collections::HashMap;
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, Row, TransactionBehavior, named_params};
+use zapspace_model::{
+    Change, Chat, ChatFilter, ChatMeta, ContactInfo, Cursor, DeliveryStatus, Jid, MediaInfo, Message, MessageChange,
+    MessageId, MessageKind, MessagePage, Origin, OutgoingMedia, Quote, Reaction, ReadTarget, SearchHit, SecretKey,
+    StoredMessage, Timestamp, Unread,
+};
+use zeroize::Zeroizing;
+
+use crate::error::StoreError;
+use crate::schema;
+use crate::text::{excerpt, fts_query};
+
+const MAX_PAGE: usize = 500;
+const MAX_CHATS: usize = 5_000;
+const MAX_HITS: usize = 200;
+
+/// Makes the list entry of `chat` say what its newest message is, after one was removed or moved.
+fn summarize_chat(tx: &rusqlite::Transaction<'_>, chat: &Jid) -> Result<(), StoreError> {
+    let newest: Option<(i64, i64, Option<String>, bool)> = tx
+        .prepare_cached(
+            "SELECT ts, kind, body, from_me FROM message WHERE chat = ?1 ORDER BY ts DESC, seq DESC LIMIT 1",
+        )?
+        .query_row([chat.as_str()], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))
+        .optional()?;
+    let (ts, kind, body, from_me) = newest.unwrap_or((0, 0, None, false));
+    tx.prepare_cached(
+        "UPDATE chat SET last_ts = ?2, last_kind = ?3, last_text = ?4, last_from_me = ?5 WHERE jid = ?1",
+    )?
+    .execute(rusqlite::params![chat.as_str(), ts, kind, body.as_deref().map(excerpt), from_me])?;
+    Ok(())
+}
+
+/// A profile picture as the archive keeps it: the picture, if there is one, and when it
+/// was last looked up.
+pub type KeptAvatar = (Option<Vec<u8>>, Timestamp);
+
+/// The address a chat with the person of this phone number is kept under.
+pub fn home_of(phone: &str) -> Jid {
+    Jid::from(format!("{phone}@s.whatsapp.net"))
+}
+
+/// One person, one chat: a chat kept under an address that hides a phone number that
+/// has become known is moved into the chat of that number, with its messages. A
+/// message both chats have is kept once.
+fn join_split_chats(tx: &rusqlite::Transaction<'_>) -> Result<usize, StoreError> {
+    let split: Vec<(String, String)> = tx
+        .prepare_cached(SPLIT_CHATS)?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    for (hidden, phone) in &split {
+        let home = home_of(phone);
+        tx.prepare_cached(JOIN_CHAT)?.execute(named_params! { ":home": home.as_str(), ":hidden": hidden })?;
+        tx.prepare_cached("UPDATE OR IGNORE message SET chat = ?1 WHERE chat = ?2")?
+            .execute([home.as_str(), hidden.as_str()])?;
+        // What is left is what the other chat already had.
+        tx.prepare_cached("DELETE FROM message WHERE chat = ?1")?.execute([hidden])?;
+        tx.prepare_cached("DELETE FROM chat WHERE jid = ?1")?.execute([hidden])?;
+        summarize_chat(tx, &home)?;
+    }
+    Ok(split.len())
+}
+
+// ---------------------------------------------------------------------------
+// SQL. Kept as constants so the tests can ask SQLite for their query plans.
+// ---------------------------------------------------------------------------
+
+const INSERT_MESSAGE: &str = "
+    INSERT INTO message (chat, id, sender, sender_name, from_me, ts, kind, status, body, edited, quote)
+    VALUES (:chat, :id, :sender, :sender_name, :from_me, :ts, :kind, :status, :body, :edited, :quote)
+    ON CONFLICT (chat, id) DO NOTHING";
+
+const INSERT_RAW: &str = "INSERT INTO message_raw (seq, data) VALUES (?1, ?2)";
+
+const INSERT_MEDIA: &str = "
+    INSERT INTO media (seq, mime, file_name, size, width, height, duration, animated, waveform, outbox, thumb)
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)";
+
+/// Folds the new messages of one chat into its list entry. The last-message
+/// columns only move forward in time, so a late history batch cannot replace a
+/// newer preview.
+const UPSERT_CHAT_FROM_MESSAGES: &str = "
+    INSERT INTO chat (jid, name, is_group, last_ts, last_kind, last_text, last_from_me, unread)
+    VALUES (:jid, :name, :is_group, :ts, :kind, :text, :from_me, :unread)
+    ON CONFLICT (jid) DO UPDATE SET
+        name         = COALESCE(chat.name, excluded.name),
+        last_kind    = CASE WHEN excluded.last_ts >= chat.last_ts
+                            THEN excluded.last_kind    ELSE chat.last_kind    END,
+        last_text    = CASE WHEN excluded.last_ts >= chat.last_ts
+                            THEN excluded.last_text    ELSE chat.last_text    END,
+        last_from_me = CASE WHEN excluded.last_ts >= chat.last_ts
+                            THEN excluded.last_from_me ELSE chat.last_from_me END,
+        last_ts      = max(chat.last_ts, excluded.last_ts),
+        unread       = chat.unread + excluded.unread";
+
+/// Applies a partial update: a `NULL` parameter means "leave as it is", except
+/// for the mute, which is told apart by `:mute_set`.
+const UPSERT_CHAT_META: &str = "
+    INSERT INTO chat (jid, name, is_group, pinned, archived, muted_until, unread)
+    VALUES (:jid, :name, :is_group, COALESCE(:pinned, 0), COALESCE(:archived, 0),
+            CASE WHEN :mute_set THEN :muted ELSE NULL END, COALESCE(:unread, 0))
+    ON CONFLICT (jid) DO UPDATE SET
+        name        = COALESCE(:name, chat.name),
+        pinned      = COALESCE(:pinned, chat.pinned),
+        archived    = COALESCE(:archived, chat.archived),
+        muted_until = CASE WHEN :mute_set THEN :muted ELSE chat.muted_until END,
+        unread      = COALESCE(:unread, chat.unread)";
+
+/// A message only moves forward: sent, delivered, read, played. `Failed` is
+/// only reachable from `Pending`, but a receipt proves a "failed" message did
+/// get through, so it may leave `Failed`.
+const SET_STATUS: &str = "
+    UPDATE message SET status = :status
+    WHERE chat = :chat AND id = :id AND from_me = 1
+      AND ((:status = :failed AND status = :pending)
+        OR (:status < :failed AND (status = :failed OR status < :status)))";
+
+/// A chat with the best name known for it: the address book's first, under the chat's
+/// address or under its phone number, then what the chat was called, then the name
+/// the person gave themselves.
+///
+/// A chat kept under a phone number also takes what was told under the address that
+/// hides that number (`other`), which is where the names people give themselves arrive.
+const CHATS: &str = "
+    SELECT c.jid,
+           COALESCE(k.name, p.name,
+                    (SELECT o.name FROM contact AS o
+                     WHERE c.is_group = 0 AND o.phone = substr(c.jid, 1, instr(c.jid, '@') - 1)
+                       AND o.name IS NOT NULL LIMIT 1),
+                    c.name, k.push_name, p.push_name,
+                    (SELECT o.push_name FROM contact AS o
+                     WHERE c.is_group = 0 AND o.phone = substr(c.jid, 1, instr(c.jid, '@') - 1)
+                       AND o.push_name IS NOT NULL LIMIT 1)),
+           c.is_group, c.last_ts,
+           c.last_kind, c.last_text, c.last_from_me, c.unread, (c.pinned OR c.pinned_here), c.archived,
+           c.muted_until, k.phone
+    FROM chat AS c
+        LEFT JOIN contact AS k ON k.jid = c.jid AND c.is_group = 0
+        LEFT JOIN contact AS p ON p.jid = k.phone || '@s.whatsapp.net'";
+
+/// Tells who a person is. What is not told is left as it was, and a row that learns
+/// nothing is not written, so the count of changes is the count of news.
+const LEARN_CONTACT: &str = "
+    INSERT INTO contact (jid, name, push_name, phone) VALUES (:jid, :name, :push_name, :phone)
+    ON CONFLICT (jid) DO UPDATE SET
+        name      = COALESCE(excluded.name, contact.name),
+        push_name = COALESCE(excluded.push_name, contact.push_name),
+        phone     = COALESCE(excluded.phone, contact.phone)
+    WHERE (excluded.name IS NOT NULL AND excluded.name IS NOT contact.name)
+       OR (excluded.push_name IS NOT NULL AND excluded.push_name IS NOT contact.push_name)
+       OR (excluded.phone IS NOT NULL AND excluded.phone IS NOT contact.phone)";
+
+/// Chats kept under an address that hides a phone number that is known: each belongs
+/// with the chat of that number.
+const SPLIT_CHATS: &str = "
+    SELECT c.jid, k.phone FROM chat AS c JOIN contact AS k ON k.jid = c.jid
+    WHERE c.jid LIKE '%@lid' AND k.phone IS NOT NULL AND k.phone <> ''";
+
+/// Gives the chat of the number what the chat of the hidden address had. A pin and a
+/// mute hold if either had them; what was unread in both is unread.
+const JOIN_CHAT: &str = "
+    INSERT INTO chat (jid, name, is_group, pinned, pinned_here, archived, muted_until, unread)
+        SELECT :home, name, 0, pinned, pinned_here, archived, muted_until, unread FROM chat WHERE jid = :hidden
+    ON CONFLICT (jid) DO UPDATE SET
+        name        = COALESCE(chat.name, excluded.name),
+        pinned      = max(chat.pinned, excluded.pinned),
+        pinned_here = max(chat.pinned_here, excluded.pinned_here),
+        muted_until = COALESCE(chat.muted_until, excluded.muted_until),
+        unread      = chat.unread + excluded.unread";
+
+/// People whose address hides the phone number and whose number is not known yet:
+/// the chats first, then who wrote in groups.
+const HIDDEN_NUMBERS: &str = "
+    SELECT jid FROM (
+        SELECT jid FROM chat WHERE jid LIKE '%@lid'
+        UNION
+        SELECT DISTINCT sender FROM message WHERE from_me = 0 AND sender LIKE '%@lid'
+    ) AS who
+    WHERE NOT EXISTS (SELECT 1 FROM contact AS k WHERE k.jid = who.jid AND k.phone IS NOT NULL)
+    LIMIT :limit";
+
+const PAGE: &str = "
+    SELECT m.seq, m.id, m.sender, COALESCE(k.name, p.name, m.sender_name, k.push_name, p.push_name),
+           m.from_me, m.ts, m.kind, m.status, m.body,
+           d.mime, d.file_name, d.size, d.width, d.height, d.duration, d.animated, d.waveform, m.edited, m.quote,
+           (SELECT group_concat(r.emoji || char(31) || (r.sender = ''), char(30)) FROM reaction AS r WHERE r.seq = m.seq)
+    FROM message AS m
+        LEFT JOIN media AS d ON d.seq = m.seq
+        LEFT JOIN contact AS k ON k.jid = m.sender AND m.from_me = 0
+        LEFT JOIN contact AS p ON p.jid = k.phone || '@s.whatsapp.net'
+    WHERE m.chat = :chat AND (m.ts, m.seq) < (:ts, :seq)
+    ORDER BY m.ts DESC, m.seq DESC
+    LIMIT :limit";
+
+/// What people posted for a day, since `:since`, oldest first. What was taken back is left out.
+const STORIES: &str = "
+    SELECT m.seq, m.id, m.sender, COALESCE(k.name, p.name, m.sender_name, k.push_name, p.push_name),
+           m.from_me, m.ts, m.kind, m.status, m.body,
+           d.mime, d.file_name, d.size, d.width, d.height, d.duration, d.animated, d.waveform, m.edited, m.quote,
+           NULL
+    FROM message AS m
+        LEFT JOIN media AS d ON d.seq = m.seq
+        LEFT JOIN contact AS k ON k.jid = m.sender AND m.from_me = 0
+        LEFT JOIN contact AS p ON p.jid = k.phone || '@s.whatsapp.net'
+    WHERE m.chat = 'status@broadcast' AND m.ts >= :since AND m.kind NOT IN (10, 11, 255)
+    ORDER BY m.ts, m.seq
+    LIMIT :limit";
+
+/// Who a person is, with what is known under the address that hides their number too.
+const CONTACT: &str = "
+    SELECT COALESCE(k.name, p.name), COALESCE(k.push_name, p.push_name), k.phone
+    FROM contact AS k LEFT JOIN contact AS p ON p.jid = k.phone || '@s.whatsapp.net'
+    WHERE k.jid = ?1";
+
+const GET_MESSAGE: &str = "
+    SELECT m.seq, m.id, m.sender, COALESCE(k.name, p.name, m.sender_name, k.push_name, p.push_name),
+           m.from_me, m.ts, m.kind, m.status, m.body,
+           d.mime, d.file_name, d.size, d.width, d.height, d.duration, d.animated, d.waveform, m.edited, m.quote,
+           (SELECT group_concat(e.emoji || char(31) || (e.sender = ''), char(30)) FROM reaction AS e WHERE e.seq = m.seq), r.data
+    FROM message AS m
+        LEFT JOIN media AS d ON d.seq = m.seq
+        LEFT JOIN message_raw AS r ON r.seq = m.seq
+        LEFT JOIN contact AS k ON k.jid = m.sender AND m.from_me = 0
+        LEFT JOIN contact AS p ON p.jid = k.phone || '@s.whatsapp.net'
+    WHERE m.chat = :chat AND m.id = :id";
+
+/// Attachments we are sending that the server has not taken yet: the media half
+/// of the outbox. `outbox` is the prepared file; a row without one is not
+/// sendable and is left alone.
+const PENDING_MEDIA: &str = "
+    SELECT m.chat, m.id, m.ts, m.kind, m.body,
+           d.mime, d.file_name, d.size, d.width, d.height, d.duration, d.animated, d.waveform, d.outbox, d.thumb, m.seq
+    FROM message AS m JOIN media AS d ON d.seq = m.seq
+    WHERE m.from_me = 1 AND m.status = 0 AND d.outbox IS NOT NULL
+    ORDER BY m.ts, m.seq
+    LIMIT :limit";
+
+/// What was written, and the names of the files. A message found by both is shown once, by its text.
+const SEARCH: &str = "
+    SELECT seq, chat, ts, from_me, excerpt FROM (
+        SELECT m.seq AS seq, m.chat AS chat, m.ts AS ts, m.from_me AS from_me,
+               snippet(message_fts, 0, '[', ']', '…', 12) AS excerpt
+        FROM message_fts
+        JOIN message AS m ON m.seq = message_fts.rowid
+        WHERE message_fts MATCH :query AND (:chat IS NULL OR m.chat = :chat) AND m.chat != 'status@broadcast'
+        UNION ALL
+        SELECT m.seq, m.chat, m.ts, m.from_me, snippet(file_fts, 0, '[', ']', '…', 12)
+        FROM file_fts
+        JOIN message AS m ON m.seq = file_fts.rowid
+        WHERE file_fts MATCH :query AND (:chat IS NULL OR m.chat = :chat)
+          AND m.seq NOT IN (SELECT rowid FROM message_fts WHERE message_fts MATCH :query)
+    )
+    ORDER BY ts DESC, seq DESC
+    LIMIT :limit";
+
+const UNREAD: &str = "
+    SELECT count(*), COALESCE(sum(unread), 0) FROM chat
+    WHERE unread > 0 AND archived = 0 AND (muted_until IS NULL OR muted_until <= :now)
+      AND jid != 'status@broadcast'";
+
+const PENDING: &str = "
+    SELECT chat, id, body, ts, seq, quote FROM message
+    WHERE from_me = 1 AND status = 0 AND kind = 0 AND body IS NOT NULL
+    ORDER BY ts, seq
+    LIMIT :limit";
+
+/// The newest incoming messages of a chat, as many as the chat has unread.
+const UNREAD_TARGETS: &str = "
+    SELECT id, sender FROM message
+    WHERE chat = :chat AND from_me = 0
+    ORDER BY ts DESC, seq DESC
+    LIMIT min(COALESCE((SELECT unread FROM chat WHERE jid = :chat), 0), :cap)";
+
+// ---------------------------------------------------------------------------
+
+/// What [`Archive::ingest`] changed.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct IngestOutcome {
+    /// Positions, in the batch that was passed in, of the messages that were
+    /// not archived yet. Duplicates are skipped silently.
+    pub new_indices: Vec<usize>,
+    /// How many of them counted as unread.
+    pub unread_added: u32,
+    /// Chats whose list entry changed.
+    pub chats: Vec<Jid>,
+}
+
+/// A text we wrote that the server has not confirmed yet.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PendingText {
+    pub chat: Jid,
+    pub id: MessageId,
+    pub text: String,
+    pub timestamp: Timestamp,
+    /// Where it sits in the archive: breaks ties between two messages written in
+    /// the same millisecond, text or attachment alike.
+    pub seq: i64,
+    /// The message it answers.
+    pub quote: Option<Quote>,
+}
+
+impl fmt::Debug for PendingText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingText").field("id", &self.id).finish_non_exhaustive()
+    }
+}
+
+/// An attachment we wrote that the server has not confirmed yet.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PendingMedia {
+    pub chat: Jid,
+    pub id: MessageId,
+    pub timestamp: Timestamp,
+    /// See [`PendingText::seq`].
+    pub seq: i64,
+    pub media: OutgoingMedia,
+}
+
+impl fmt::Debug for PendingMedia {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingMedia").field("id", &self.id).field("kind", &self.media.kind).finish_non_exhaustive()
+    }
+}
+
+/// How much of each sort of attachment a chat holds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MediaCounts {
+    /// Pictures and videos.
+    pub pictures: u32,
+    /// Sounds and voice notes.
+    pub sounds: u32,
+    pub documents: u32,
+}
+
+/// The attachments of a chat, by what they are for somebody looking through them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaShelf {
+    /// Pictures and videos.
+    Pictures,
+    /// Sounds and voice notes.
+    Sounds,
+    Documents,
+}
+
+/// What went with a chat that was deleted.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct DeletedChat {
+    pub messages: usize,
+    /// The messages that had an attachment: files of theirs may be lying about.
+    pub with_files: Vec<MessageId>,
+    /// Files of attachments that were waiting to go out, or failed to.
+    pub outbox: Vec<PathBuf>,
+}
+
+/// Sizes, for the diagnostics screen and the memory budget tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArchiveStats {
+    pub messages: u64,
+    pub chats: u64,
+    pub file_bytes: u64,
+    pub wal_bytes: u64,
+}
+
+/// The encrypted archive of one account. See the crate docs.
+pub struct Archive {
+    path: PathBuf,
+    writer: Mutex<Connection>,
+    reader: Mutex<Connection>,
+}
+
+impl fmt::Debug for Archive {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Archive").field("path", &self.path).finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Access {
+    ReadWrite,
+    ReadOnly,
+}
+
+impl Archive {
+    /// Opens the archive at `path`, creating and encrypting it if it does not
+    /// exist. A wrong key is [`StoreError::BadKey`]; nothing is modified.
+    pub fn open(path: &Path, key: &SecretKey) -> Result<Self, StoreError> {
+        let mut writer = connect(path, key, Access::ReadWrite)?;
+        schema::migrate(&writer)?;
+        {
+            // What an older version left apart.
+            let tx = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            join_split_chats(&tx)?;
+            tx.commit()?;
+        }
+        restrict_permissions(path);
+        let reader = connect(path, key, Access::ReadOnly)?;
+        Ok(Self { path: path.to_path_buf(), writer: Mutex::new(writer), reader: Mutex::new(reader) })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    // -- writing -----------------------------------------------------------
+
+    /// Stores a batch of messages in one transaction.
+    ///
+    /// Messages already present (same chat and id) are skipped. Each chat's list
+    /// entry is updated once for the whole batch. Messages from others count as
+    /// unread unless the batch is [`Origin::History`], which only fills the
+    /// archive: the phone reports unread counts for old chats itself.
+    pub fn ingest(&self, origin: Origin, batch: &[Message]) -> Result<IngestOutcome, StoreError> {
+        self.ingest_batch(origin, batch, None)
+    }
+
+    /// Stores an attachment the user is sending, together with the prepared file
+    /// it will be uploaded from. Message and file path go in one transaction, so
+    /// a crash cannot leave a message that has no file to send.
+    ///
+    /// The message must be pending and carry its [`MediaInfo`]; the archive keeps
+    /// the preview picture inside it apart from the message row.
+    pub fn queue_media(&self, message: &Message, file: &Path) -> Result<IngestOutcome, StoreError> {
+        self.ingest_batch(Origin::Live, std::slice::from_ref(message), Some(file))
+    }
+
+    fn ingest_batch(
+        &self,
+        origin: Origin,
+        batch: &[Message],
+        outbox: Option<&Path>,
+    ) -> Result<IngestOutcome, StoreError> {
+        let mut outcome = IngestOutcome::default();
+        if batch.is_empty() {
+            return Ok(outcome);
+        }
+
+        let mut conn = self.write();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut deltas: HashMap<&Jid, ChatDelta<'_>> = HashMap::new();
+        let mut push_names: HashMap<&str, &str> = HashMap::new();
+        {
+            let mut insert = tx.prepare_cached(INSERT_MESSAGE)?;
+            let mut insert_raw = tx.prepare_cached(INSERT_RAW)?;
+            let mut insert_media = tx.prepare_cached(INSERT_MEDIA)?;
+            for (index, message) in batch.iter().enumerate() {
+                let inserted = insert.execute(named_params! {
+                    ":chat": message.chat.as_str(),
+                    ":id": message.id.as_str(),
+                    ":sender": message.sender.as_str(),
+                    ":sender_name": message.sender_name,
+                    ":from_me": message.from_me,
+                    ":ts": message.timestamp.as_millis(),
+                    ":kind": message.kind.code(),
+                    ":status": message.status.code(),
+                    ":body": message.text,
+                    ":edited": message.edited,
+                    ":quote": message.quote.as_ref().map(quote_column),
+                })?;
+                if inserted == 0 {
+                    continue;
+                }
+                let seq = tx.last_insert_rowid();
+                if let Some(raw) = &message.raw {
+                    insert_raw.execute((seq, raw))?;
+                }
+                if let Some(media) = &message.media {
+                    insert_media.execute(rusqlite::params![
+                        seq,
+                        media.mime,
+                        media.file_name,
+                        i64::try_from(media.size).unwrap_or(i64::MAX),
+                        media.width,
+                        media.height,
+                        media.duration_ms,
+                        media.animated,
+                        media.waveform,
+                        outbox.map(|path| path.to_string_lossy().into_owned()),
+                        media.thumbnail,
+                    ])?;
+                }
+                outcome.new_indices.push(index);
+
+                let delta =
+                    deltas.entry(&message.chat).or_insert(ChatDelta { newest: message, unread: 0, name_hint: None });
+                if message.timestamp >= delta.newest.timestamp {
+                    delta.newest = message;
+                }
+                // What people post for a day is not a conversation: nothing in it is unread mail.
+                let status = message.chat.is_status();
+                if !message.from_me && origin != Origin::History && !status {
+                    delta.unread += 1;
+                    outcome.unread_added += 1;
+                }
+                // A person's own "push name" is a fine title for a chat we know
+                // nothing else about. Groups are named by their subject instead.
+                if delta.name_hint.is_none() && !message.from_me && !message.chat.is_group() && !status {
+                    delta.name_hint = message.sender_name.as_deref();
+                }
+                if !message.from_me
+                    && message.sender.is_person()
+                    && let Some(name) = message.sender_name.as_deref()
+                {
+                    push_names.insert(message.sender.as_str(), name);
+                }
+            }
+        }
+        {
+            let mut learn = tx.prepare_cached(LEARN_CONTACT)?;
+            for (jid, name) in &push_names {
+                learn.execute(
+                    named_params! { ":jid": jid, ":name": None::<&str>, ":push_name": name, ":phone": None::<&str> },
+                )?;
+            }
+        }
+        {
+            let mut upsert = tx.prepare_cached(UPSERT_CHAT_FROM_MESSAGES)?;
+            for (jid, delta) in &deltas {
+                let newest = delta.newest;
+                upsert.execute(named_params! {
+                    ":jid": jid.as_str(),
+                    ":name": delta.name_hint,
+                    ":is_group": jid.is_group(),
+                    ":ts": newest.timestamp.as_millis(),
+                    ":kind": newest.kind.code(),
+                    ":text": newest.text.as_deref().map(excerpt),
+                    ":from_me": newest.from_me,
+                    ":unread": delta.unread,
+                })?;
+                outcome.chats.push((*jid).clone());
+            }
+        }
+        tx.commit()?;
+        Ok(outcome)
+    }
+
+    /// Applies partial chat updates (names, pins, mutes, unread counts) in one
+    /// transaction. Chats that do not exist yet are created.
+    pub fn upsert_chats(&self, metas: &[ChatMeta]) -> Result<(), StoreError> {
+        if metas.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.write();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        {
+            let mut upsert = tx.prepare_cached(UPSERT_CHAT_META)?;
+            for meta in metas {
+                upsert.execute(named_params! {
+                    ":jid": meta.jid.as_str(),
+                    ":name": meta.name,
+                    ":is_group": meta.jid.is_group(),
+                    ":pinned": meta.pinned,
+                    ":archived": meta.archived,
+                    ":mute_set": meta.muted_until.is_some(),
+                    ":muted": meta.muted_until.flatten().map(Timestamp::as_millis),
+                    ":unread": meta.unread,
+                })?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Moves an outgoing message forward (sent, delivered, read…). Returns
+    /// whether anything changed; a status that would go backwards is ignored.
+    pub fn set_status(&self, chat: &Jid, id: &MessageId, status: DeliveryStatus) -> Result<bool, StoreError> {
+        Ok(self.set_statuses(chat, std::slice::from_ref(id), status)? > 0)
+    }
+
+    /// [`Archive::set_status`] for many messages of one chat in a single
+    /// transaction (a read receipt names a whole run of messages). Returns how
+    /// many changed.
+    pub fn set_statuses(&self, chat: &Jid, ids: &[MessageId], status: DeliveryStatus) -> Result<usize, StoreError> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.write();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut changed = 0;
+        {
+            let mut update = tx.prepare_cached(SET_STATUS)?;
+            for id in ids {
+                changed += update.execute(named_params! {
+                    ":chat": chat.as_str(),
+                    ":id": id.as_str(),
+                    ":status": status.code(),
+                    ":failed": DeliveryStatus::Failed.code(),
+                    ":pending": DeliveryStatus::Pending.code(),
+                })?;
+            }
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    /// Stores a small fact about the account, such as its profile.
+    pub fn set_meta(&self, key: &str, value: &str) -> Result<(), StoreError> {
+        let conn = self.write();
+        conn.prepare_cached(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        )?
+        .execute([key, value])?;
+        Ok(())
+    }
+
+    /// Zeroes a chat's unread count. Returns whether it was not zero already.
+    pub fn mark_read(&self, chat: &Jid) -> Result<bool, StoreError> {
+        let conn = self.write();
+        let changed = conn
+            .prepare_cached("UPDATE chat SET unread = 0 WHERE jid = ?1 AND unread <> 0")?
+            .execute([chat.as_str()])?;
+        Ok(changed > 0)
+    }
+
+    /// Flushes the write-ahead log into the main file and lets SQLite refresh
+    /// its statistics. Call it on a clean shutdown; skipping it is safe too.
+    pub fn checkpoint(&self) -> Result<(), StoreError> {
+        let conn = self.write();
+        conn.execute_batch("PRAGMA optimize;")?;
+        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        Ok(())
+    }
+
+    /// [`Archive::checkpoint`], then closes the files.
+    pub fn close(self) -> Result<(), StoreError> {
+        self.checkpoint()
+    }
+
+    // -- reading -----------------------------------------------------------
+
+    pub fn meta(&self, key: &str) -> Result<Option<String>, StoreError> {
+        let conn = self.read();
+        let value = conn
+            .prepare_cached("SELECT value FROM meta WHERE key = ?1")?
+            .query_row([key], |row| row.get(0))
+            .optional()?;
+        Ok(value)
+    }
+
+    /// The texts still waiting to be sent, oldest first. This is the outbox:
+    /// it survives a crash because it is nothing but the archive.
+    pub fn pending_outgoing(&self, limit: usize) -> Result<Vec<PendingText>, StoreError> {
+        let conn = self.read();
+        let mut stmt = conn.prepare_cached(PENDING)?;
+        let rows = stmt.query_map(named_params! { ":limit": limit.clamp(1, MAX_PAGE) as i64 }, |row| {
+            Ok(PendingText {
+                chat: Jid::from(row.get::<_, String>(0)?),
+                id: MessageId::from(row.get::<_, String>(1)?),
+                text: row.get(2)?,
+                timestamp: Timestamp::from_millis(row.get(3)?),
+                seq: row.get(4)?,
+                quote: row.get::<_, Option<String>>(5)?.as_deref().and_then(quote_from),
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The attachments still waiting to be sent, oldest first: the other half of
+    /// the outbox. Their files are in the account's outbox folder.
+    pub fn pending_media(&self, limit: usize) -> Result<Vec<PendingMedia>, StoreError> {
+        let conn = self.read();
+        let mut stmt = conn.prepare_cached(PENDING_MEDIA)?;
+        let rows = stmt.query_map(named_params! { ":limit": limit.clamp(1, MAX_PAGE) as i64 }, |row| {
+            let info = MediaInfo {
+                mime: row.get(5)?,
+                file_name: row.get(6)?,
+                size: u64::try_from(row.get::<_, i64>(7)?).unwrap_or(0),
+                width: row.get(8)?,
+                height: row.get(9)?,
+                duration_ms: row.get(10)?,
+                animated: row.get(11)?,
+                waveform: row.get(12)?,
+                thumbnail: row.get(14)?,
+            };
+            Ok(PendingMedia {
+                chat: Jid::from(row.get::<_, String>(0)?),
+                id: MessageId::from(row.get::<_, String>(1)?),
+                timestamp: Timestamp::from_millis(row.get(2)?),
+                seq: row.get(15)?,
+                media: OutgoingMedia {
+                    kind: MessageKind::from_code(row.get(3)?),
+                    caption: row.get(4)?,
+                    info,
+                    path: PathBuf::from(row.get::<_, String>(13)?),
+                },
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The small preview picture of a message's attachment (JPEG or PNG), by the
+    /// `seq` of the stored message. Pages of history leave it out; ask for it
+    /// when the bubble is on screen.
+    pub fn thumbnail(&self, seq: i64) -> Result<Option<Vec<u8>>, StoreError> {
+        let conn = self.read();
+        let thumb = conn
+            .prepare_cached("SELECT thumb FROM media WHERE seq = ?1")?
+            .query_row([seq], |row| row.get::<_, Option<Vec<u8>>>(0))
+            .optional()?;
+        Ok(thumb.flatten())
+    }
+
+    /// The server took the message: forgets its outbox file and returns the path
+    /// so the caller can delete it. `None` when there was none.
+    pub fn finish_outbox(&self, chat: &Jid, id: &MessageId) -> Result<Option<PathBuf>, StoreError> {
+        let mut conn = self.write();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let found: Option<(i64, Option<String>)> = tx
+            .prepare_cached(
+                "SELECT d.seq, d.outbox FROM media AS d JOIN message AS m ON m.seq = d.seq
+                 WHERE m.chat = ?1 AND m.id = ?2",
+            )?
+            .query_row([chat.as_str(), id.as_str()], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?;
+        let path = match found {
+            Some((seq, Some(path))) => {
+                tx.prepare_cached("UPDATE media SET outbox = NULL WHERE seq = ?1")?.execute([seq])?;
+                Some(PathBuf::from(path))
+            }
+            _ => None,
+        };
+        tx.commit()?;
+        Ok(path)
+    }
+
+    /// Puts a message that failed to send back in the outbox, as if it had been written at
+    /// `now`: it goes to the end of its chat and is sent with the next flush. A text can always
+    /// be tried again; an attachment only while its prepared file is still kept. Returns
+    /// whether the message is waiting again.
+    pub fn retry_failed(&self, chat: &Jid, id: &MessageId, now: Timestamp) -> Result<bool, StoreError> {
+        let mut conn = self.write();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = tx
+            .prepare_cached(
+                "UPDATE message SET status = :pending, ts = max(ts, :now)
+                 WHERE chat = :chat AND id = :id AND from_me = 1 AND status = :failed
+                   AND ((kind = 0 AND body IS NOT NULL)
+                     OR EXISTS (SELECT 1 FROM media AS d WHERE d.seq = message.seq AND d.outbox IS NOT NULL))",
+            )?
+            .execute(named_params! {
+                ":chat": chat.as_str(),
+                ":id": id.as_str(),
+                ":now": now.as_millis(),
+                ":pending": DeliveryStatus::Pending.code(),
+                ":failed": DeliveryStatus::Failed.code(),
+            })?;
+        if changed > 0 {
+            summarize_chat(&tx, chat)?;
+        }
+        tx.commit()?;
+        Ok(changed > 0)
+    }
+
+    /// Throws away a message that failed to send: it leaves the chat for good. `None` when
+    /// there is no such message (one that is waiting or was sent is not thrown away);
+    /// otherwise its prepared file, if it had one, for the caller to delete.
+    pub fn discard_failed(&self, chat: &Jid, id: &MessageId) -> Result<Option<Option<PathBuf>>, StoreError> {
+        let mut conn = self.write();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let found: Option<(i64, Option<String>)> = tx
+            .prepare_cached(
+                "SELECT m.seq, d.outbox FROM message AS m LEFT JOIN media AS d ON d.seq = m.seq
+                 WHERE m.chat = ?1 AND m.id = ?2 AND m.from_me = 1 AND m.status = ?3",
+            )?
+            .query_row(rusqlite::params![chat.as_str(), id.as_str(), DeliveryStatus::Failed.code()], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .optional()?;
+        let Some((seq, file)) = found else {
+            return Ok(None);
+        };
+        // Its attachment, its raw record and its place in the search index go with it.
+        tx.prepare_cached("DELETE FROM message WHERE seq = ?1")?.execute([seq])?;
+        summarize_chat(&tx, chat)?;
+        tx.commit()?;
+        Ok(Some(file.map(PathBuf::from)))
+    }
+
+    /// Gives a message's attachment the small picture it arrived without (a sticker comes
+    /// with none: its picture is made from the file, once that was brought). A message that
+    /// already has one keeps it. Returns the message's `seq` when the picture was stored.
+    pub fn set_thumbnail(&self, chat: &Jid, id: &MessageId, thumb: &[u8]) -> Result<Option<i64>, StoreError> {
+        self.store_thumbnail(chat, id, thumb, false)
+    }
+
+    /// As [`Archive::set_thumbnail`], taking the place of the small picture the message has:
+    /// the one a photo arrives with is a few dozen pixels, and a better one is made from its
+    /// file once that was brought.
+    pub fn replace_thumbnail(&self, chat: &Jid, id: &MessageId, thumb: &[u8]) -> Result<Option<i64>, StoreError> {
+        self.store_thumbnail(chat, id, thumb, true)
+    }
+
+    fn store_thumbnail(
+        &self,
+        chat: &Jid,
+        id: &MessageId,
+        thumb: &[u8],
+        replace: bool,
+    ) -> Result<Option<i64>, StoreError> {
+        let conn = self.write();
+        let seq: Option<i64> = conn
+            .prepare_cached("SELECT seq FROM message WHERE chat = ?1 AND id = ?2")?
+            .query_row([chat.as_str(), id.as_str()], |row| row.get(0))
+            .optional()?;
+        let Some(seq) = seq else {
+            return Ok(None);
+        };
+        let changed = conn
+            .prepare_cached("UPDATE media SET thumb = ?2 WHERE seq = ?1 AND (?3 OR thumb IS NULL)")?
+            .execute((seq, thumb, replace))?;
+        Ok((changed > 0).then_some(seq))
+    }
+
+    /// Applies what the author of a message did to it afterwards: a new text,
+    /// or taking it back. Returns whether anything changed.
+    ///
+    /// Only the author is obeyed: a change asked by anyone else (or for a
+    /// message this archive does not have) is ignored, so nobody can rewrite
+    /// or erase what somebody else said. A group admin deleting a member's
+    /// message is therefore not applied either.
+    ///
+    /// Taking a message back removes everything it was: its text, its place in
+    /// the search, the facts and preview of its attachment and the keys to
+    /// download it. The row stays, as a mark that something was there.
+    pub fn apply_change(&self, change: &MessageChange) -> Result<bool, StoreError> {
+        let mut conn = self.write();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let found: Option<(i64, String, bool, u8, Option<String>)> = tx
+            .prepare_cached("SELECT seq, sender, from_me, kind, body FROM message WHERE chat = ?1 AND id = ?2")?
+            .query_row([change.chat.as_str(), change.id.as_str()], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+            })
+            .optional()?;
+        let Some((seq, sender, from_me, kind, body)) = found else {
+            return Ok(false);
+        };
+        // Anybody in the chat may answer a message with an emoji.
+        if let Change::Reacted(emoji) = &change.change {
+            let who = if change.by_me { "" } else { change.by.as_str() };
+            let changed = match emoji.as_deref().filter(|emoji| !emoji.is_empty()) {
+                Some(emoji) => tx
+                    .prepare_cached(
+                        "INSERT INTO reaction (seq, sender, emoji) VALUES (?1, ?2, ?3)
+                         ON CONFLICT (seq, sender) DO UPDATE SET emoji = excluded.emoji WHERE emoji != excluded.emoji",
+                    )?
+                    .execute((seq, who, emoji))?,
+                None => {
+                    tx.prepare_cached("DELETE FROM reaction WHERE seq = ?1 AND sender = ?2")?.execute((seq, who))?
+                }
+            };
+            tx.commit()?;
+            return Ok(changed > 0);
+        }
+        let by_its_author = if from_me { change.by_me } else { !change.by_me && sender == change.by.as_str() };
+        let kind = MessageKind::from_code(kind);
+        if !by_its_author || kind == MessageKind::Revoked {
+            return Ok(false);
+        }
+        match &change.change {
+            Change::Edited(text) => {
+                // Only what has words can have other words.
+                let wordless = matches!(kind, MessageKind::System | MessageKind::Unsupported | MessageKind::Sticker);
+                if wordless || body.as_deref() == Some(text.as_str()) {
+                    return Ok(false);
+                }
+                let text = Some(text.as_str()).filter(|text| !text.is_empty());
+                tx.prepare_cached("UPDATE message SET body = ?2, edited = 1 WHERE seq = ?1")?.execute((seq, text))?;
+            }
+            Change::Reacted(_) => return Ok(false),
+            Change::Revoked => {
+                tx.prepare_cached("UPDATE message SET body = NULL, edited = 0, kind = ?2 WHERE seq = ?1")?
+                    .execute((seq, MessageKind::Revoked.code()))?;
+                tx.prepare_cached("DELETE FROM reaction WHERE seq = ?1")?.execute([seq])?;
+                tx.prepare_cached("DELETE FROM media WHERE seq = ?1")?.execute([seq])?;
+                tx.prepare_cached("DELETE FROM message_raw WHERE seq = ?1")?.execute([seq])?;
+            }
+        }
+        summarize_chat(&tx, &change.chat)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Every outbox file the archive still refers to, so that a sweep of the
+    /// outbox folder can delete the ones nobody does (a crash between preparing
+    /// a file and queueing its message leaves such leftovers).
+    pub fn outbox_files(&self) -> Result<Vec<PathBuf>, StoreError> {
+        let conn = self.read();
+        let mut stmt = conn.prepare_cached("SELECT outbox FROM media WHERE outbox IS NOT NULL")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0).map(PathBuf::from))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Lets go of the files that no longer have a reason to exist, and returns
+    /// their paths so the caller can delete them:
+    ///
+    /// * those of messages that failed to send before `before`, so that an
+    ///   attachment nobody retries does not keep its photo on disk forever;
+    /// * those of messages the server already has (a crash between "accepted"
+    ///   and the cleanup leaves such a file behind).
+    ///
+    /// A message still being sent, or one that failed recently, keeps its file.
+    pub fn expire_outbox(&self, before: Timestamp) -> Result<Vec<PathBuf>, StoreError> {
+        let mut conn = self.write();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let expired: Vec<(i64, String)> = {
+            let mut stmt = tx.prepare_cached(
+                "SELECT d.seq, d.outbox FROM media AS d JOIN message AS m ON m.seq = d.seq
+                 WHERE d.outbox IS NOT NULL
+                   AND ((m.status = ?1 AND m.ts < ?2) OR m.status NOT IN (?3, ?1))",
+            )?;
+            let rows = stmt.query_map(
+                rusqlite::params![DeliveryStatus::Failed.code(), before.as_millis(), DeliveryStatus::Pending.code()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            rows.collect::<Result<_, _>>()?
+        };
+        {
+            let mut clear = tx.prepare_cached("UPDATE media SET outbox = NULL WHERE seq = ?1")?;
+            for (seq, _) in &expired {
+                clear.execute([seq])?;
+            }
+        }
+        tx.commit()?;
+        Ok(expired.into_iter().map(|(_, path)| PathBuf::from(path)).collect())
+    }
+
+    /// Keeps the backend's own record of a message we sent (for an attachment,
+    /// the keys to download it again), as [`Message::raw`] does for one that
+    /// arrived. Returns whether the message was there.
+    pub fn set_raw(&self, chat: &Jid, id: &MessageId, data: &[u8]) -> Result<bool, StoreError> {
+        let conn = self.write();
+        let changed = conn
+            .prepare_cached(
+                "INSERT INTO message_raw (seq, data)
+                 SELECT seq, ?3 FROM message WHERE chat = ?1 AND id = ?2
+                 ON CONFLICT (seq) DO UPDATE SET data = excluded.data",
+            )?
+            .execute(rusqlite::params![chat.as_str(), id.as_str(), data])?;
+        Ok(changed > 0)
+    }
+
+    /// The incoming messages that make up a chat's unread count, newest first:
+    /// what a read receipt has to name when the user opens the chat.
+    pub fn unread_targets(&self, chat: &Jid) -> Result<Vec<ReadTarget>, StoreError> {
+        let conn = self.read();
+        let mut stmt = conn.prepare_cached(UNREAD_TARGETS)?;
+        let rows = stmt.query_map(named_params! { ":chat": chat.as_str(), ":cap": MAX_PAGE as i64 }, |row| {
+            Ok(ReadTarget {
+                id: MessageId::from(row.get::<_, String>(0)?),
+                sender: Jid::from(row.get::<_, String>(1)?),
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Stores what became known about people. Says how many of them it was news for.
+    pub fn learn_contacts(&self, contacts: &[ContactInfo]) -> Result<usize, StoreError> {
+        if contacts.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.write();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut news = 0;
+        {
+            let mut learn = tx.prepare_cached(LEARN_CONTACT)?;
+            for contact in contacts.iter().filter(|contact| !contact.says_nothing()) {
+                news += learn.execute(named_params! {
+                    ":jid": contact.jid.as_str(),
+                    ":name": contact.name,
+                    ":push_name": contact.push_name,
+                    ":phone": contact.phone,
+                })?;
+            }
+        }
+        if news > 0 {
+            join_split_chats(&tx)?;
+        }
+        tx.commit()?;
+        Ok(news)
+    }
+
+    /// Every address that hides a phone number that is known, with the address of that
+    /// number: where a chat of the first is kept.
+    pub fn homes(&self) -> Result<Vec<(Jid, Jid)>, StoreError> {
+        let conn = self.read();
+        let mut stmt = conn.prepare_cached(
+            "SELECT jid, phone FROM contact WHERE jid LIKE '%@lid' AND phone IS NOT NULL AND phone <> ''",
+        )?;
+        let rows =
+            stmt.query_map([], |row| Ok((Jid::from(row.get::<_, String>(0)?), home_of(&row.get::<_, String>(1)?))))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// People whose address hides their phone number, and whose number is not known.
+    pub fn hidden_numbers(&self, limit: usize) -> Result<Vec<Jid>, StoreError> {
+        let conn = self.read();
+        let mut stmt = conn.prepare_cached(HIDDEN_NUMBERS)?;
+        let rows = stmt.query_map(named_params! { ":limit": limit.clamp(1, MAX_CHATS) as i64 }, |row| {
+            Ok(Jid::from(row.get::<_, String>(0)?))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Whether anybody's name came from the phone's address book.
+    pub fn knows_the_address_book(&self) -> Result<bool, StoreError> {
+        let conn = self.read();
+        Ok(conn.query_row("SELECT EXISTS (SELECT 1 FROM contact WHERE name IS NOT NULL)", [], |row| row.get(0))?)
+    }
+
+    /// A person's or a group's small picture, with when it was last looked up. The
+    /// outer `None` means it never was; the inner one that there is no picture.
+    pub fn avatar(&self, jid: &Jid) -> Result<Option<KeptAvatar>, StoreError> {
+        let conn = self.read();
+        let found = conn
+            .prepare_cached("SELECT picture, checked FROM avatar WHERE jid = ?1")?
+            .query_row([jid.as_str()], |row| Ok((row.get(0)?, Timestamp::from_millis(row.get(1)?))))
+            .optional()?;
+        Ok(found)
+    }
+
+    /// Keeps the picture that was found, or the fact that there is none.
+    pub fn set_avatar(&self, jid: &Jid, picture: Option<&[u8]>, checked: Timestamp) -> Result<(), StoreError> {
+        self.write()
+            .prepare_cached(
+                "INSERT INTO avatar (jid, picture, checked) VALUES (?1, ?2, ?3)
+                 ON CONFLICT (jid) DO UPDATE SET picture = excluded.picture, checked = excluded.checked",
+            )?
+            .execute(rusqlite::params![jid.as_str(), picture, checked.as_millis()])?;
+        Ok(())
+    }
+
+    /// Makes a picture due for another look, because it changed.
+    pub fn stale_avatar(&self, jid: &Jid) -> Result<(), StoreError> {
+        self.write().prepare_cached("UPDATE avatar SET checked = 0 WHERE jid = ?1")?.execute([jid.as_str()])?;
+        Ok(())
+    }
+
+    /// What people posted since `since`, oldest first (see [`Jid::is_status`]).
+    pub fn stories(&self, since: Timestamp) -> Result<Vec<StoredMessage>, StoreError> {
+        let chat = Jid::new(Jid::STATUS);
+        let conn = self.read();
+        let mut stmt = conn.prepare_cached(STORIES)?;
+        let rows = stmt.query_map(named_params! { ":since": since.as_millis(), ":limit": MAX_PAGE as i64 }, |row| {
+            message_from_row(row, &chat)
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Forgets what people posted before `before`: a status lasts a day. Returns how many went.
+    pub fn expire_stories(&self, before: Timestamp) -> Result<usize, StoreError> {
+        let conn = self.write();
+        let gone = conn
+            .prepare_cached("DELETE FROM message WHERE chat = 'status@broadcast' AND ts < ?1")?
+            .execute([before.as_millis()])?;
+        Ok(gone)
+    }
+
+    /// Everybody saved in the phone's address book, under every address they are
+    /// known by here.
+    pub fn address_book(&self) -> Result<Vec<ContactInfo>, StoreError> {
+        let conn = self.read();
+        let mut statement = conn.prepare_cached(
+            "SELECT jid, name, push_name, phone FROM contact
+             WHERE name IS NOT NULL AND (jid LIKE '%@s.whatsapp.net' OR jid LIKE '%@lid')
+             ORDER BY jid",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok(ContactInfo {
+                jid: Jid::from(row.get::<_, String>(0)?),
+                name: row.get(1)?,
+                push_name: row.get(2)?,
+                phone: row.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// What is known of a person: the name in the address book, the name they gave
+    /// themselves, and the phone number when their address hides it.
+    pub fn contact(&self, jid: &Jid) -> Result<Option<ContactInfo>, StoreError> {
+        let conn = self.read();
+        let found = conn
+            .prepare_cached(CONTACT)?
+            .query_row([jid.as_str()], |row| {
+                Ok(ContactInfo { jid: jid.clone(), name: row.get(0)?, push_name: row.get(1)?, phone: row.get(2)? })
+            })
+            .optional()?;
+        Ok(found)
+    }
+
+    /// Pins a chat in this app only, or lets it go: as many as the user likes, and the
+    /// account's other devices do not hear of it. Returns whether the chat is pinned on
+    /// the phone too, which is for WhatsApp to undo.
+    pub fn pin_here(&self, chat: &Jid, pinned: bool) -> Result<bool, StoreError> {
+        let conn = self.write();
+        conn.prepare_cached("UPDATE chat SET pinned_here = ?2 WHERE jid = ?1")?.execute((chat.as_str(), pinned))?;
+        let on_phone = conn
+            .prepare_cached("SELECT pinned FROM chat WHERE jid = ?1")?
+            .query_row([chat.as_str()], |row| row.get::<_, bool>(0))
+            .optional()?;
+        Ok(on_phone.unwrap_or(false))
+    }
+
+    /// How many pictures and videos, sounds and documents a chat holds.
+    pub fn media_counts(&self, chat: &Jid) -> Result<MediaCounts, StoreError> {
+        let conn = self.read();
+        let counts = conn
+            .prepare_cached(
+                "SELECT COALESCE(SUM(m.kind IN (1, 2)), 0), COALESCE(SUM(m.kind IN (3, 4)), 0),
+                        COALESCE(SUM(m.kind = 5), 0)
+                 FROM message AS m WHERE m.chat = ?1",
+            )?
+            .query_row([chat.as_str()], |row| {
+                Ok(MediaCounts { pictures: row.get(0)?, sounds: row.get(1)?, documents: row.get(2)? })
+            })?;
+        Ok(counts)
+    }
+
+    /// The attachments of one kind a chat holds, newest first, a page at a time: the same
+    /// rows [`Archive::page`] gives, without the messages in between.
+    pub fn media_of(
+        &self,
+        chat: &Jid,
+        shelf: MediaShelf,
+        before: Option<Cursor>,
+        limit: usize,
+    ) -> Result<MessagePage, StoreError> {
+        let limit = limit.clamp(1, MAX_PAGE);
+        let (ts, seq) = before.map_or((i64::MAX, i64::MAX), |c| (c.timestamp.as_millis(), c.seq));
+        let kinds = match shelf {
+            MediaShelf::Pictures => "1, 2",
+            MediaShelf::Sounds => "3, 4",
+            MediaShelf::Documents => "5",
+        };
+        let query = PAGE.replace("WHERE m.chat = :chat", &format!("WHERE m.chat = :chat AND m.kind IN ({kinds})"));
+        let conn = self.read();
+        let mut stmt = conn.prepare_cached(&query)?;
+        let rows = stmt.query_map(
+            named_params! { ":chat": chat.as_str(), ":ts": ts, ":seq": seq, ":limit": (limit + 1) as i64 },
+            |row| message_from_row(row, chat),
+        )?;
+        let mut messages = rows.collect::<Result<Vec<_>, _>>()?;
+        let older = if messages.len() > limit {
+            messages.truncate(limit);
+            messages.last().map(|last| Cursor { timestamp: last.message.timestamp, seq: last.seq })
+        } else {
+            None
+        };
+        Ok(MessagePage { messages, older })
+    }
+
+    /// Deletes a chat and all that is kept of it: its messages, their small pictures,
+    /// what they were made of, the answers to them and their place in the search. `None`
+    /// when there is no such chat. The files are for the caller to remove.
+    pub fn delete_chat(&self, chat: &Jid) -> Result<Option<DeletedChat>, StoreError> {
+        let mut conn = self.write();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut gone = DeletedChat::default();
+        {
+            let mut stmt = tx.prepare_cached(
+                "SELECT m.id, d.outbox FROM message AS m JOIN media AS d ON d.seq = m.seq WHERE m.chat = ?1",
+            )?;
+            let rows = stmt.query_map([chat.as_str()], |row| {
+                Ok((MessageId::from(row.get::<_, String>(0)?), row.get::<_, Option<String>>(1)?))
+            })?;
+            for row in rows {
+                let (id, outbox) = row?;
+                gone.with_files.push(id);
+                gone.outbox.extend(outbox.map(PathBuf::from));
+            }
+        }
+        gone.messages = tx.prepare_cached("DELETE FROM message WHERE chat = ?1")?.execute([chat.as_str()])?;
+        let chats = tx.prepare_cached("DELETE FROM chat WHERE jid = ?1")?.execute([chat.as_str()])?;
+        tx.commit()?;
+        Ok((chats > 0 || gone.messages > 0).then_some(gone))
+    }
+
+    /// Makes sure there is a chat with `jid`, for a conversation the user starts. One that
+    /// exists is left as it is. Returns whether it was created.
+    pub fn ensure_chat(&self, jid: &Jid, now: Timestamp) -> Result<bool, StoreError> {
+        let conn = self.write();
+        let made = conn
+            .prepare_cached(
+                "INSERT INTO chat (jid, is_group, last_ts) VALUES (?1, ?2, ?3) ON CONFLICT (jid) DO NOTHING",
+            )?
+            .execute(rusqlite::params![jid.as_str(), jid.is_group(), now.as_millis()])?;
+        Ok(made > 0)
+    }
+
+    /// The chat list, pinned first and then newest first.
+    pub fn chats(&self, filter: ChatFilter, limit: usize) -> Result<Vec<Chat>, StoreError> {
+        let conn = self.read();
+        let mut stmt = conn.prepare_cached(&format!(
+            "{CHATS} WHERE c.archived = :archived AND c.jid != 'status@broadcast'
+             ORDER BY (c.pinned OR c.pinned_here) DESC, c.last_ts DESC LIMIT :limit"
+        ))?;
+        let rows = stmt.query_map(
+            named_params! { ":archived": filter.archived, ":limit": limit.clamp(1, MAX_CHATS) as i64 },
+            chat_from_row,
+        )?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn chat(&self, jid: &Jid) -> Result<Option<Chat>, StoreError> {
+        let conn = self.read();
+        let chat = conn
+            .prepare_cached(&format!("{CHATS} WHERE c.jid = ?1"))?
+            .query_row([jid.as_str()], chat_from_row)
+            .optional()?;
+        Ok(chat)
+    }
+
+    /// One page of a chat's history, newest first. Pass the previous page's
+    /// `older` cursor as `before` to go further back. The original protobuf
+    /// is not loaded here; see [`Archive::message`].
+    pub fn page(&self, chat: &Jid, before: Option<Cursor>, limit: usize) -> Result<MessagePage, StoreError> {
+        let limit = limit.clamp(1, MAX_PAGE);
+        let (ts, seq) = before.map_or((i64::MAX, i64::MAX), |c| (c.timestamp.as_millis(), c.seq));
+        let conn = self.read();
+        let mut stmt = conn.prepare_cached(PAGE)?;
+        let rows = stmt.query_map(
+            named_params! {
+                ":chat": chat.as_str(),
+                ":ts": ts,
+                ":seq": seq,
+                // One extra row tells whether there is anything older.
+                ":limit": (limit + 1) as i64,
+            },
+            |row| message_from_row(row, chat),
+        )?;
+        let mut messages = rows.collect::<Result<Vec<_>, _>>()?;
+        let older = if messages.len() > limit {
+            messages.truncate(limit);
+            messages.last().map(|last| Cursor { timestamp: last.message.timestamp, seq: last.seq })
+        } else {
+            None
+        };
+        Ok(MessagePage { messages, older })
+    }
+
+    /// One message with its original protobuf, which is needed to download its
+    /// attachment.
+    pub fn message(&self, chat: &Jid, id: &MessageId) -> Result<Option<StoredMessage>, StoreError> {
+        let conn = self.read();
+        let found = conn
+            .prepare_cached(GET_MESSAGE)?
+            .query_row(named_params! { ":chat": chat.as_str(), ":id": id.as_str() }, |row| {
+                let mut stored = message_from_row(row, chat)?;
+                stored.message.raw = row.get(20)?;
+                Ok(stored)
+            })
+            .optional()?;
+        Ok(found)
+    }
+
+    /// Full-text search, newest hits first, optionally inside one chat. Accents
+    /// and case are ignored and the last word matches as a prefix.
+    pub fn search(&self, query: &str, chat: Option<&Jid>, limit: usize) -> Result<Vec<SearchHit>, StoreError> {
+        let Some(query) = fts_query(query) else {
+            return Ok(Vec::new());
+        };
+        let conn = self.read();
+        let mut stmt = conn.prepare_cached(SEARCH)?;
+        let rows = stmt.query_map(
+            named_params! {
+                ":query": query,
+                ":chat": chat.map(Jid::as_str),
+                ":limit": limit.clamp(1, MAX_HITS) as i64,
+            },
+            |row| {
+                Ok(SearchHit {
+                    seq: row.get(0)?,
+                    chat: Jid::from(row.get::<_, String>(1)?),
+                    timestamp: Timestamp::from_millis(row.get(2)?),
+                    from_me: row.get(3)?,
+                    snippet: row.get(4)?,
+                })
+            },
+        )?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Unread totals for the account's tab badge: archived and muted chats do
+    /// not count, as in WhatsApp itself.
+    pub fn unread(&self, now: Timestamp) -> Result<Unread, StoreError> {
+        let conn = self.read();
+        let (chats, messages): (i64, i64) = conn
+            .prepare_cached(UNREAD)?
+            .query_row(named_params! { ":now": now.as_millis() }, |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(Unread {
+            chats: u32::try_from(chats).unwrap_or(u32::MAX),
+            messages: u32::try_from(messages).unwrap_or(u32::MAX),
+        })
+    }
+
+    pub fn stats(&self) -> Result<ArchiveStats, StoreError> {
+        let conn = self.read();
+        let count = |table: &str| -> Result<u64, StoreError> {
+            let n: i64 = conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))?;
+            Ok(u64::try_from(n).unwrap_or(0))
+        };
+        let size = |path: PathBuf| fs::metadata(path).map_or(0, |meta| meta.len());
+        let mut wal = self.path.clone().into_os_string();
+        wal.push("-wal");
+        Ok(ArchiveStats {
+            messages: count("message")?,
+            chats: count("chat")?,
+            file_bytes: size(self.path.clone()),
+            wal_bytes: size(PathBuf::from(wal)),
+        })
+    }
+
+    fn write(&self) -> MutexGuard<'_, Connection> {
+        // A panic while holding the lock rolls the transaction back when it
+        // unwinds, so the connection is still consistent.
+        self.writer.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn read(&self) -> MutexGuard<'_, Connection> {
+        self.reader.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// What one batch did to one chat, before it is written.
+struct ChatDelta<'a> {
+    newest: &'a Message,
+    unread: u32,
+    name_hint: Option<&'a str>,
+}
+
+pub(crate) fn connect(path: &Path, key: &SecretKey, access: Access) -> Result<Connection, StoreError> {
+    let access_flags = match access {
+        Access::ReadWrite => OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
+        Access::ReadOnly => OpenFlags::SQLITE_OPEN_READ_ONLY,
+    };
+    let conn = Connection::open_with_flags(path, access_flags | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+    unlock(&conn, key)?;
+    conn.execute_batch(match access {
+        // The page cache is the main per-connection memory cost, so it is
+        // pinned explicitly: 1 MiB for the writer, which batches history, and
+        // 512 KiB for the reader. The window measured 4 MiB + 2 MiB per
+        // account at 7.7 MiB more in total with 3 accounts and 36,000
+        // messages, and the smaller caches were not slower.
+        Access::ReadWrite => {
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA foreign_keys = ON;
+             PRAGMA cache_size = -1024;
+             PRAGMA journal_size_limit = 4194304;"
+        }
+        Access::ReadOnly => "PRAGMA foreign_keys = ON; PRAGMA cache_size = -512;",
+    })?;
+    Ok(conn)
+}
+
+/// Gives SQLCipher the raw key and proves it is the right one.
+///
+/// `x'…'` is a raw key, so no passphrase derivation runs. That makes opening
+/// a connection cheap instead of costing a quarter of a second each time.
+pub(crate) fn unlock(conn: &Connection, key: &SecretKey) -> Result<(), StoreError> {
+    // Plain SQLite takes `PRAGMA key` and ignores it without a word, which would
+    // write everything in clear. Only SQLCipher answers `cipher_version`, so no
+    // answer means: stop before anything is written.
+    match conn.query_row("PRAGMA cipher_version", [], |row| row.get::<_, String>(0)) {
+        Ok(_) => {}
+        Err(rusqlite::Error::QueryReturnedNoRows) => return Err(StoreError::NotEncrypted),
+        Err(other) => return Err(other.into()),
+    }
+    let sql = Zeroizing::new(format!("PRAGMA key = \"x'{}'\";", key.to_hex().as_str()));
+    conn.execute_batch(&sql)?;
+    // SQLCipher only notices a wrong key when it reads the first page.
+    match conn.query_row("SELECT count(*) FROM sqlite_master", [], |row| row.get::<_, i64>(0)) {
+        Ok(_) => Ok(()),
+        Err(rusqlite::Error::SqliteFailure(error, _)) if error.code == ErrorCode::NotADatabase => {
+            Err(StoreError::BadKey)
+        }
+        Err(other) => Err(other.into()),
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn restrict_permissions(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    // Best effort: the account folder is already private to the user, and
+    // SQLite gives the -wal and -shm files the same mode as this one.
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+}
+
+#[cfg(not(unix))]
+pub(crate) fn restrict_permissions(_path: &Path) {}
+
+fn chat_from_row(row: &Row<'_>) -> rusqlite::Result<Chat> {
+    Ok(Chat {
+        jid: Jid::from(row.get::<_, String>(0)?),
+        name: row.get(1)?,
+        is_group: row.get(2)?,
+        last_timestamp: Timestamp::from_millis(row.get(3)?),
+        last_kind: MessageKind::from_code(row.get(4)?),
+        last_text: row.get(5)?,
+        last_from_me: row.get(6)?,
+        unread: row.get(7)?,
+        pinned: row.get(8)?,
+        archived: row.get(9)?,
+        muted_until: row.get::<_, Option<i64>>(10)?.map(Timestamp::from_millis),
+        phone: row.get(11)?,
+    })
+}
+
+/// Columns 9 to 16 of a message query: the attachment's facts, when it has any.
+/// The preview picture is not among them.
+fn media_from_row(row: &Row<'_>) -> rusqlite::Result<Option<MediaInfo>> {
+    let Some(mime) = row.get::<_, Option<String>>(9)? else {
+        return Ok(None);
+    };
+    Ok(Some(MediaInfo {
+        mime,
+        file_name: row.get(10)?,
+        size: u64::try_from(row.get::<_, i64>(11)?).unwrap_or(0),
+        width: row.get(12)?,
+        height: row.get(13)?,
+        duration_ms: row.get(14)?,
+        animated: row.get(15)?,
+        waveform: row.get(16)?,
+        thumbnail: None,
+    }))
+}
+
+/// A quote in the one column it is kept in: id, author, kind and words, parted by a
+/// character no address or id has. The words come last, so they may hold anything.
+fn quote_column(quote: &Quote) -> String {
+    format!("{}\u{1f}{}\u{1f}{}\u{1f}{}", quote.id.as_str(), quote.sender.as_str(), quote.kind.code(), quote.text)
+}
+
+fn quote_from(column: &str) -> Option<Quote> {
+    let mut parts = column.splitn(4, '\u{1f}');
+    let (id, sender, kind, text) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+    Some(Quote {
+        id: MessageId::new(id),
+        sender: Jid::new(sender),
+        kind: MessageKind::from_code(kind.parse().ok()?),
+        text: text.to_owned(),
+    })
+}
+
+fn message_from_row(row: &Row<'_>, chat: &Jid) -> rusqlite::Result<StoredMessage> {
+    Ok(StoredMessage {
+        seq: row.get(0)?,
+        message: Message {
+            id: MessageId::from(row.get::<_, String>(1)?),
+            chat: chat.clone(),
+            sender: Jid::from(row.get::<_, String>(2)?),
+            sender_name: row.get(3)?,
+            from_me: row.get(4)?,
+            timestamp: Timestamp::from_millis(row.get(5)?),
+            kind: MessageKind::from_code(row.get(6)?),
+            status: DeliveryStatus::from_code(row.get(7)?),
+            edited: row.get(17)?,
+            text: row.get(8)?,
+            media: media_from_row(row)?,
+            raw: None,
+            quote: row.get::<_, Option<String>>(18)?.as_deref().and_then(quote_from),
+        },
+        reactions: reactions_from(row.get::<_, Option<String>>(19)?.as_deref()),
+    })
+}
+
+/// The reactions of a message out of the one column they are read in: `emoji␟mine`
+/// for each person, with `␞` between two.
+fn reactions_from(packed: Option<&str>) -> Vec<Reaction> {
+    let mut found: Vec<Reaction> = Vec::new();
+    for one in packed.unwrap_or_default().split('\u{1e}').filter(|one| !one.is_empty()) {
+        let (emoji, mine) = one.split_once('\u{1f}').unwrap_or((one, "0"));
+        let mine = mine == "1";
+        match found.iter_mut().find(|reaction| reaction.emoji == emoji) {
+            Some(reaction) => {
+                reaction.count += 1;
+                reaction.mine |= mine;
+            }
+            None => found.push(Reaction { emoji: emoji.to_owned(), count: 1, mine }),
+        }
+    }
+    found.sort_by_key(|a| std::cmp::Reverse(a.count));
+    found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALICE: &str = "5511911112222@s.whatsapp.net";
+    const BOB: &str = "5511933334444@s.whatsapp.net";
+    const GROUP: &str = "120363000000000000@g.us";
+
+    fn key() -> SecretKey {
+        SecretKey::from_bytes([7; 32])
+    }
+
+    fn open_temp() -> (tempfile::TempDir, Archive) {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = Archive::open(&dir.path().join("archive.db"), &key()).unwrap();
+        (dir, archive)
+    }
+
+    #[test]
+    fn an_answer_keeps_what_it_answers() {
+        let (_dir, archive) = open_temp();
+        let asked = text(ALICE, "Q1", 10, false, "a reunião é que dia?");
+        let mut answer = text(ALICE, "A1", 11, true, "na terça\u{1f}de manhã");
+        answer.quote = Some(Quote::of(&asked));
+        archive.ingest(Origin::Live, &[asked.clone(), answer]).unwrap();
+        let stored = archive.message(&Jid::new(ALICE), &MessageId::new("A1")).unwrap().unwrap();
+        assert_eq!(stored.message.quote, Some(Quote::of(&asked)));
+        let page = archive.page(&Jid::new(ALICE), None, 10).unwrap();
+        assert_eq!(page.messages.iter().filter(|stored| stored.message.quote.is_some()).count(), 1);
+        assert_eq!(archive.pending_outgoing(10).unwrap()[0].quote, Some(Quote::of(&asked)));
+    }
+
+    fn text(chat: &str, id: &str, secs: i64, from_me: bool, body: &str) -> Message {
+        Message {
+            id: MessageId::new(id),
+            chat: Jid::new(chat),
+            sender: Jid::new(chat),
+            sender_name: None,
+            from_me,
+            timestamp: Timestamp::from_secs(secs),
+            kind: MessageKind::Text,
+            text: Some(body.to_owned()),
+            status: if from_me { DeliveryStatus::Pending } else { DeliveryStatus::Delivered },
+            edited: false,
+            media: None,
+            raw: None,
+            quote: None,
+        }
+    }
+
+    #[test]
+    fn the_sqlcipher_build_has_fts5() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE VIRTUAL TABLE t USING fts5 (x, tokenize = 'unicode61 remove_diacritics 2');")
+            .unwrap();
+        let version: String = conn.query_row("PRAGMA cipher_version", [], |r| r.get(0)).unwrap();
+        assert!(!version.is_empty(), "this is not SQLCipher");
+    }
+
+    #[test]
+    fn the_file_is_encrypted_and_needs_the_right_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("archive.db");
+        let secret = "um-segredo-que-nao-pode-vazar-9c1f";
+
+        let archive = Archive::open(&path, &key()).unwrap();
+        archive.ingest(Origin::Live, &[text(ALICE, "A1", 10, false, secret)]).unwrap();
+        archive.close().unwrap();
+
+        let bytes = fs::read(&path).unwrap();
+        assert!(!bytes.starts_with(b"SQLite format 3"), "header is in the clear");
+        assert!(!bytes.windows(secret.len()).any(|w| w == secret.as_bytes()), "body is in the clear");
+
+        let wrong = SecretKey::from_bytes([8; 32]);
+        assert!(matches!(Archive::open(&path, &wrong), Err(StoreError::BadKey)));
+
+        let plain = Connection::open(&path).unwrap();
+        assert!(plain.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0)).is_err());
+
+        let reopened = Archive::open(&path, &key()).unwrap();
+        let page = reopened.page(&Jid::new(ALICE), None, 10).unwrap();
+        assert_eq!(page.messages.len(), 1);
+        assert_eq!(page.messages[0].message.text.as_deref(), Some(secret));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_file_is_private_to_the_user() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, _archive) = open_temp();
+        let mode = fs::metadata(dir.path().join("archive.db")).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0, "group or others can read the archive: {mode:o}");
+    }
+
+    #[test]
+    fn a_newer_schema_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("archive.db");
+        drop(Archive::open(&path, &key()).unwrap());
+
+        let conn = Connection::open(&path).unwrap();
+        unlock(&conn, &key()).unwrap();
+        conn.execute_batch("PRAGMA user_version = 99;").unwrap();
+        drop(conn);
+
+        match Archive::open(&path, &key()) {
+            Err(StoreError::SchemaTooNew { found: 99, supported }) => assert_eq!(supported, schema::LATEST),
+            other => panic!("expected SchemaTooNew, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ingest_skips_duplicates_and_counts_unread_once() {
+        let (_dir, archive) = open_temp();
+        let alice = Jid::new(ALICE);
+        let batch = [
+            text(ALICE, "A1", 10, false, "oi"),
+            text(ALICE, "A2", 11, false, "tudo bem?"),
+            text(ALICE, "A3", 12, true, "tudo"),
+            text(ALICE, "A1", 10, false, "oi"),
+        ];
+
+        let first = archive.ingest(Origin::Live, &batch).unwrap();
+        assert_eq!(first.new_indices, vec![0, 1, 2]);
+        assert_eq!(first.unread_added, 2);
+        assert_eq!(first.chats, vec![alice.clone()]);
+
+        let again = archive.ingest(Origin::Live, &batch).unwrap();
+        assert!(again.new_indices.is_empty());
+        assert_eq!(again.unread_added, 0);
+
+        let chat = archive.chat(&alice).unwrap().unwrap();
+        assert_eq!(chat.unread, 2);
+        assert_eq!(archive.stats().unwrap().messages, 3);
+    }
+
+    #[test]
+    fn offline_messages_are_new_but_history_is_not() {
+        let (_dir, archive) = open_temp();
+        let alice = Jid::new(ALICE);
+
+        archive.ingest(Origin::History, &[text(ALICE, "H1", 5, false, "antigo")]).unwrap();
+        assert_eq!(archive.chat(&alice).unwrap().unwrap().unread, 0);
+
+        archive.ingest(Origin::Offline, &[text(ALICE, "O1", 6, false, "enquanto dormia")]).unwrap();
+        assert_eq!(archive.chat(&alice).unwrap().unwrap().unread, 1);
+
+        assert!(archive.mark_read(&alice).unwrap());
+        assert!(!archive.mark_read(&alice).unwrap(), "second call has nothing to do");
+        assert_eq!(archive.chat(&alice).unwrap().unwrap().unread, 0);
+    }
+
+    #[test]
+    fn the_preview_follows_the_newest_message_whatever_the_arrival_order() {
+        let (_dir, archive) = open_temp();
+        archive.ingest(Origin::Live, &[text(ALICE, "N", 100, false, "o mais novo")]).unwrap();
+        archive.ingest(Origin::History, &[text(ALICE, "V", 50, true, "um velho")]).unwrap();
+
+        let chat = archive.chat(&Jid::new(ALICE)).unwrap().unwrap();
+        assert_eq!(chat.last_timestamp, Timestamp::from_secs(100));
+        assert_eq!(chat.last_text.as_deref(), Some("o mais novo"));
+        assert!(!chat.last_from_me);
+    }
+
+    #[test]
+    fn the_chat_list_orders_pinned_first_then_newest() {
+        let (_dir, archive) = open_temp();
+        archive
+            .ingest(
+                Origin::Live,
+                &[text(ALICE, "1", 10, false, "a"), text(BOB, "2", 20, false, "b"), text(GROUP, "3", 30, false, "c")],
+            )
+            .unwrap();
+        let mut pin = ChatMeta::new(Jid::new(ALICE));
+        pin.pinned = Some(true);
+        archive.upsert_chats(&[pin]).unwrap();
+
+        let order: Vec<_> =
+            archive.chats(ChatFilter::default(), 10).unwrap().into_iter().map(|chat| chat.jid.to_string()).collect();
+        assert_eq!(order, [ALICE, GROUP, BOB]);
+        assert!(archive.chats(ChatFilter { archived: true }, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn chat_meta_updates_are_partial() {
+        let (_dir, archive) = open_temp();
+        let alice = Jid::new(ALICE);
+
+        let mut first = ChatMeta::new(alice.clone());
+        first.name = Some("Alice".into());
+        first.pinned = Some(true);
+        first.unread = Some(4);
+        archive.upsert_chats(&[first]).unwrap();
+
+        let mut mute = ChatMeta::new(alice.clone());
+        mute.muted_until = Some(Some(Timestamp::MAX));
+        archive.upsert_chats(&[mute]).unwrap();
+
+        let chat = archive.chat(&alice).unwrap().unwrap();
+        assert_eq!(chat.name.as_deref(), Some("Alice"));
+        assert!(chat.pinned);
+        assert_eq!(chat.unread, 4);
+        assert!(chat.is_muted(Timestamp::now()));
+
+        let mut unmute = ChatMeta::new(alice.clone());
+        unmute.muted_until = Some(None);
+        archive.upsert_chats(&[unmute]).unwrap();
+        assert!(!archive.chat(&alice).unwrap().unwrap().is_muted(Timestamp::now()));
+    }
+
+    #[test]
+    fn a_push_name_only_fills_a_blank_chat_title() {
+        let (_dir, archive) = open_temp();
+        let alice = Jid::new(ALICE);
+
+        let mut hello = text(ALICE, "1", 10, false, "oi");
+        hello.sender_name = Some("Alice Push".into());
+        archive.ingest(Origin::Live, &[hello]).unwrap();
+        assert_eq!(archive.chat(&alice).unwrap().unwrap().name.as_deref(), Some("Alice Push"));
+
+        let mut meta = ChatMeta::new(alice.clone());
+        meta.name = Some("Alice (contato)".into());
+        archive.upsert_chats(&[meta]).unwrap();
+
+        let mut again = text(ALICE, "2", 11, false, "oi de novo");
+        again.sender_name = Some("Outro Push".into());
+        archive.ingest(Origin::Live, &[again]).unwrap();
+        assert_eq!(archive.chat(&alice).unwrap().unwrap().name.as_deref(), Some("Alice (contato)"));
+
+        let mut in_group = text(GROUP, "g", 12, false, "bom dia");
+        in_group.sender_name = Some("Alice Push".into());
+        archive.ingest(Origin::Live, &[in_group]).unwrap();
+        assert_eq!(archive.chat(&Jid::new(GROUP)).unwrap().unwrap().name, None);
+    }
+
+    fn named(jid: &str, name: Option<&str>, push: Option<&str>, phone: Option<&str>) -> ContactInfo {
+        ContactInfo {
+            jid: Jid::from(jid),
+            name: name.map(str::to_owned),
+            push_name: push.map(str::to_owned),
+            phone: phone.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn a_chat_is_called_by_the_best_name_known_for_the_person() {
+        let (_dir, archive) = open_temp();
+        let hidden = Jid::from("79595088924837@lid");
+        let home = Jid::from("5511955556666@s.whatsapp.net");
+        let mut hello = text(hidden.as_str(), "m1", 10, false, "oi");
+        hello.sender = hidden.clone();
+        archive.ingest(Origin::Live, &[hello]).unwrap();
+        let title = |archive: &Archive, jid: &Jid| archive.chat(jid).unwrap().unwrap().name;
+        assert_eq!(title(&archive, &hidden), None);
+        assert_eq!(archive.hidden_numbers(10).unwrap(), vec![hidden.clone()]);
+
+        // The name the person gave themselves, then the number, then the address book
+        // under the number: each one better than the last.
+        assert_eq!(archive.learn_contacts(&[named(hidden.as_str(), None, Some("carlinha"), None)]).unwrap(), 1);
+        assert_eq!(title(&archive, &hidden).as_deref(), Some("carlinha"));
+        // With the number, the chat is kept where the chats of numbers are.
+        assert_eq!(archive.learn_contacts(&[named(hidden.as_str(), None, None, Some("5511955556666"))]).unwrap(), 1);
+        assert_eq!(archive.chat(&hidden).unwrap(), None);
+        assert_eq!(title(&archive, &home).as_deref(), Some("carlinha"));
+        assert!(archive.hidden_numbers(10).unwrap().is_empty());
+        assert!(!archive.knows_the_address_book().unwrap());
+        let saved = named(home.as_str(), Some("Carla Obras"), None, None);
+        assert_eq!(archive.learn_contacts(std::slice::from_ref(&saved)).unwrap(), 1);
+        assert_eq!(title(&archive, &home).as_deref(), Some("Carla Obras"));
+        assert!(archive.knows_the_address_book().unwrap());
+        assert_eq!(archive.chats(ChatFilter::default(), 10).unwrap()[0].name.as_deref(), Some("Carla Obras"));
+
+        // The same again is not news, and nothing told is forgotten by a later silence.
+        assert_eq!(archive.learn_contacts(&[saved, named(hidden.as_str(), None, None, None)]).unwrap(), 0);
+        assert_eq!(title(&archive, &home).as_deref(), Some("Carla Obras"));
+
+        // A name saved only under the hidden address names the chat of the number too.
+        let other = Jid::from("5511977778888@s.whatsapp.net");
+        archive.ingest(Origin::Live, &[text(other.as_str(), "m2", 11, true, "oi")]).unwrap();
+        archive.learn_contacts(&[named("1234@lid", Some("Dona Lúcia"), None, Some("5511977778888"))]).unwrap();
+        assert_eq!(title(&archive, &other).as_deref(), Some("Dona Lúcia"));
+    }
+
+    #[test]
+    fn what_people_post_for_a_day_is_kept_apart_from_the_conversations() {
+        let (_dir, archive) = open_temp();
+        let post = |id: &str, secs: i64, who: &str, name: &str| {
+            let mut message = text(Jid::STATUS, id, secs, false, "bom dia");
+            message.sender = Jid::new(who);
+            message.sender_name = Some(name.into());
+            message
+        };
+        archive.ingest(Origin::Live, &[text(ALICE, "m", 5, false, "oi")]).unwrap();
+        let outcome =
+            archive.ingest(Origin::Live, &[post("s1", 10, ALICE, "Alice"), post("s2", 20, BOB, "Bob")]).unwrap();
+        assert_eq!(outcome.unread_added, 0);
+        // Not a chat of the list, and nothing in it is unread.
+        let chats = archive.chats(ChatFilter::default(), 10).unwrap();
+        assert_eq!(chats.len(), 1);
+        assert_eq!(chats[0].jid.as_str(), ALICE);
+        assert_eq!(archive.unread(Timestamp::from_secs(30)).unwrap().messages, 1);
+        assert!(archive.search("bom dia", None, 10).unwrap().is_empty());
+
+        let stories = archive.stories(Timestamp::from_secs(0)).unwrap();
+        let who: Vec<(&str, Option<&str>)> =
+            stories.iter().map(|s| (s.message.sender.as_str(), s.message.sender_name.as_deref())).collect();
+        assert_eq!(who, [(ALICE, Some("Alice")), (BOB, Some("Bob"))]);
+        assert_eq!(archive.stories(Timestamp::from_secs(15)).unwrap().len(), 1);
+        // One that was taken back is not shown, and a day later they are gone.
+        let back = MessageChange {
+            chat: Jid::new(Jid::STATUS),
+            id: MessageId::new("s2"),
+            by: Jid::new(BOB),
+            by_me: false,
+            change: Change::Revoked,
+        };
+        assert!(archive.apply_change(&back).unwrap());
+        assert_eq!(archive.stories(Timestamp::from_secs(0)).unwrap().len(), 1);
+        assert_eq!(archive.expire_stories(Timestamp::from_secs(100)).unwrap(), 2);
+        assert!(archive.stories(Timestamp::from_secs(0)).unwrap().is_empty());
+        assert_eq!(archive.page(&Jid::new(ALICE), None, 10).unwrap().messages.len(), 1);
+    }
+
+    #[test]
+    fn a_message_is_answered_with_one_emoji_a_person() {
+        let (_dir, archive) = open_temp();
+        archive.ingest(Origin::Live, &[text(GROUP, "m", 5, false, "quem vem?")]).unwrap();
+        let react = |by: &str, by_me: bool, emoji: Option<&str>| MessageChange {
+            chat: Jid::new(GROUP),
+            id: MessageId::new("m"),
+            by: Jid::new(by),
+            by_me,
+            change: Change::Reacted(emoji.map(str::to_owned)),
+        };
+        assert!(archive.apply_change(&react(ALICE, false, Some("👍"))).unwrap());
+        assert!(!archive.apply_change(&react(ALICE, false, Some("👍"))).unwrap(), "nothing new");
+        assert!(archive.apply_change(&react(BOB, false, Some("👍"))).unwrap());
+        assert!(archive.apply_change(&react(BOB, true, Some("❤️"))).unwrap());
+        let seen = |archive: &Archive| archive.page(&Jid::new(GROUP), None, 10).unwrap().messages[0].reactions.clone();
+        assert_eq!(
+            seen(&archive),
+            [
+                Reaction { emoji: "👍".into(), count: 2, mine: false },
+                Reaction { emoji: "❤️".into(), count: 1, mine: true }
+            ]
+        );
+        // A person changes their mind, and takes it back.
+        assert!(archive.apply_change(&react(ALICE, false, Some("😂"))).unwrap());
+        assert!(archive.apply_change(&react(BOB, true, None)).unwrap());
+        assert!(!archive.apply_change(&react(BOB, true, None)).unwrap());
+        let now = seen(&archive);
+        assert_eq!(now.len(), 2);
+        assert!(now.iter().all(|reaction| reaction.count == 1 && !reaction.mine));
+        let one = archive.message(&Jid::new(GROUP), &MessageId::new("m")).unwrap().unwrap();
+        assert_eq!(one.reactions.len(), 2);
+        // A reaction to a message that is not here changes nothing.
+        let mut lost = react(ALICE, false, Some("👍"));
+        lost.id = MessageId::new("nope");
+        assert!(!archive.apply_change(&lost).unwrap());
+    }
+
+    #[test]
+    fn the_attachments_of_a_chat_are_listed_by_kind_and_a_chat_is_deleted_with_all_it_holds() {
+        let (dir, archive) = open_temp();
+        let (alice, bob) = (Jid::new(ALICE), Jid::new(BOB));
+        let mut batch = vec![text(ALICE, "t1", 10, false, "achado na busca"), text(BOB, "b1", 11, false, "fica")];
+        for (index, kind) in
+            [MessageKind::Image, MessageKind::Video, MessageKind::Voice, MessageKind::Document].into_iter().enumerate()
+        {
+            let mut message = outgoing_photo(ALICE, &format!("m{index}"), 20 + index as i64, None);
+            message.kind = kind;
+            message.status = DeliveryStatus::Sent;
+            batch.push(message);
+        }
+        archive.ingest(Origin::Live, &batch).unwrap();
+        let waiting = dir.path().join("espera.jpg");
+        std::fs::write(&waiting, b"x").unwrap();
+        archive.queue_media(&outgoing_photo(ALICE, "w", 40, None), &waiting).unwrap();
+
+        let ids = |shelf| -> Vec<String> {
+            let page = archive.media_of(&alice, shelf, None, 10).unwrap();
+            page.messages.iter().map(|stored| stored.message.id.as_str().to_owned()).collect()
+        };
+        assert_eq!(ids(MediaShelf::Pictures), ["w", "m1", "m0"], "newest first");
+        assert_eq!(ids(MediaShelf::Sounds), ["m2"]);
+        assert_eq!(ids(MediaShelf::Documents), ["m3"]);
+        let first = archive.media_of(&alice, MediaShelf::Pictures, None, 2).unwrap();
+        let rest = archive.media_of(&alice, MediaShelf::Pictures, first.older, 2).unwrap();
+        assert_eq!((first.messages.len(), rest.messages.len(), rest.older), (2, 1, None));
+
+        let gone = archive.delete_chat(&alice).unwrap().unwrap();
+        assert_eq!((gone.messages, gone.with_files.len()), (6, 5));
+        assert_eq!(gone.outbox, [waiting]);
+        assert!(archive.chat(&alice).unwrap().is_none());
+        assert!(archive.page(&alice, None, 10).unwrap().messages.is_empty());
+        assert!(archive.search("achado", None, 10).unwrap().is_empty(), "the search forgets it too");
+        assert!(archive.pending_media(10).unwrap().is_empty());
+        assert_eq!(archive.delete_chat(&alice).unwrap(), None);
+        // The others are as they were.
+        assert_eq!(archive.page(&bob, None, 10).unwrap().messages.len(), 1);
+    }
+
+    #[test]
+    fn a_chat_is_made_for_a_number_and_a_person_is_looked_up() {
+        let (_dir, archive) = open_temp();
+        let jid = Jid::new(ALICE);
+        assert!(archive.ensure_chat(&jid, Timestamp::from_secs(50)).unwrap());
+        assert!(!archive.ensure_chat(&jid, Timestamp::from_secs(60)).unwrap());
+        assert_eq!(archive.chats(ChatFilter::default(), 10).unwrap()[0].jid, jid);
+        assert!(archive.contact(&jid).unwrap().is_none());
+        assert_eq!(archive.media_counts(&jid).unwrap(), MediaCounts::default());
+        // Pinned here only: the phone's own pin is another matter, and is told apart.
+        assert!(!archive.pin_here(&jid, true).unwrap());
+        assert!(archive.chat(&jid).unwrap().unwrap().pinned);
+        let mut meta = ChatMeta::new(jid.clone());
+        meta.pinned = Some(true);
+        archive.upsert_chats(&[meta]).unwrap();
+        assert!(archive.pin_here(&jid, false).unwrap());
+        assert!(archive.chat(&jid).unwrap().unwrap().pinned, "the phone still pins it");
+        let hidden = "79595088924837@lid";
+        archive
+            .learn_contacts(&[
+                named(hidden, None, Some("carlinha"), Some("5511955556666")),
+                named("5511955556666@s.whatsapp.net", Some("Carla"), None, None),
+            ])
+            .unwrap();
+        let known = archive.contact(&Jid::new(hidden)).unwrap().unwrap();
+        assert_eq!(
+            (known.name.as_deref(), known.push_name.as_deref(), known.phone.as_deref()),
+            (Some("Carla"), Some("carlinha"), Some("5511955556666"))
+        );
+    }
+
+    #[test]
+    fn the_two_chats_of_one_person_become_one_when_the_number_is_known() {
+        let (dir, archive) = open_temp();
+        let hidden = Jid::from("79595088924837@lid");
+        let home = Jid::from("5511955556666@s.whatsapp.net");
+        let from = |chat: &Jid, id: &str, secs: i64, from_me: bool, body: &str| {
+            let mut message = text(chat.as_str(), id, secs, from_me, body);
+            if !from_me {
+                message.sender = hidden.clone();
+                message.sender_name = Some("carlinha".into());
+            }
+            message
+        };
+        archive
+            .ingest(Origin::Live, &[from(&home, "a", 10, true, "oi"), from(&home, "both", 20, true, "duas vezes")])
+            .unwrap();
+        archive
+            .ingest(
+                Origin::Live,
+                &[from(&hidden, "both", 20, true, "duas vezes"), from(&hidden, "b", 30, false, "olá")],
+            )
+            .unwrap();
+        let mut pin = ChatMeta::new(hidden.clone());
+        pin.pinned = Some(true);
+        archive.upsert_chats(&[pin]).unwrap();
+        assert_eq!(archive.chats(ChatFilter::default(), 10).unwrap().len(), 2);
+
+        archive.learn_contacts(&[named(hidden.as_str(), None, None, Some("5511955556666"))]).unwrap();
+        let chats = archive.chats(ChatFilter::default(), 10).unwrap();
+        assert_eq!(chats.len(), 1);
+        let chat = &chats[0];
+        assert_eq!(chat.jid, home);
+        // Named by what the person calls themselves, though that was told under the other address.
+        assert_eq!(chat.name.as_deref(), Some("carlinha"));
+        assert_eq!((chat.unread, chat.pinned, chat.last_text.as_deref()), (1, true, Some("olá")));
+        let page = archive.page(&home, None, 10).unwrap();
+        let ids: Vec<&str> = page.messages.iter().map(|stored| stored.message.id.as_str()).collect();
+        assert_eq!(ids, ["b", "both", "a"], "everything once, newest first");
+        assert_eq!(archive.search("ola", None, 10).unwrap()[0].chat, home);
+        assert_eq!(archive.homes().unwrap(), vec![(hidden.clone(), home.clone())]);
+
+        // What an older version left apart is joined when the file is opened.
+        archive.ingest(Origin::History, &[from(&hidden, "c", 40, false, "de novo")]).unwrap();
+        let path = archive.path().to_path_buf();
+        drop(archive);
+        let archive = Archive::open(&path, &key()).unwrap();
+        assert_eq!(archive.chats(ChatFilter::default(), 10).unwrap().len(), 1);
+        assert_eq!(archive.page(&home, None, 10).unwrap().messages.len(), 4);
+        drop(dir);
+    }
+
+    #[test]
+    fn who_wrote_in_a_group_is_named_from_the_address_book_and_learnt_from_messages() {
+        let (_dir, archive) = open_temp();
+        let group = Jid::from("120363025246125486@g.us");
+        let mut first = text(group.as_str(), "g1", 10, false, "bom dia");
+        first.sender = Jid::from("5511911112222@s.whatsapp.net");
+        first.sender_name = Some("ali".into());
+        let mut mine = text(group.as_str(), "g2", 11, true, "bom dia!");
+        mine.sender = Jid::from("5511999990001@s.whatsapp.net");
+        archive.ingest(Origin::Live, &[first, mine]).unwrap();
+        archive
+            .upsert_chats(&[ChatMeta { name: Some("Obra da esquina".into()), ..ChatMeta::new(group.clone()) }])
+            .unwrap();
+
+        let names = |archive: &Archive| -> Vec<Option<String>> {
+            let page = archive.page(&group, None, 10).unwrap();
+            page.messages.into_iter().map(|stored| stored.message.sender_name).collect()
+        };
+        assert_eq!(names(&archive), vec![None, Some("ali".into())]);
+        // The message taught the name the person uses; it was news to nobody afterwards.
+        assert_eq!(
+            archive.learn_contacts(&[named("5511911112222@s.whatsapp.net", None, Some("ali"), None)]).unwrap(),
+            0
+        );
+
+        archive
+            .learn_contacts(&[named("5511911112222@s.whatsapp.net", Some("Alice Contabilidade"), None, None)])
+            .unwrap();
+        assert_eq!(names(&archive), vec![None, Some("Alice Contabilidade".into())]);
+        let one = archive.message(&group, &MessageId::new("g1")).unwrap().unwrap();
+        assert_eq!(one.message.sender_name.as_deref(), Some("Alice Contabilidade"));
+        // A group keeps its own name whatever is known about people.
+        assert_eq!(archive.chat(&group).unwrap().unwrap().name.as_deref(), Some("Obra da esquina"));
+    }
+
+    #[test]
+    fn a_picture_is_kept_with_when_it_was_looked_up_and_can_be_made_due_again() {
+        let (_dir, archive) = open_temp();
+        let alice = Jid::from("5511911112222@s.whatsapp.net");
+        assert_eq!(archive.avatar(&alice).unwrap(), None);
+        archive.set_avatar(&alice, Some(&[1, 2, 3]), Timestamp::from_millis(5_000)).unwrap();
+        assert_eq!(archive.avatar(&alice).unwrap(), Some((Some(vec![1, 2, 3]), Timestamp::from_millis(5_000))));
+        archive.stale_avatar(&alice).unwrap();
+        assert_eq!(archive.avatar(&alice).unwrap(), Some((Some(vec![1, 2, 3]), Timestamp::from_millis(0))));
+        // No picture is an answer worth keeping too: it is not asked again for a while.
+        archive.set_avatar(&alice, None, Timestamp::from_millis(9_000)).unwrap();
+        assert_eq!(archive.avatar(&alice).unwrap(), Some((None, Timestamp::from_millis(9_000))));
+    }
+
+    #[test]
+    fn delivery_status_only_moves_forward() {
+        let (_dir, archive) = open_temp();
+        let (alice, id) = (Jid::new(ALICE), MessageId::new("M"));
+        archive.ingest(Origin::Live, &[text(ALICE, "M", 10, true, "enviada")]).unwrap();
+        let status = |archive: &Archive| archive.page(&alice, None, 1).unwrap().messages[0].message.status;
+
+        assert!(archive.set_status(&alice, &id, DeliveryStatus::Sent).unwrap());
+        assert!(archive.set_status(&alice, &id, DeliveryStatus::Read).unwrap());
+        assert!(!archive.set_status(&alice, &id, DeliveryStatus::Delivered).unwrap());
+        assert!(!archive.set_status(&alice, &id, DeliveryStatus::Failed).unwrap());
+        assert_eq!(status(&archive), DeliveryStatus::Read);
+
+        // Failed is only reachable from Pending, but a receipt can undo it.
+        archive.ingest(Origin::Live, &[text(ALICE, "F", 11, true, "falhou")]).unwrap();
+        let failed = MessageId::new("F");
+        assert!(archive.set_status(&alice, &failed, DeliveryStatus::Failed).unwrap());
+        assert!(archive.set_status(&alice, &failed, DeliveryStatus::Delivered).unwrap());
+
+        // Incoming messages have no delivery status to track.
+        archive.ingest(Origin::Live, &[text(ALICE, "I", 12, false, "recebida")]).unwrap();
+        assert!(!archive.set_status(&alice, &MessageId::new("I"), DeliveryStatus::Read).unwrap());
+    }
+
+    #[test]
+    fn history_pages_cover_everything_exactly_once() {
+        let (_dir, archive) = open_temp();
+        let alice = Jid::new(ALICE);
+        // Pairs of messages share a timestamp, to exercise the tie-break.
+        let batch: Vec<_> = (0..250).map(|i| text(ALICE, &format!("M{i}"), i / 2, false, "x")).collect();
+        archive.ingest(Origin::History, &batch).unwrap();
+
+        let mut seen = Vec::new();
+        let mut cursor = None;
+        let mut pages = 0;
+        loop {
+            let page = archive.page(&alice, cursor, 100).unwrap();
+            pages += 1;
+            seen.extend(page.messages.iter().map(|m| (m.message.timestamp, m.seq)));
+            match page.older {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+        assert_eq!(pages, 3);
+        assert_eq!(seen.len(), 250);
+        assert!(seen.windows(2).all(|w| w[0] > w[1]), "not strictly newest-first");
+    }
+
+    #[test]
+    fn a_page_that_fits_exactly_has_no_older_cursor() {
+        let (_dir, archive) = open_temp();
+        let batch: Vec<_> = (0..10).map(|i| text(ALICE, &format!("M{i}"), i, false, "x")).collect();
+        archive.ingest(Origin::History, &batch).unwrap();
+
+        let page = archive.page(&Jid::new(ALICE), None, 10).unwrap();
+        assert_eq!(page.messages.len(), 10);
+        assert_eq!(page.older, None);
+        assert!(archive.page(&Jid::new(BOB), None, 10).unwrap().messages.is_empty());
+    }
+
+    #[test]
+    fn history_paging_uses_the_chat_index() {
+        let (_dir, archive) = open_temp();
+        let conn = archive.read();
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {PAGE}")).unwrap();
+        let plan: Vec<String> = stmt
+            .query_map(named_params! { ":chat": ALICE, ":ts": 1_i64, ":seq": 1_i64, ":limit": 10_i64 }, |row| {
+                row.get::<_, String>(3)
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let plan = plan.join(" | ");
+        assert!(plan.contains("USING INDEX message_by_chat"), "{plan}");
+        assert!(!plan.contains("TEMP B-TREE"), "needs a sort: {plan}");
+    }
+
+    #[test]
+    fn search_ignores_accents_case_and_matches_prefixes() {
+        let (_dir, archive) = open_temp();
+        archive
+            .ingest(
+                Origin::History,
+                &[
+                    text(ALICE, "1", 10, false, "Reunião amanhã às 10h"),
+                    text(BOB, "2", 20, true, "AÇÃO urgente no contrato"),
+                    text(BOB, "3", 30, false, "nada a ver"),
+                ],
+            )
+            .unwrap();
+
+        let hits = archive.search("acao", None, 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].chat, Jid::new(BOB));
+        assert!(hits[0].from_me);
+        assert!(hits[0].snippet.contains("[AÇÃO]"), "{}", hits[0].snippet);
+
+        assert_eq!(archive.search("reuni", None, 10).unwrap().len(), 1, "prefix");
+        assert_eq!(archive.search("reuniao AMANHA", None, 10).unwrap().len(), 1, "two words");
+        assert_eq!(archive.search("reuniao contrato", None, 10).unwrap().len(), 0, "AND, not OR");
+        assert_eq!(archive.search("acao", Some(&Jid::new(ALICE)), 10).unwrap().len(), 0, "scoped");
+    }
+
+    #[test]
+    fn search_returns_newest_first_and_survives_hostile_input() {
+        let (_dir, archive) = open_temp();
+        let batch: Vec<_> = (0..5).map(|i| text(ALICE, &format!("M{i}"), i, false, "proposta comercial")).collect();
+        archive.ingest(Origin::History, &batch).unwrap();
+
+        let hits = archive.search("proposta", None, 10).unwrap();
+        assert_eq!(hits.len(), 5);
+        assert!(hits.windows(2).all(|w| w[0].timestamp > w[1].timestamp));
+        assert_eq!(archive.search("proposta", None, 2).unwrap().len(), 2);
+
+        for hostile in [
+            "",
+            "   ",
+            "OR",
+            "\"",
+            "\"unterminated",
+            "a AND",
+            "NEAR(",
+            "col:x",
+            "*",
+            "(",
+            ")",
+            "-",
+            "^x",
+            "{a b}",
+            "a\0b",
+        ] {
+            archive.search(hostile, None, 10).unwrap_or_else(|e| panic!("{hostile:?} failed: {e}"));
+        }
+    }
+
+    #[test]
+    fn a_body_with_control_characters_is_stored_whole_and_indexed() {
+        let (_dir, archive) = open_temp();
+        let odd = "antes\0depois\u{7}fim";
+        archive.ingest(Origin::Live, &[text(ALICE, "1", 10, false, odd)]).unwrap();
+
+        let page = archive.page(&Jid::new(ALICE), None, 10).unwrap();
+        assert_eq!(page.messages[0].message.text.as_deref(), Some(odd));
+        assert_eq!(archive.search("antes", None, 10).unwrap().len(), 1);
+        assert_eq!(archive.search("depois", None, 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn the_search_index_follows_edits_and_deletes() {
+        let (_dir, archive) = open_temp();
+        archive.ingest(Origin::Live, &[text(ALICE, "1", 10, false, "banana prata")]).unwrap();
+
+        {
+            let conn = archive.write();
+            conn.execute("UPDATE message SET body = 'maçã verde' WHERE id = '1'", []).unwrap();
+        }
+        assert!(archive.search("banana", None, 10).unwrap().is_empty());
+        assert_eq!(archive.search("maca", None, 10).unwrap().len(), 1);
+
+        {
+            let conn = archive.write();
+            conn.execute("DELETE FROM message WHERE id = '1'", []).unwrap();
+        }
+        assert!(archive.search("maca", None, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_original_protobuf_is_kept_apart_and_loaded_on_request() {
+        let (_dir, archive) = open_temp();
+        let mut photo = text(ALICE, "P", 10, false, "legenda");
+        photo.kind = MessageKind::Image;
+        photo.raw = Some(vec![1, 2, 3, 4]);
+        archive.ingest(Origin::Live, &[photo]).unwrap();
+
+        let alice = Jid::new(ALICE);
+        let page = archive.page(&alice, None, 10).unwrap();
+        assert_eq!(page.messages[0].message.raw, None, "pages stay lean");
+
+        let full = archive.message(&alice, &MessageId::new("P")).unwrap().unwrap();
+        assert_eq!(full.message.raw.as_deref(), Some(&[1, 2, 3, 4][..]));
+        assert_eq!(full.message.kind, MessageKind::Image);
+        assert!(archive.message(&alice, &MessageId::new("nope")).unwrap().is_none());
+    }
+
+    #[test]
+    fn unread_totals_skip_muted_and_archived_chats() {
+        let (_dir, archive) = open_temp();
+        archive
+            .ingest(
+                Origin::Live,
+                &[
+                    text(ALICE, "1", 1, false, "a"),
+                    text(ALICE, "2", 2, false, "b"),
+                    text(BOB, "3", 3, false, "c"),
+                    text(GROUP, "4", 4, false, "d"),
+                ],
+            )
+            .unwrap();
+        let now = Timestamp::now();
+        assert_eq!(archive.unread(now).unwrap(), Unread { chats: 3, messages: 4 });
+
+        let mut mute = ChatMeta::new(Jid::new(BOB));
+        mute.muted_until = Some(Some(Timestamp::MAX));
+        let mut archive_it = ChatMeta::new(Jid::new(GROUP));
+        archive_it.archived = Some(true);
+        archive.upsert_chats(&[mute, archive_it]).unwrap();
+        assert_eq!(archive.unread(now).unwrap(), Unread { chats: 1, messages: 2 });
+
+        // A mute that already ended no longer hides the chat.
+        let mut expired = ChatMeta::new(Jid::new(BOB));
+        expired.muted_until = Some(Some(Timestamp::from_secs(1)));
+        archive.upsert_chats(&[expired]).unwrap();
+        assert_eq!(archive.unread(now).unwrap(), Unread { chats: 2, messages: 3 });
+    }
+
+    #[test]
+    fn the_outbox_is_the_pending_texts_oldest_first() {
+        let (_dir, archive) = open_temp();
+        let alice = Jid::new(ALICE);
+        archive
+            .ingest(
+                Origin::Live,
+                &[
+                    text(ALICE, "B", 20, true, "segunda"),
+                    text(ALICE, "A", 10, true, "primeira"),
+                    text(ALICE, "C", 30, true, "terceira"),
+                    text(ALICE, "IN", 5, false, "recebida, não é saída"),
+                ],
+            )
+            .unwrap();
+        archive.set_status(&alice, &MessageId::new("C"), DeliveryStatus::Sent).unwrap();
+
+        let outbox = archive.pending_outgoing(10).unwrap();
+        let ids: Vec<_> = outbox.iter().map(|p| p.id.as_str().to_owned()).collect();
+        assert_eq!(ids, ["A", "B"]);
+        assert_eq!(outbox[0].text, "primeira");
+        assert_eq!(outbox[0].timestamp, Timestamp::from_secs(10));
+        assert_eq!(archive.pending_outgoing(1).unwrap().len(), 1);
+
+        archive.set_status(&alice, &MessageId::new("A"), DeliveryStatus::Failed).unwrap();
+        assert_eq!(archive.pending_outgoing(10).unwrap().len(), 1, "failed texts leave the outbox");
+    }
+
+    #[test]
+    fn the_outbox_query_uses_the_partial_index() {
+        let (_dir, archive) = open_temp();
+        let conn = archive.read();
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {PENDING}")).unwrap();
+        let plan: Vec<String> = stmt
+            .query_map(named_params! { ":limit": 10_i64 }, |row| row.get::<_, String>(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let plan = plan.join(" | ");
+        assert!(plan.contains("message_pending"), "scans the whole table: {plan}");
+    }
+
+    #[test]
+    fn unread_targets_are_the_newest_incoming_messages() {
+        let (_dir, archive) = open_temp();
+        let alice = Jid::new(ALICE);
+        archive
+            .ingest(
+                Origin::Live,
+                &[
+                    text(ALICE, "1", 1, false, "a"),
+                    text(ALICE, "2", 2, true, "minha"),
+                    text(ALICE, "3", 3, false, "b"),
+                    text(ALICE, "4", 4, false, "c"),
+                ],
+            )
+            .unwrap();
+        let targets = archive.unread_targets(&alice).unwrap();
+        let ids: Vec<_> = targets.iter().map(|t| t.id.as_str().to_owned()).collect();
+        assert_eq!(ids, ["4", "3", "1"]);
+        // A receipt for a group message has to name its author.
+        assert!(targets.iter().all(|t| t.sender.as_str() == ALICE));
+
+        archive.mark_read(&alice).unwrap();
+        assert!(archive.unread_targets(&alice).unwrap().is_empty());
+        assert!(archive.unread_targets(&Jid::new(BOB)).unwrap().is_empty());
+    }
+
+    #[test]
+    fn many_statuses_change_in_one_call() {
+        let (_dir, archive) = open_temp();
+        let alice = Jid::new(ALICE);
+        let batch: Vec<_> = (0..5).map(|i| text(ALICE, &format!("M{i}"), i, true, "x")).collect();
+        archive.ingest(Origin::Live, &batch).unwrap();
+
+        let ids: Vec<_> = (0..4).map(|i| MessageId::new(format!("M{i}"))).collect();
+        assert_eq!(archive.set_statuses(&alice, &ids, DeliveryStatus::Delivered).unwrap(), 4);
+        assert_eq!(archive.set_statuses(&alice, &ids, DeliveryStatus::Delivered).unwrap(), 0, "already there");
+        assert_eq!(archive.set_statuses(&alice, &[], DeliveryStatus::Read).unwrap(), 0);
+    }
+
+    #[test]
+    fn meta_values_are_stored_and_replaced() {
+        let (_dir, archive) = open_temp();
+        assert_eq!(archive.meta("profile.phone").unwrap(), None);
+        archive.set_meta("profile.phone", "5511999990001").unwrap();
+        archive.set_meta("profile.phone", "5511999990002").unwrap();
+        assert_eq!(archive.meta("profile.phone").unwrap().as_deref(), Some("5511999990002"));
+    }
+
+    #[test]
+    fn a_big_batch_is_one_transaction() {
+        let (_dir, archive) = open_temp();
+        let batch: Vec<_> = (0..5_000)
+            .map(|i| text(if i % 2 == 0 { ALICE } else { BOB }, &format!("M{i}"), i, false, "mensagem de teste"))
+            .collect();
+        let outcome = archive.ingest(Origin::History, &batch).unwrap();
+        assert_eq!(outcome.new_indices.len(), 5_000);
+        assert_eq!(outcome.chats.len(), 2);
+        let stats = archive.stats().unwrap();
+        assert_eq!((stats.messages, stats.chats), (5_000, 2));
+    }
+
+    // -- attachments ---------------------------------------------------------------
+
+    fn outgoing_photo(chat: &str, id: &str, secs: i64, caption: Option<&str>) -> Message {
+        Message {
+            id: MessageId::new(id),
+            chat: Jid::new(chat),
+            sender: Jid::new(chat),
+            sender_name: None,
+            from_me: true,
+            timestamp: Timestamp::from_secs(secs),
+            kind: MessageKind::Image,
+            text: caption.map(str::to_owned),
+            status: DeliveryStatus::Pending,
+            edited: false,
+            media: Some(MediaInfo {
+                mime: "image/jpeg".into(),
+                size: 120_000,
+                width: 1200,
+                height: 800,
+                thumbnail: Some(vec![0xFF, 0xD8, 9, 9, 9, 0xFF, 0xD9]),
+                ..MediaInfo::default()
+            }),
+            raw: None,
+            quote: None,
+        }
+    }
+
+    #[test]
+    fn an_attachment_keeps_its_facts_in_the_page_and_its_preview_apart() {
+        let (dir, archive) = open_temp();
+        let alice = Jid::new(ALICE);
+        let file = dir.path().join("outbox").join("a.jpg");
+        archive.queue_media(&outgoing_photo(ALICE, "P1", 10, Some("o recibo")), &file).unwrap();
+
+        let page = archive.page(&alice, None, 10).unwrap();
+        let stored = &page.messages[0];
+        assert_eq!(stored.message.kind, MessageKind::Image);
+        assert_eq!(stored.message.text.as_deref(), Some("o recibo"), "the caption is the body, so search finds it");
+        let media = stored.message.media.as_ref().expect("the facts come with the page");
+        assert_eq!((media.mime.as_str(), media.width, media.height, media.size), ("image/jpeg", 1200, 800, 120_000));
+        assert_eq!(media.thumbnail, None, "a page of history does not carry the preview pictures");
+
+        assert_eq!(archive.thumbnail(stored.seq).unwrap(), Some(vec![0xFF, 0xD8, 9, 9, 9, 0xFF, 0xD9]));
+        assert_eq!(archive.thumbnail(9_999).unwrap(), None);
+        assert_eq!(archive.search("recibo", None, 10).unwrap().len(), 1);
+
+        let found = archive.message(&alice, &MessageId::new("P1")).unwrap().unwrap();
+        assert_eq!(found.message.media.unwrap().mime, "image/jpeg");
+
+        // A plain text has no attachment and no media row.
+        archive.ingest(Origin::Live, &[text(ALICE, "T1", 20, true, "oi")]).unwrap();
+        let page = archive.page(&alice, None, 10).unwrap();
+        assert_eq!(page.messages[0].message.media, None);
+    }
+
+    #[test]
+    fn an_attachment_that_arrived_is_stored_without_an_outbox_file() {
+        let (_dir, archive) = open_temp();
+        let mut incoming = outgoing_photo(ALICE, "IN1", 10, None);
+        incoming.from_me = false;
+        incoming.status = DeliveryStatus::Delivered;
+        incoming.raw = Some(vec![1, 2, 3]);
+        archive.ingest(Origin::Live, &[incoming]).unwrap();
+
+        assert!(archive.pending_media(10).unwrap().is_empty());
+        assert!(archive.outbox_files().unwrap().is_empty());
+        let page = archive.page(&Jid::new(ALICE), None, 10).unwrap();
+        assert_eq!(page.messages[0].message.media.as_ref().unwrap().width, 1200);
+        assert_eq!(page.messages[0].message.raw, None, "pages stay lean");
+        let full = archive.message(&Jid::new(ALICE), &MessageId::new("IN1")).unwrap().unwrap();
+        assert_eq!(full.message.raw.as_deref(), Some(&[1, 2, 3][..]));
+    }
+
+    #[test]
+    fn the_media_outbox_is_separate_from_the_text_outbox_and_empties_when_the_server_takes_it() {
+        let (dir, archive) = open_temp();
+        let alice = Jid::new(ALICE);
+        let one = dir.path().join("outbox").join("one.jpg");
+        let two = dir.path().join("outbox").join("two.jpg");
+        archive.queue_media(&outgoing_photo(ALICE, "P1", 10, Some("primeira")), &one).unwrap();
+        archive.ingest(Origin::Live, &[text(ALICE, "T1", 15, true, "um texto")]).unwrap();
+        archive.queue_media(&outgoing_photo(ALICE, "P2", 20, None), &two).unwrap();
+
+        let texts = archive.pending_outgoing(10).unwrap();
+        assert_eq!(texts.len(), 1, "an attachment is never sent as if it were a text");
+        assert_eq!(texts[0].id.as_str(), "T1");
+
+        let media = archive.pending_media(10).unwrap();
+        let ids: Vec<_> = media.iter().map(|p| p.id.as_str().to_owned()).collect();
+        assert_eq!(ids, ["P1", "P2"]);
+        assert_eq!(media[0].media.path, one);
+        assert_eq!(media[0].media.kind, MessageKind::Image);
+        assert_eq!(media[0].media.caption.as_deref(), Some("primeira"));
+        assert_eq!(media[1].media.caption, None);
+        assert_eq!(media[0].media.info.thumbnail.as_deref(), Some(&[0xFF, 0xD8, 9, 9, 9, 0xFF, 0xD9][..]));
+        assert_eq!(archive.outbox_files().unwrap().len(), 2);
+
+        archive.set_status(&alice, &MessageId::new("P1"), DeliveryStatus::Sent).unwrap();
+        assert_eq!(archive.finish_outbox(&alice, &MessageId::new("P1")).unwrap(), Some(one));
+        assert_eq!(archive.finish_outbox(&alice, &MessageId::new("P1")).unwrap(), None, "only once");
+        assert_eq!(archive.finish_outbox(&alice, &MessageId::new("T1")).unwrap(), None, "a text has no file");
+        let left: Vec<_> = archive.pending_media(10).unwrap().iter().map(|p| p.id.as_str().to_owned()).collect();
+        assert_eq!(left, ["P2"]);
+        assert_eq!(archive.outbox_files().unwrap(), vec![two]);
+    }
+
+    #[test]
+    fn a_failed_attachment_keeps_its_file_until_it_is_old_enough_to_let_go() {
+        let (dir, archive) = open_temp();
+        let alice = Jid::new(ALICE);
+        let old = dir.path().join("old.jpg");
+        let recent = dir.path().join("recent.jpg");
+        let pending = dir.path().join("pending.jpg");
+        archive.queue_media(&outgoing_photo(ALICE, "OLD", 100, None), &old).unwrap();
+        archive.queue_media(&outgoing_photo(ALICE, "NEW", 900, None), &recent).unwrap();
+        archive.queue_media(&outgoing_photo(ALICE, "WAIT", 50, None), &pending).unwrap();
+        archive.set_status(&alice, &MessageId::new("OLD"), DeliveryStatus::Failed).unwrap();
+        archive.set_status(&alice, &MessageId::new("NEW"), DeliveryStatus::Failed).unwrap();
+
+        let ids: Vec<_> = archive.pending_media(10).unwrap().iter().map(|p| p.id.as_str().to_owned()).collect();
+        assert_eq!(ids, ["WAIT"], "a failed message is not sent again by itself");
+
+        let expired = archive.expire_outbox(Timestamp::from_secs(500)).unwrap();
+        assert_eq!(expired, vec![old], "only the failed one that is old enough; a pending one is never let go");
+        let mut kept = archive.outbox_files().unwrap();
+        kept.sort();
+        assert_eq!(kept, vec![pending, recent]);
+        assert!(archive.expire_outbox(Timestamp::from_secs(500)).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_document_is_found_by_its_name_whoever_sent_it_and_whatever_was_written_with_it() {
+        let (dir, archive) = open_temp();
+        let alice = Jid::new(ALICE);
+        let mut sent = outgoing_photo(ALICE, "D1", 100, Some("segue o que combinamos"));
+        sent.kind = MessageKind::Document;
+        sent.media.as_mut().unwrap().file_name = Some("Orçamento-2027_final.xlsx".into());
+        archive.queue_media(&sent, &dir.path().join("d1")).unwrap();
+        let mut both = outgoing_photo(ALICE, "D2", 200, Some("o orçamento antigo"));
+        both.kind = MessageKind::Document;
+        both.media.as_mut().unwrap().file_name = Some("orcamento 2026.pdf".into());
+        archive.queue_media(&both, &dir.path().join("d2")).unwrap();
+        archive.ingest(Origin::Live, &[text(ALICE, "T", 300, false, "nada a ver")]).unwrap();
+
+        let hits = archive.search("orcamento", None, 10).unwrap();
+        assert_eq!(hits.len(), 2, "one by its name alone, one by text and name, counted once");
+        assert_eq!(hits[0].snippet, "o [orçamento] antigo", "the newest first, by what was written");
+        assert_eq!(hits[1].snippet, "[Orçamento]-2027_final.xlsx");
+        assert_eq!(archive.search("xlsx", Some(&alice), 10).unwrap().len(), 1);
+        assert_eq!(archive.search("2027", Some(&Jid::new(BOB)), 10).unwrap().len(), 0);
+
+        // A message thrown away takes its name out of the index.
+        archive.set_status(&alice, &MessageId::new("D1"), DeliveryStatus::Failed).unwrap();
+        archive.discard_failed(&alice, &MessageId::new("D1")).unwrap();
+        assert!(archive.search("xlsx", None, 10).unwrap().is_empty());
+    }
+
+    fn change(chat: &str, id: &str, by: &str, by_me: bool, change: Change) -> MessageChange {
+        MessageChange { chat: Jid::new(chat), id: MessageId::new(id), by: Jid::new(by), by_me, change }
+    }
+
+    #[test]
+    fn an_edit_replaces_the_text_everywhere_and_only_its_author_is_obeyed() {
+        let (_dir, archive) = open_temp();
+        let group = Jid::new(GROUP);
+        let mut said = text(GROUP, "M1", 100, false, "a reunião é na terça");
+        said.sender = Jid::new(ALICE);
+        archive.ingest(Origin::Live, &[said]).unwrap();
+
+        // Somebody else in the group cannot rewrite it, nor can this account.
+        let forged = Change::Edited("a reunião foi cancelada".into());
+        assert!(!archive.apply_change(&change(GROUP, "M1", BOB, false, forged.clone())).unwrap());
+        assert!(!archive.apply_change(&change(GROUP, "M1", ALICE, true, forged)).unwrap());
+        assert!(!archive.apply_change(&change(GROUP, "NOPE", ALICE, false, Change::Revoked)).unwrap());
+        let stored = archive.message(&group, &MessageId::new("M1")).unwrap().unwrap();
+        assert_eq!((stored.message.text.as_deref(), stored.message.edited), (Some("a reunião é na terça"), false));
+
+        let fixed = Change::Edited("a reunião é na quarta".into());
+        assert!(archive.apply_change(&change(GROUP, "M1", ALICE, false, fixed.clone())).unwrap());
+        assert!(!archive.apply_change(&change(GROUP, "M1", ALICE, false, fixed)).unwrap(), "told twice, done once");
+        let stored = archive.message(&group, &MessageId::new("M1")).unwrap().unwrap();
+        assert_eq!((stored.message.text.as_deref(), stored.message.edited), (Some("a reunião é na quarta"), true));
+        let page = archive.page(&group, None, 10).unwrap();
+        assert!(page.messages[0].message.edited, "a page of history says so too");
+        assert_eq!(archive.chat(&group).unwrap().unwrap().last_text.as_deref(), Some("a reunião é na quarta"));
+        assert_eq!(archive.search("quarta", None, 10).unwrap().len(), 1);
+        assert!(archive.search("terca", None, 10).unwrap().is_empty(), "the old words are not found any more");
+    }
+
+    #[test]
+    fn a_sticker_gets_its_small_picture_once_its_file_was_brought() {
+        let (dir, archive) = open_temp();
+        let alice = Jid::new(ALICE);
+        let mut sticker = outgoing_photo(ALICE, "S1", 100, None);
+        sticker.kind = MessageKind::Sticker;
+        sticker.media.as_mut().unwrap().thumbnail = None;
+        archive.queue_media(&sticker, &dir.path().join("s1")).unwrap();
+        let id = MessageId::new("S1");
+        let seq = archive.message(&alice, &id).unwrap().unwrap().seq;
+        assert_eq!(archive.thumbnail(seq).unwrap(), None);
+
+        assert_eq!(archive.set_thumbnail(&alice, &id, &[1, 2, 3]).unwrap(), Some(seq));
+        assert_eq!(archive.thumbnail(seq).unwrap(), Some(vec![1, 2, 3]));
+        // The one it has is kept, and a message that is not there gets none.
+        assert_eq!(archive.set_thumbnail(&alice, &id, &[9]).unwrap(), None);
+        assert_eq!(archive.thumbnail(seq).unwrap(), Some(vec![1, 2, 3]));
+        assert_eq!(archive.set_thumbnail(&alice, &MessageId::new("NOPE"), &[9]).unwrap(), None);
+        // A better one takes its place when that is what was asked.
+        assert_eq!(archive.replace_thumbnail(&alice, &id, &[7, 7]).unwrap(), Some(seq));
+        assert_eq!(archive.thumbnail(seq).unwrap(), Some(vec![7, 7]));
+    }
+
+    #[test]
+    fn a_message_taken_back_leaves_only_a_mark() {
+        let (dir, archive) = open_temp();
+        let alice = Jid::new(ALICE);
+        let mut sent = outgoing_photo(ALICE, "D1", 100, Some("contrato assinado"));
+        sent.kind = MessageKind::Document;
+        sent.media.as_mut().unwrap().file_name = Some("contrato.pdf".into());
+        archive.queue_media(&sent, &dir.path().join("d1")).unwrap();
+        archive.set_status(&alice, &MessageId::new("D1"), DeliveryStatus::Sent).unwrap();
+        let mut got = text(ALICE, "T1", 200, false, "mandei errado, desculpa");
+        got.raw = Some(b"keys".to_vec());
+        archive.ingest(Origin::Live, &[got]).unwrap();
+
+        // Theirs, by them.
+        assert!(!archive.apply_change(&change(ALICE, "T1", BOB, false, Change::Revoked)).unwrap());
+        assert!(archive.apply_change(&change(ALICE, "T1", ALICE, false, Change::Revoked)).unwrap());
+        let gone = archive.message(&alice, &MessageId::new("T1")).unwrap().unwrap();
+        assert_eq!((gone.message.kind, gone.message.text, gone.message.raw), (MessageKind::Revoked, None, None));
+        assert!(archive.search("desculpa", None, 10).unwrap().is_empty());
+        let chat = archive.chat(&alice).unwrap().unwrap();
+        assert_eq!((chat.last_kind, chat.last_text), (MessageKind::Revoked, None));
+        // What was taken back stays taken back.
+        assert!(!archive.apply_change(&change(ALICE, "T1", ALICE, false, Change::Edited("voltei".into()))).unwrap());
+
+        // Ours, by us (from here or from the phone): the attachment goes with it.
+        assert!(!archive.apply_change(&change(ALICE, "D1", ALICE, false, Change::Revoked)).unwrap());
+        assert!(archive.apply_change(&change(ALICE, "D1", ALICE, true, Change::Revoked)).unwrap());
+        let gone = archive.message(&alice, &MessageId::new("D1")).unwrap().unwrap();
+        assert_eq!((gone.message.kind, gone.message.text, gone.message.media), (MessageKind::Revoked, None, None));
+        assert_eq!(archive.thumbnail(gone.seq).unwrap(), None);
+        assert!(archive.search("contrato", None, 10).unwrap().is_empty(), "neither its words nor its file name");
+    }
+
+    #[test]
+    fn a_failed_message_is_tried_again_at_the_end_of_its_chat_or_thrown_away_for_good() {
+        let (dir, archive) = open_temp();
+        let alice = Jid::new(ALICE);
+        let file = dir.path().join("photo.jpg");
+        archive.ingest(Origin::Live, &[text(ALICE, "T1", 100, true, "primeira tentativa")]).unwrap();
+        archive.queue_media(&outgoing_photo(ALICE, "P1", 200, Some("a foto")), &file).unwrap();
+        archive.ingest(Origin::Live, &[text(ALICE, "IN", 300, false, "chegou depois")]).unwrap();
+        let (t1, p1) = (MessageId::new("T1"), MessageId::new("P1"));
+
+        // Only what failed can be tried again or thrown away.
+        assert!(!archive.retry_failed(&alice, &p1, Timestamp::from_secs(400)).unwrap());
+        assert_eq!(archive.discard_failed(&alice, &p1).unwrap(), None);
+        assert!(!archive.retry_failed(&alice, &MessageId::new("IN"), Timestamp::from_secs(400)).unwrap());
+        archive.set_status(&alice, &t1, DeliveryStatus::Failed).unwrap();
+        archive.set_status(&alice, &p1, DeliveryStatus::Failed).unwrap();
+        assert!(archive.pending_media(10).unwrap().is_empty());
+
+        assert!(archive.retry_failed(&alice, &p1, Timestamp::from_secs(400)).unwrap());
+        let waiting = archive.pending_media(10).unwrap();
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(waiting[0].timestamp, Timestamp::from_secs(400), "it is as young as its last try");
+        assert_eq!(waiting[0].media.path, file);
+        let page = archive.page(&alice, None, 10).unwrap();
+        assert_eq!(page.messages[0].message.id, p1, "and the newest of its chat");
+        let chat = archive.chat(&alice).unwrap().unwrap();
+        assert_eq!(chat.last_text.as_deref(), Some("a foto"));
+        assert_eq!(chat.last_timestamp, Timestamp::from_secs(400));
+
+        // The text goes away, and the search forgets it.
+        assert_eq!(archive.discard_failed(&alice, &t1).unwrap(), Some(None));
+        assert!(archive.message(&alice, &t1).unwrap().is_none());
+        assert!(archive.search("tentativa", None, 10).unwrap().is_empty());
+
+        // The photo fails again and is thrown away: its file is handed back, the list goes back a message.
+        archive.set_status(&alice, &p1, DeliveryStatus::Failed).unwrap();
+        assert_eq!(archive.discard_failed(&alice, &p1).unwrap(), Some(Some(file)));
+        assert!(archive.outbox_files().unwrap().is_empty());
+        let chat = archive.chat(&alice).unwrap().unwrap();
+        assert_eq!(chat.last_text.as_deref(), Some("chegou depois"));
+        assert!(!chat.last_from_me);
+
+        // An attachment whose file was already let go cannot be tried again.
+        let gone = dir.path().join("gone.jpg");
+        archive.queue_media(&outgoing_photo(ALICE, "P2", 500, None), &gone).unwrap();
+        archive.set_status(&alice, &MessageId::new("P2"), DeliveryStatus::Failed).unwrap();
+        assert_eq!(archive.expire_outbox(Timestamp::from_secs(900)).unwrap(), vec![gone]);
+        assert!(!archive.retry_failed(&alice, &MessageId::new("P2"), Timestamp::from_secs(950)).unwrap());
+    }
+
+    #[test]
+    fn a_message_the_server_already_has_lets_go_of_its_file_whatever_its_age() {
+        // A crash between "the server took it" and the cleanup leaves this behind.
+        let (dir, archive) = open_temp();
+        let alice = Jid::new(ALICE);
+        let sent = dir.path().join("sent.jpg");
+        let read = dir.path().join("read.jpg");
+        let pending = dir.path().join("pending.jpg");
+        archive.queue_media(&outgoing_photo(ALICE, "SENT", 900, None), &sent).unwrap();
+        archive.queue_media(&outgoing_photo(ALICE, "READ", 950, None), &read).unwrap();
+        archive.queue_media(&outgoing_photo(ALICE, "WAIT", 990, None), &pending).unwrap();
+        archive.set_status(&alice, &MessageId::new("SENT"), DeliveryStatus::Sent).unwrap();
+        archive.set_status(&alice, &MessageId::new("READ"), DeliveryStatus::Sent).unwrap();
+        archive.set_status(&alice, &MessageId::new("READ"), DeliveryStatus::Read).unwrap();
+
+        let mut released = archive.expire_outbox(Timestamp::from_secs(10)).unwrap();
+        released.sort();
+        assert_eq!(released, vec![read, sent]);
+        assert_eq!(archive.outbox_files().unwrap(), vec![pending], "the one still being sent keeps its file");
+    }
+
+    #[test]
+    fn the_raw_record_of_a_message_we_sent_can_be_added_later() {
+        let (_dir, archive) = open_temp();
+        let alice = Jid::new(ALICE);
+        archive.queue_media(&outgoing_photo(ALICE, "P1", 10, None), Path::new("/x/a.jpg")).unwrap();
+        assert_eq!(archive.message(&alice, &MessageId::new("P1")).unwrap().unwrap().message.raw, None);
+
+        assert!(archive.set_raw(&alice, &MessageId::new("P1"), &[7, 7, 7]).unwrap());
+        assert!(archive.set_raw(&alice, &MessageId::new("P1"), &[8, 8]).unwrap(), "replaces");
+        let full = archive.message(&alice, &MessageId::new("P1")).unwrap().unwrap();
+        assert_eq!(full.message.raw.as_deref(), Some(&[8, 8][..]));
+        assert!(!archive.set_raw(&alice, &MessageId::new("nobody"), &[1]).unwrap());
+    }
+
+    #[test]
+    fn a_version_1_archive_is_upgraded_in_place_and_keeps_its_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("archive.db");
+        {
+            let conn = connect(&path, &key(), Access::ReadWrite).unwrap();
+            conn.execute_batch(schema::V1).unwrap();
+            conn.execute_batch("PRAGMA user_version = 1;").unwrap();
+            conn.execute(
+                "INSERT INTO message (chat, id, sender, from_me, ts, kind, status, body)
+                 VALUES (?1, 'OLD1', ?1, 0, 1000, 0, 2, 'mensagem de antes')",
+                [ALICE],
+            )
+            .unwrap();
+        }
+        let archive = Archive::open(&path, &key()).unwrap();
+        let page = archive.page(&Jid::new(ALICE), None, 10).unwrap();
+        assert_eq!(page.messages.len(), 1);
+        assert_eq!(page.messages[0].message.text.as_deref(), Some("mensagem de antes"));
+        assert_eq!(page.messages[0].message.media, None);
+
+        archive.queue_media(&outgoing_photo(ALICE, "P1", 2, None), Path::new("/x/a.jpg")).unwrap();
+        assert_eq!(archive.pending_media(10).unwrap().len(), 1);
+        let version: i64 = archive.read().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(version, schema::LATEST);
+    }
+
+    #[test]
+    fn the_media_outbox_query_walks_only_the_few_pending_rows() {
+        let (_dir, archive) = open_temp();
+        let conn = archive.read();
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {PENDING_MEDIA}")).unwrap();
+        let plan: Vec<String> = stmt
+            .query_map(named_params! { ":limit": 10_i64 }, |row| row.get::<_, String>(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let plan = plan.join(" | ");
+        // The planner starts from the partial index of pending messages and looks
+        // each attachment up by its key: the same few rows as the text outbox.
+        assert!(plan.contains("message_pending"), "scans the whole table: {plan}");
+    }
+}

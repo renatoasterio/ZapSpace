@@ -1,0 +1,177 @@
+//! The list of accounts, in tab order.
+//!
+//! It holds only what the user chose (a label and a colour) and an id. Phone
+//! numbers and names stay inside each account's encrypted archive.
+
+use std::fs;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use zapspace_model::{AccountId, Rgb};
+
+use crate::CoreError;
+
+const VERSION: u32 = 1;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountRecord {
+    pub id: AccountId,
+    pub label: String,
+    pub color: Rgb,
+}
+
+#[derive(Serialize, Deserialize)]
+struct File {
+    version: u32,
+    accounts: Vec<AccountRecord>,
+}
+
+/// The registry file, read once and written whole on every change.
+#[derive(Debug)]
+pub struct Registry {
+    path: PathBuf,
+    accounts: Vec<AccountRecord>,
+}
+
+impl Registry {
+    /// Loads the file, or starts empty if there is none yet. A damaged file is
+    /// an error rather than silently becoming an empty list: that would hide
+    /// every account from the user.
+    pub fn load(path: &Path) -> Result<Self, CoreError> {
+        let accounts = match fs::read(path) {
+            Ok(bytes) => {
+                let file: File =
+                    serde_json::from_slice(&bytes).map_err(|error| CoreError::Registry(error.to_string()))?;
+                if file.version > VERSION {
+                    return Err(CoreError::Registry(format!("written by a newer version (format {})", file.version)));
+                }
+                file.accounts
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => return Err(CoreError::io("read the account list", error)),
+        };
+        Ok(Self { path: path.to_path_buf(), accounts })
+    }
+
+    pub fn accounts(&self) -> &[AccountRecord] {
+        &self.accounts
+    }
+
+    pub fn add(&mut self, record: AccountRecord) -> Result<(), CoreError> {
+        self.accounts.push(record);
+        self.save()
+    }
+
+    pub fn remove(&mut self, id: AccountId) -> Result<bool, CoreError> {
+        let before = self.accounts.len();
+        self.accounts.retain(|record| record.id != id);
+        let removed = self.accounts.len() != before;
+        if removed {
+            self.save()?;
+        }
+        Ok(removed)
+    }
+
+    pub fn update(&mut self, id: AccountId, label: &str, color: Rgb) -> Result<bool, CoreError> {
+        let Some(record) = self.accounts.iter_mut().find(|record| record.id == id) else {
+            return Ok(false);
+        };
+        record.label = label.to_owned();
+        record.color = color;
+        self.save()?;
+        Ok(true)
+    }
+
+    /// Writes a temporary file, flushes it, and renames it over the real one,
+    /// so a crash leaves either the old list or the new one, never half.
+    fn save(&self) -> Result<(), CoreError> {
+        let file = File { version: VERSION, accounts: self.accounts.clone() };
+        let bytes = serde_json::to_vec_pretty(&file).map_err(|error| CoreError::Registry(error.to_string()))?;
+        let io = |error| CoreError::io("save the account list", error);
+
+        let mut temporary = self.path.clone().into_os_string();
+        temporary.push(".tmp");
+        let temporary = PathBuf::from(temporary);
+        {
+            let mut out = open_private(&temporary).map_err(io)?;
+            out.write_all(&bytes).map_err(io)?;
+            out.sync_all().map_err(io)?;
+        }
+        fs::rename(&temporary, &self.path).map_err(io)?;
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn open_private(path: &Path) -> std::io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)
+}
+
+#[cfg(not(unix))]
+fn open_private(path: &Path) -> std::io::Result<fs::File> {
+    fs::OpenOptions::new().write(true).create(true).truncate(true).open(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(n: u128, label: &str) -> AccountRecord {
+        AccountRecord { id: AccountId::from_u128(n), label: label.into(), color: Rgb(1, 2, 3) }
+    }
+
+    #[test]
+    fn a_missing_file_is_an_empty_registry() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Registry::load(&dir.path().join("accounts.json")).unwrap();
+        assert!(registry.accounts().is_empty());
+    }
+
+    #[test]
+    fn changes_survive_a_reload_and_keep_their_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("accounts.json");
+        let mut registry = Registry::load(&path).unwrap();
+        registry.add(record(1, "Empresa")).unwrap();
+        registry.add(record(2, "Cliente")).unwrap();
+        registry.add(record(3, "Pessoal")).unwrap();
+        assert!(registry.update(AccountId::from_u128(2), "Cliente X", Rgb(9, 9, 9)).unwrap());
+        assert!(registry.remove(AccountId::from_u128(1)).unwrap());
+        assert!(!registry.remove(AccountId::from_u128(1)).unwrap());
+
+        let reloaded = Registry::load(&path).unwrap();
+        let labels: Vec<_> = reloaded.accounts().iter().map(|r| r.label.as_str()).collect();
+        assert_eq!(labels, ["Cliente X", "Pessoal"]);
+        assert_eq!(reloaded.accounts()[0].color, Rgb(9, 9, 9));
+        assert!(!dir.path().join("accounts.json.tmp").exists());
+    }
+
+    #[test]
+    fn a_damaged_file_is_reported_not_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("accounts.json");
+        fs::write(&path, b"{ not json").unwrap();
+        assert!(matches!(Registry::load(&path), Err(CoreError::Registry(_))));
+        assert_eq!(fs::read(&path).unwrap(), b"{ not json");
+    }
+
+    #[test]
+    fn a_file_from_the_future_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("accounts.json");
+        fs::write(&path, br#"{"version": 99, "accounts": []}"#).unwrap();
+        assert!(matches!(Registry::load(&path), Err(CoreError::Registry(_))));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_file_is_private_to_the_user() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("accounts.json");
+        Registry::load(&path).unwrap().add(record(1, "x")).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
+    }
+}

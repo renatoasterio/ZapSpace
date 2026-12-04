@@ -1,0 +1,1488 @@
+//! The windows over the main one: add an account, edit one, remove one, and
+//! the window that lists them all.
+
+use eframe::egui::{self, Color32, Context, Key, Rect, RichText, Sense, Stroke, Ui, pos2, vec2};
+use zapspace_model::{Cursor, LinkState, MediaPart, Message, MessageKind, Rgb, StoredMessage};
+use zapspace_store::MediaShelf;
+use zapspace_wa::{PrivacyKind, PrivacyRule, SettingChange};
+
+use super::icons::{self, Icon};
+use super::media::Thumbs;
+use super::paint;
+use super::rail;
+use crate::engine::{ACCOUNT_COLORS, Control};
+use crate::fonts;
+use crate::format;
+use crate::open::{Busy, Want};
+use crate::state::{AccountTab, ContactCard, Model, Scope, SettingsState};
+use crate::theme::{Palette, account_color, on_color};
+
+/// Width of the contents of the small windows, in points.
+const WIDTH: f32 = 400.0;
+/// And of the one that says who a chat is with.
+const CONTACT: f32 = 460.0;
+/// An hour, in milliseconds.
+const HOUR: i64 = 60 * 60 * 1000;
+/// And of the one that lists the accounts.
+const WIDE: f32 = 520.0;
+
+/// The windows the command line can ask for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Add,
+    Edit,
+    Remove,
+    Manage,
+    Settings,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Open {
+    #[default]
+    Nothing,
+    Add,
+    /// The account at this position in the model's tabs.
+    Edit(usize),
+    Remove(usize),
+    Manage,
+    /// Start a conversation with a number, from the account at this position.
+    NewChat(usize),
+    /// Who the chat on screen is with.
+    Contact,
+    /// What the account at this position is set to on WhatsApp.
+    Settings(usize),
+}
+
+/// What the window that says who a chat is with is showing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Page {
+    /// Who it is, and what can be done.
+    #[default]
+    Card,
+    /// The attachments of one kind the chat holds.
+    Shelf(MediaShelf),
+    /// The question before the chat is deleted.
+    Delete,
+}
+
+/// The attachments read so far for the page that lists them.
+#[derive(Default)]
+struct Shelf {
+    items: Vec<StoredMessage>,
+    /// Where the next, older page starts; `None` once the first was read and there is no more.
+    older: Option<Cursor>,
+    read: bool,
+    thumbs: Thumbs,
+}
+
+/// How many attachments are read at a time.
+const SHELF_PAGE: usize = 60;
+/// Pictures across the page that lists them.
+const ACROSS: usize = 4;
+
+pub struct Dialogs {
+    open: Open,
+    page: Page,
+    shelf: Shelf,
+    /// What the window that says who a chat is with shows.
+    card: Option<ContactCard>,
+    /// The choices of how long to mute are on show.
+    muting: bool,
+    /// The number was copied since the window opened.
+    copied: bool,
+    label: String,
+    phone: String,
+    color: Rgb,
+    /// Also take this device off the phone's linked devices when removing.
+    unlink: bool,
+    /// The name field takes the cursor the first time the window is drawn.
+    focus_name: bool,
+    /// The name and the line about itself being written in the account's settings.
+    own_name: String,
+    own_about: String,
+    /// What those two were filled from: when the server tells something else, they follow.
+    own_filled: Option<(Option<String>, Option<String>)>,
+}
+
+/// What the user chose in a window this frame.
+enum Outcome {
+    Stay,
+    Close,
+    Add,
+    Save(usize),
+    Remove(usize),
+    Open(Open),
+    /// Start a conversation with this number, from the account at this position.
+    Start(usize, String),
+    /// Pin the chat on screen, or let it go.
+    Pin(bool),
+    Mute(Quiet),
+    /// Show another page of the window that says who a chat is with.
+    Page(Page),
+    /// Open an attachment of the chat on screen.
+    Media(Box<Message>, MediaPart, Want),
+    /// Delete the chat on screen from this computer.
+    DeleteChat,
+    /// Change a setting of the account at this position, on WhatsApp.
+    Setting(usize, SettingChange),
+    /// Ask again what the account at this position is set to.
+    AskSettings(usize),
+}
+
+/// For how long a chat is to keep quiet.
+#[derive(Clone, Copy)]
+enum Quiet {
+    /// So many milliseconds from now.
+    For(i64),
+    Always,
+    /// Not any more.
+    Ring,
+}
+
+impl Default for Dialogs {
+    fn default() -> Self {
+        Self {
+            open: Open::Nothing,
+            page: Page::Card,
+            shelf: Shelf::default(),
+            card: None,
+            muting: false,
+            copied: false,
+            label: String::new(),
+            phone: String::new(),
+            color: ACCOUNT_COLORS[0],
+            unlink: false,
+            focus_name: false,
+            own_name: String::new(),
+            own_about: String::new(),
+            own_filled: None,
+        }
+    }
+}
+
+impl Dialogs {
+    pub fn is_open(&self) -> bool {
+        self.open != Open::Nothing
+    }
+
+    /// Opens the window the command line asked for, on the account on screen (or the first).
+    pub fn open_kind(&mut self, kind: Kind, model: &mut Model) {
+        let tab = match model.scope {
+            Scope::Account(index) => index,
+            Scope::All => 0,
+        };
+        match kind {
+            Kind::Add => self.add(model.tabs.len()),
+            Kind::Manage => self.open = Open::Manage,
+            Kind::Edit => self.edit(model, tab),
+            Kind::Remove => self.remove(model, tab),
+            Kind::Settings => self.settings(model, tab),
+        }
+    }
+
+    /// Opens the window that adds a number, with the next free name and colour.
+    pub fn add(&mut self, existing: usize) {
+        self.open = Open::Add;
+        self.label = format!("Conta {}", existing + 1);
+        self.phone.clear();
+        self.color = ACCOUNT_COLORS[existing % ACCOUNT_COLORS.len()];
+        self.focus_name = true;
+    }
+
+    pub fn edit(&mut self, model: &Model, tab: usize) {
+        let Some(account) = model.tabs.get(tab) else {
+            return;
+        };
+        self.open = Open::Edit(tab);
+        self.label = account.profile.label.clone();
+        self.color = account.profile.color;
+        self.focus_name = true;
+    }
+
+    pub fn remove(&mut self, model: &Model, tab: usize) {
+        if tab < model.tabs.len() {
+            self.open = Open::Remove(tab);
+            self.unlink = true;
+        }
+    }
+
+    pub fn manage(&mut self) {
+        self.open = Open::Manage;
+    }
+
+    /// Opens what an account is set to on WhatsApp, asking the server for it.
+    pub fn settings(&mut self, model: &mut Model, tab: usize) {
+        if tab < model.tabs.len() {
+            self.open = Open::Settings(tab);
+            self.own_filled = None;
+            model.ask_settings(tab);
+        }
+    }
+
+    /// Opens the window that starts a conversation with a number: from the account on
+    /// screen, or, with every account on screen, from the first that is connected.
+    pub fn new_chat(&mut self, model: &Model) {
+        let tab = match model.scope {
+            Scope::Account(index) => Some(index),
+            Scope::All => model
+                .current_chat()
+                .map(|(tab, _)| tab)
+                .or_else(|| model.tabs.iter().position(|tab| tab.link.is_online()))
+                .or((!model.tabs.is_empty()).then_some(0)),
+        };
+        if let Some(tab) = tab {
+            self.open = Open::NewChat(tab);
+            self.phone.clear();
+            self.focus_name = true;
+        }
+    }
+
+    /// Opens the window that says who the chat on screen is with.
+    pub fn contact(&mut self, model: &mut Model) {
+        self.card = model.contact_card();
+        // Who is blocked is asked once per account, the first time somebody's card is opened.
+        if let Some(card) = &self.card
+            && !card.group
+            && model.tabs[card.tab].settings_state == SettingsState::Unasked
+        {
+            model.ask_settings(card.tab);
+        }
+        (self.muting, self.copied) = (false, false);
+        (self.page, self.shelf) = (Page::Card, Shelf::default());
+        if self.card.is_some() {
+            self.open = Open::Contact;
+        }
+    }
+
+    /// The digits of the phone typed, if it can be a number with country code.
+    fn phone_digits(&self) -> Option<String> {
+        let digits: String = self.phone.chars().filter(char::is_ascii_digit).collect();
+        (10..=15).contains(&digits.len()).then_some(digits)
+    }
+
+    /// A number was typed but cannot be a phone number yet.
+    fn phone_incomplete(&self) -> bool {
+        !self.phone.trim().is_empty() && self.phone_digits().is_none()
+    }
+
+    pub fn show(&mut self, ctx: &Context, control: &Control, model: &mut Model) {
+        if !self.is_open() {
+            return;
+        }
+        let palette = Palette::of(ctx.global_style().visuals.dark_mode);
+        let width = match self.open {
+            Open::Manage => WIDE,
+            Open::Contact | Open::Settings(_) => CONTACT,
+            _ => WIDTH,
+        };
+        let frame = egui::Frame::new()
+            .fill(palette.panel)
+            .stroke(Stroke::new(1.0, palette.line))
+            .corner_radius(18)
+            .inner_margin(egui::Margin::same(26))
+            .shadow(egui::Shadow { offset: [0, 14], blur: 40, spread: 0, color: Color32::from_black_alpha(120) });
+
+        let mut outcome = Outcome::Stay;
+        let modal = egui::Modal::new(egui::Id::unique("account-window")).frame(frame).show(ctx, |ui| {
+            ui.set_width(width);
+            ui.spacing_mut().item_spacing.y = 6.0;
+            outcome = match self.open {
+                Open::Add => self.add_form(ui, &palette),
+                Open::Edit(tab) => self.edit_form(ui, model, tab, &palette),
+                Open::Remove(tab) => self.remove_form(ui, model, tab, &palette),
+                Open::Manage => manage_list(ui, model, &palette),
+                Open::NewChat(tab) => self.new_chat_form(ui, model, tab, &palette),
+                Open::Contact => self.contact_form(ui, model, &palette),
+                Open::Settings(tab) => self.settings_form(ui, model, tab, &palette),
+                Open::Nothing => Outcome::Close,
+            };
+        });
+        if modal.should_close() {
+            outcome = Outcome::Close;
+        }
+
+        match outcome {
+            Outcome::Stay => {}
+            Outcome::Close => self.open = Open::Nothing,
+            Outcome::Open(Open::Add) => self.add(model.tabs.len()),
+            Outcome::Open(Open::Edit(tab)) => self.edit(model, tab),
+            Outcome::Open(Open::Remove(tab)) => self.remove(model, tab),
+            Outcome::Open(Open::Settings(tab)) => self.settings(model, tab),
+            Outcome::Setting(tab, change) => model.change_setting(tab, change),
+            Outcome::AskSettings(tab) => model.ask_settings(tab),
+            Outcome::Open(other) => self.open = other,
+            Outcome::Pin(pinned) => model.pin_current(pinned),
+            Outcome::Page(page) => {
+                // The counts are read again on the way back: something may have arrived.
+                if page == Page::Card {
+                    self.card = model.contact_card();
+                }
+                (self.page, self.shelf) = (page, Shelf::default());
+            }
+            Outcome::Media(message, part, want) => model.open_media(&message, part, want),
+            Outcome::DeleteChat => {
+                model.delete_current_chat();
+                self.open = Open::Nothing;
+            }
+            Outcome::Mute(Quiet::Ring) => model.unmute_current(),
+            Outcome::Mute(Quiet::Always) => model.mute_current(None),
+            Outcome::Mute(Quiet::For(millis)) => model.mute_current(Some(millis)),
+            Outcome::Start(tab, phone) => {
+                model.start_chat(tab, &phone);
+                self.open = Open::Nothing;
+            }
+            Outcome::Add => {
+                model.follow_next_account();
+                control.add_account(self.label.trim().to_owned(), self.color, self.phone_digits());
+                self.open = Open::Nothing;
+            }
+            Outcome::Save(tab) => {
+                model.set_appearance(tab, self.label.trim(), self.color);
+                self.open = Open::Nothing;
+            }
+            Outcome::Remove(tab) => {
+                if let Some(account) = model.tabs.get(tab) {
+                    control.remove_account(account.handle.id(), self.unlink);
+                }
+                self.open = Open::Nothing;
+            }
+        }
+    }
+
+    // -- the forms -----------------------------------------------------------
+
+    fn add_form(&mut self, ui: &mut Ui, palette: &Palette) -> Outcome {
+        heading(ui, palette, "Adicionar número");
+        hint(
+            ui,
+            palette,
+            "Dê um nome e uma cor ao número. Eles aparecem na barra lateral, na lista e nas mensagens que você escreve.",
+        );
+        ui.add_space(10.0);
+        let name = self.name_field(ui, palette);
+        self.color_field(ui, palette);
+
+        ui.label(RichText::new("Número do celular (opcional)").font(fonts::medium(12.5)).color(palette.weak));
+        let phone = ui.add(
+            egui::TextEdit::singleline(&mut self.phone)
+                .font(fonts::regular(14.5))
+                .hint_text("5511999990000")
+                .desired_width(f32::INFINITY)
+                .margin(vec2(12.0, 9.0)),
+        );
+        hint(
+            ui,
+            palette,
+            "Por padrão você lê um QR code com o celular. Se preferir digitar um código no celular, informe o número com DDI.",
+        );
+        if self.phone_incomplete() {
+            ui.label(RichText::new("O número parece incompleto.").color(palette.warning_text).size(12.0));
+        }
+        ui.add_space(14.0);
+
+        let ready = !self.label.trim().is_empty() && !self.phone_incomplete();
+        let enter = ui.input(|input| input.key_pressed(Key::Enter)) && (name.lost_focus() || phone.lost_focus());
+        let mut outcome = Outcome::Stay;
+        ui.horizontal(|ui| {
+            let accent = account_color(self.color);
+            if primary(ui, "Vincular", accent, ready).clicked() || (enter && ready) {
+                outcome = Outcome::Add;
+            }
+            if secondary(ui, "Cancelar").clicked() {
+                outcome = Outcome::Close;
+            }
+        });
+        outcome
+    }
+
+    fn new_chat_form(&mut self, ui: &mut Ui, model: &Model, tab: usize, palette: &Palette) -> Outcome {
+        let Some(account) = model.tabs.get(tab) else {
+            return Outcome::Close;
+        };
+        heading(ui, palette, "Nova conversa");
+        hint(ui, palette, "Digite o número com o código do país e o DDD. Espaços, traços e o + são ignorados.");
+        ui.add_space(10.0);
+        let mut outcome = Outcome::Stay;
+        if model.tabs.len() > 1 {
+            ui.label(RichText::new("Escrever como").font(fonts::medium(12.5)).color(palette.weak));
+            ui.horizontal_wrapped(|ui| {
+                for (index, other) in model.tabs.iter().enumerate() {
+                    let color = account_color(other.profile.color);
+                    let chosen = index == tab;
+                    let ink = if chosen { on_color(color) } else { palette.text };
+                    let button =
+                        egui::Button::new(RichText::new(&other.profile.label).font(fonts::medium(13.0)).color(ink))
+                            .fill(if chosen { color } else { palette.raised })
+                            .corner_radius(14)
+                            .min_size(vec2(0.0, 28.0));
+                    if ui.add(button).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !chosen {
+                        outcome = Outcome::Open(Open::NewChat(index));
+                    }
+                }
+            });
+            ui.add_space(6.0);
+        }
+        ui.label(RichText::new("Número do celular").font(fonts::medium(12.5)).color(palette.weak));
+        let phone = ui.add(
+            egui::TextEdit::singleline(&mut self.phone)
+                .font(fonts::regular(14.5))
+                .hint_text("+55 11 91234-1235")
+                .desired_width(f32::INFINITY)
+                .margin(vec2(12.0, 9.0))
+                .char_limit(24),
+        );
+        if std::mem::take(&mut self.focus_name) {
+            phone.request_focus();
+        }
+        let online = account.link.is_online();
+        if !online {
+            ui.label(
+                RichText::new(format!("\"{}\" não está conectada agora.", account.profile.label))
+                    .color(palette.warning_text)
+                    .size(12.0),
+            );
+        } else if self.phone_incomplete() {
+            ui.label(RichText::new("O número parece incompleto.").color(palette.warning_text).size(12.0));
+        }
+        ui.add_space(14.0);
+        let digits = self.phone_digits();
+        let ready = online && digits.is_some();
+        let enter = ui.input(|input| input.key_pressed(Key::Enter)) && phone.lost_focus();
+        ui.horizontal(|ui| {
+            let accent = account_color(account.profile.color);
+            if (primary(ui, "Conversar", accent, ready).clicked() || (enter && ready))
+                && let Some(digits) = digits
+            {
+                outcome = Outcome::Start(tab, digits);
+            }
+            if secondary(ui, "Cancelar").clicked() {
+                outcome = Outcome::Close;
+            }
+        });
+        outcome
+    }
+
+    fn contact_form(&mut self, ui: &mut Ui, model: &Model, palette: &Palette) -> Outcome {
+        match self.page {
+            Page::Card => {}
+            Page::Shelf(which) => return self.shelf_form(ui, model, palette, which),
+            Page::Delete => return self.delete_form(ui, model, palette),
+        }
+        let Some(card) = &self.card else {
+            return Outcome::Close;
+        };
+        let Some(tab) = model.tabs.get(card.tab) else {
+            return Outcome::Close;
+        };
+        if !model.is_open(card.tab, &card.jid) {
+            return Outcome::Close;
+        }
+        let accent = account_color(tab.profile.color);
+        let muted = model.muted_now();
+        let pinned = model.current_row().is_some_and(|row| row.chat.pinned);
+        let phone = card.phone.as_ref().filter(|_| !card.group);
+        let mut outcome = Outcome::Stay;
+        let mut copy = false;
+        let mut choose = self.muting;
+
+        // The window is as tall as the main one lets it be, whatever is in it: a height
+        // that followed its contents left the lines under the buttons a slit to scroll in.
+        let tall = (ui.ctx().content_rect().height() - 100.0).clamp(300.0, 720.0);
+        let bottom = ui.cursor().top() + tall;
+        ui.set_min_height(tall);
+
+        // Who it is: the face, the name, the number, and the way out in the corner.
+        let (top, _) = ui.allocate_exact_size(vec2(ui.available_width(), 132.0), Sense::hover());
+        let center = pos2(top.center().x, top.top() + 66.0);
+        match model.faces.borrow_mut().get(ui.ctx(), &tab.handle, &card.jid) {
+            Some(texture) => paint::face(ui.painter(), center, 60.0, texture),
+            None => paint::avatar(ui.painter(), center, 60.0, card.tint, &card.initials),
+        }
+        let close = Rect::from_min_size(top.left_top(), vec2(36.0, 36.0));
+        let leave = ui.interact(close, egui::Id::unique("contact-close"), Sense::click());
+        let fill = if leave.hovered() { palette.hover } else { palette.raised };
+        ui.painter().circle_filled(close.center(), 18.0, fill);
+        icons::draw(ui.painter(), close.center(), 17.0, Icon::Close, palette.text);
+        if leave.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            outcome = Outcome::Close;
+        }
+        ui.vertical_centered(|ui| {
+            ui.label(RichText::new(&card.title).font(fonts::bold(22.0)).color(palette.text));
+            let under = if card.group { Some("Grupo".to_owned()) } else { card.phone.clone() };
+            if let Some(under) = under.filter(|under| *under != card.title) {
+                ui.label(RichText::new(under).font(fonts::regular(15.0)).color(palette.weak));
+            }
+        });
+        ui.add_space(12.0);
+
+        // What is done most, one tap away.
+        let mut tiles = vec![
+            (Icon::Bell, if muted.is_some() { "Reativar som" } else { "Silenciar" }, 0),
+            (Icon::Pin, if pinned { "Desafixar" } else { "Fixar" }, 1),
+        ];
+        if phone.is_some() {
+            tiles.push((Icon::Copy, if self.copied { "Copiado" } else { "Copiar número" }, 2));
+        }
+        let gap = 8.0;
+        let width = (ui.available_width() - gap * (tiles.len() as f32 - 1.0)) / tiles.len() as f32;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for (icon, label, what) in tiles {
+                if tile(ui, palette, width, icon, label, accent).clicked() {
+                    match what {
+                        0 if muted.is_some() => outcome = Outcome::Mute(Quiet::Ring),
+                        0 => choose = !choose,
+                        1 => outcome = Outcome::Pin(!pinned),
+                        _ => copy = true,
+                    }
+                }
+            }
+        });
+        ui.add_space(10.0);
+
+        if choose {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                let mut choices = vec![
+                    ("8 horas", Quiet::For(8 * HOUR)),
+                    ("1 semana", Quiet::For(7 * 24 * HOUR)),
+                    ("Sempre", Quiet::Always),
+                ];
+                if muted.is_some() {
+                    choices.push(("Reativar som", Quiet::Ring));
+                }
+                for (label, quiet) in choices {
+                    if secondary(ui, label).clicked() {
+                        outcome = Outcome::Mute(quiet);
+                    }
+                }
+            });
+            ui.add_space(10.0);
+        }
+
+        let room = (bottom - ui.cursor().top()).max(80.0);
+        let lines = egui::ScrollArea::vertical().max_height(room).min_scrolled_height(room).auto_shrink([false, true]);
+        lines.show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            if let Some(phone) = phone {
+                group(ui, palette, |ui| {
+                    let own = card.own.as_ref().map(|own| format!("~{own}"));
+                    let line = Line { title: phone, under: own.as_deref(), big: true, ..Line::default() };
+                    if row(ui, palette, &line, Some(Icon::Copy)).clicked() {
+                        copy = true;
+                    }
+                    divider(ui, palette);
+                    let saved = card.saved.as_deref().unwrap_or("Não está na agenda");
+                    row(ui, palette, &Line { title: "Nome na agenda", value: Some(saved), ..Line::default() }, None);
+                });
+                ui.add_space(12.0);
+            }
+
+            group(ui, palette, |ui| {
+                let counts = [
+                    (Icon::Photo, "Fotos e vídeos", card.counts.pictures),
+                    (Icon::Wave, "Áudios", card.counts.sounds),
+                    (Icon::File, "Documentos", card.counts.documents),
+                ];
+                for (index, (icon, title, count)) in counts.into_iter().enumerate() {
+                    if index > 0 {
+                        divider(ui, palette);
+                    }
+                    let value = if count == 0 { "Nenhum".to_owned() } else { count.to_string() };
+                    let line = Line { icon: Some(icon), title, value: Some(&value), ..Line::default() };
+                    let which = [MediaShelf::Pictures, MediaShelf::Sounds, MediaShelf::Documents][index];
+                    if row(ui, palette, &line, (count > 0).then_some(Icon::ChevronRight)).clicked() {
+                        outcome = Outcome::Page(Page::Shelf(which));
+                    }
+                }
+            });
+            ui.add_space(12.0);
+
+            group(ui, palette, |ui| {
+                let value = model.mute_text(muted);
+                let line = Line { icon: Some(Icon::Bell), title: "Silenciar", value: Some(&value), ..Line::default() };
+                if row(ui, palette, &line, Some(Icon::ChevronRight)).clicked() {
+                    choose = !choose;
+                }
+                divider(ui, palette);
+                let value = if pinned { "Sim" } else { "Não" };
+                let line =
+                    Line { icon: Some(Icon::Pin), title: "Fixar no topo", value: Some(value), ..Line::default() };
+                if row(ui, palette, &line, Some(Icon::ChevronRight)).clicked() {
+                    outcome = Outcome::Pin(!pinned);
+                }
+                divider(ui, palette);
+                let line = Line { title: "Conversa pela conta", value: Some(&tab.profile.label), ..Line::default() };
+                row(ui, palette, &line, None);
+            });
+            ui.add_space(12.0);
+
+            group(ui, palette, |ui| {
+                let line = Line {
+                    icon: Some(Icon::Lock),
+                    title: "Criptografia",
+                    under: Some(
+                        "O WhatsApp protege as mensagens de ponta a ponta. Neste Mac elas ficam guardadas cifradas.",
+                    ),
+                    ..Line::default()
+                };
+                row(ui, palette, &line, None);
+            });
+            ui.add_space(12.0);
+
+            group(ui, palette, |ui| {
+                let line = Line {
+                    icon: Some(Icon::Trash),
+                    title: "Apagar conversa",
+                    under: Some("Apaga a conversa no WhatsApp (celular incluído) e os arquivos dela neste Mac."),
+                    ..Line::default()
+                };
+                if row(ui, palette, &line, Some(Icon::ChevronRight)).clicked() {
+                    outcome = Outcome::Page(Page::Delete);
+                }
+                if !card.group {
+                    divider(ui, palette);
+                    let listed = model.blocked_as(card.tab, &card.jid);
+                    let (title, under, change) = match &listed {
+                        Some(Some(listed)) => (
+                            "Desbloquear contato",
+                            "Esta pessoa está bloqueada: não consegue escrever nem ligar para esta conta.",
+                            Some(SettingChange::Unblock(listed.clone())),
+                        ),
+                        Some(None) => (
+                            "Bloquear contato",
+                            "Quem está bloqueado não consegue escrever nem ligar para esta conta.",
+                            Some(SettingChange::Block(card.jid.clone())),
+                        ),
+                        None => ("Bloquear contato", "Conecte a conta para saber quem está bloqueado.", None),
+                    };
+                    let line = Line { icon: Some(Icon::Warning), title, under: Some(under), ..Line::default() };
+                    let more = change.is_some().then_some(Icon::ChevronRight);
+                    if row(ui, palette, &line, more).clicked()
+                        && let Some(change) = change
+                    {
+                        outcome = Outcome::Setting(card.tab, change);
+                    }
+                }
+            });
+        });
+
+        if copy && let Some(phone) = phone {
+            ui.ctx().copy_text(phone.clone());
+            self.copied = true;
+        }
+        if matches!(outcome, Outcome::Mute(_)) {
+            choose = false;
+        }
+        self.muting = choose;
+        outcome
+    }
+
+    /// The chat the window is about, if it is still the one on screen.
+    fn card_on_screen<'a>(&'a self, model: &'a Model) -> Option<(&'a ContactCard, &'a AccountTab)> {
+        let card = self.card.as_ref()?;
+        let tab = model.tabs.get(card.tab)?;
+        model.is_open(card.tab, &card.jid).then_some((card, tab))
+    }
+
+    /// The page that lists the attachments of one kind, the newest first.
+    fn shelf_form(&mut self, ui: &mut Ui, model: &Model, palette: &Palette, which: MediaShelf) -> Outcome {
+        let Some(card) = &self.card else {
+            return Outcome::Close;
+        };
+        let Some(tab) = model.tabs.get(card.tab).filter(|_| model.is_open(card.tab, &card.jid)) else {
+            return Outcome::Close;
+        };
+        let (account, archive) = (tab.handle.id(), tab.handle.archive());
+        let accent = account_color(tab.profile.color);
+        let shelf = &mut self.shelf;
+        let mut outcome = Outcome::Stay;
+        let tall = (ui.ctx().content_rect().height() - 100.0).clamp(300.0, 720.0);
+        let bottom = ui.cursor().top() + tall;
+        ui.set_min_height(tall);
+
+        let (title, count) = match which {
+            MediaShelf::Pictures => ("Fotos e vídeos", card.counts.pictures),
+            MediaShelf::Sounds => ("Áudios", card.counts.sounds),
+            MediaShelf::Documents => ("Documentos", card.counts.documents),
+        };
+        ui.horizontal(|ui| {
+            if secondary(ui, "Voltar").clicked() {
+                outcome = Outcome::Page(Page::Card);
+            }
+            ui.add_space(6.0);
+            ui.label(RichText::new(title).font(fonts::bold(18.0)).color(palette.text));
+            ui.label(RichText::new(count.to_string()).font(fonts::regular(14.0)).color(palette.weak));
+        });
+        hint(ui, palette, &format!("De {}, do mais novo ao mais antigo.", card.title));
+        ui.add_space(8.0);
+
+        let mut more = !shelf.read;
+        shelf.thumbs.begin_frame();
+        let room = (bottom - ui.cursor().top()).max(80.0);
+        let area = egui::ScrollArea::vertical().max_height(room).min_scrolled_height(room).auto_shrink([false, false]);
+        area.show(ui, |ui| {
+            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+            if shelf.read && shelf.items.is_empty() {
+                ui.add_space(40.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        RichText::new("Esta conversa não tem nada disso guardado.")
+                            .font(fonts::regular(13.5))
+                            .color(palette.weak),
+                    );
+                });
+                return;
+            }
+            let last = shelf.items.len().saturating_sub(1);
+            if which == MediaShelf::Pictures {
+                let gap = 4.0;
+                let side = ((ui.available_width() - gap * (ACROSS as f32 - 1.0)) / ACROSS as f32).floor();
+                for (line, items) in shelf.items.chunks(ACROSS).enumerate() {
+                    let (strip, _) = ui.allocate_exact_size(vec2(ui.available_width(), side + gap), Sense::hover());
+                    if !ui.is_rect_visible(strip) {
+                        continue;
+                    }
+                    for (column, stored) in items.iter().enumerate() {
+                        let at = pos2(strip.left() + column as f32 * (side + gap), strip.top());
+                        let rect = Rect::from_min_size(at, vec2(side, side));
+                        let id = egui::Id::unique(("shelf-picture", stored.seq));
+                        let click = ui.interact(rect, id, Sense::click());
+                        let message = &stored.message;
+                        let painter = ui.painter();
+                        let seq = stored.seq;
+                        match shelf.thumbs.get(ui.ctx(), account, seq, || archive.thumbnail(seq).ok().flatten()) {
+                            Some((texture, size)) => {
+                                let uv = paint::cover_uv(size, rect.size());
+                                paint::picture(painter, rect, 8.0, texture, uv, Color32::WHITE);
+                            }
+                            None => {
+                                painter.rect_filled(rect, 8.0, palette.raised);
+                                icons::draw(painter, rect.center(), 22.0, Icon::Photo, palette.weak);
+                            }
+                        }
+                        if message.kind == MessageKind::Video {
+                            let length = message.media.as_ref().map_or(0, |info| info.duration_ms);
+                            let label = if length > 0 { format::duration_text(length) } else { "Vídeo".to_owned() };
+                            let band = Rect::from_min_max(pos2(rect.left(), rect.bottom() - 22.0), rect.max);
+                            painter.rect_filled(
+                                band,
+                                egui::CornerRadius { sw: 8, se: 8, ..Default::default() },
+                                Color32::from_black_alpha(130),
+                            );
+                            icons::draw(
+                                painter,
+                                pos2(band.left() + 12.0, band.center().y),
+                                11.0,
+                                Icon::Play,
+                                Color32::WHITE,
+                            );
+                            painter.text(
+                                pos2(band.left() + 22.0, band.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                label,
+                                fonts::medium(11.5),
+                                Color32::WHITE,
+                            );
+                        }
+                        if model.opened.busy_at(account, &card.jid, &message.id, MediaPart::Main) == Busy::Loading {
+                            painter.rect_filled(rect, 8.0, Color32::from_black_alpha(120));
+                            egui::Spinner::new()
+                                .color(Color32::WHITE)
+                                .paint_at(ui, Rect::from_center_size(rect.center(), vec2(22.0, 22.0)));
+                        } else if click.hovered() {
+                            painter.rect_stroke(rect, 8.0, Stroke::new(2.0, accent), egui::StrokeKind::Inside);
+                        }
+                        let when = model.stamp(message.timestamp);
+                        let click = click.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(when);
+                        if click.clicked()
+                            && let Some((want, part)) = Want::by_default(message)
+                        {
+                            outcome = Outcome::Media(Box::new(message.clone()), part, want);
+                        }
+                    }
+                    more |= (line + 1) * ACROSS > last;
+                }
+            } else {
+                for (index, stored) in shelf.items.iter().enumerate() {
+                    let (rect, click) = ui.allocate_exact_size(vec2(ui.available_width(), 58.0), Sense::click());
+                    if !ui.is_rect_visible(rect) {
+                        continue;
+                    }
+                    more |= index == last;
+                    let message = &stored.message;
+                    let info = message.media.as_ref();
+                    let busy = model.opened.busy_at(account, &card.jid, &message.id, MediaPart::Main);
+                    let painter = ui.painter();
+                    if click.hovered() {
+                        painter.rect_filled(rect, 10.0, palette.hover);
+                    }
+                    let badge = pos2(rect.left() + 26.0, rect.center().y);
+                    painter.circle_filled(badge, 19.0, palette.chip_fill(accent));
+                    let icon = match (which, busy) {
+                        (_, Busy::Playing(_)) => Icon::Stop,
+                        (MediaShelf::Documents, _) => Icon::File,
+                        (_, _) if message.kind == MessageKind::Voice => Icon::Mic,
+                        _ => Icon::Wave,
+                    };
+                    icons::draw(painter, badge, 17.0, icon, palette.chip_text(accent));
+                    let name = match (which, info.and_then(|info| info.file_name.as_deref())) {
+                        (MediaShelf::Documents, Some(name)) => name.to_owned(),
+                        _ => format::kind_label(message.kind).to_owned(),
+                    };
+                    let who = if message.from_me {
+                        "Você".to_owned()
+                    } else {
+                        message.sender_name.clone().unwrap_or_else(|| card.title.clone())
+                    };
+                    let what = match (which, info) {
+                        (_, None) => String::new(),
+                        (MediaShelf::Documents, Some(info)) => {
+                            format::file_detail(info.file_name.as_deref(), &info.mime, info.size)
+                        }
+                        (_, Some(info)) if info.duration_ms > 0 => format::duration_text(info.duration_ms),
+                        (_, Some(info)) => format::bytes_text(info.size),
+                    };
+                    let under = match busy {
+                        Busy::Loading => "Baixando…".to_owned(),
+                        Busy::Playing(_) => format!("Tocando · {who}"),
+                        Busy::Idle if what.is_empty() => who,
+                        Busy::Idle => format!("{who} · {what}"),
+                    };
+                    let when = model.stamp(message.timestamp);
+                    let stamp = painter.layout_no_wrap(when, fonts::regular(12.0), palette.weak);
+                    let left = rect.left() + 56.0;
+                    let room = rect.right() - left - stamp.size().x - 16.0;
+                    paint::ellipsized(
+                        painter,
+                        pos2(left, rect.center().y - 9.0),
+                        &name,
+                        fonts::medium(14.0),
+                        palette.text,
+                        room,
+                    );
+                    paint::ellipsized(
+                        painter,
+                        pos2(left, rect.center().y + 10.0),
+                        &under,
+                        fonts::regular(12.5),
+                        palette.weak,
+                        room,
+                    );
+                    painter.galley(
+                        pos2(rect.right() - stamp.size().x - 6.0, rect.center().y - 17.0),
+                        stamp,
+                        palette.weak,
+                    );
+                    if let Busy::Playing(done) = busy {
+                        let track = Rect::from_min_max(
+                            pos2(left, rect.bottom() - 3.0),
+                            pos2(rect.right() - 6.0, rect.bottom() - 1.0),
+                        );
+                        painter.rect_filled(track, 1.0, palette.line);
+                        let mut gone = track;
+                        gone.set_width(track.width() * done.clamp(0.0, 1.0));
+                        painter.rect_filled(gone, 1.0, accent);
+                        ui.ctx().request_repaint();
+                    }
+                    if click.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+                        && let Some((want, part)) = Want::by_default(message)
+                    {
+                        outcome = Outcome::Media(Box::new(message.clone()), part, want);
+                    }
+                }
+            }
+        });
+
+        // The next page is read when the last line of this one comes into view.
+        if more && (!shelf.read || shelf.older.is_some()) {
+            let before = shelf.older.take();
+            if let Ok(page) = archive.media_of(&card.jid, which, before, SHELF_PAGE) {
+                shelf.items.extend(page.messages);
+                shelf.older = page.older;
+                ui.ctx().request_repaint();
+            }
+            shelf.read = true;
+        }
+        outcome
+    }
+
+    /// The question before the chat on screen is deleted from this computer.
+    fn delete_form(&mut self, ui: &mut Ui, model: &Model, palette: &Palette) -> Outcome {
+        let Some((card, tab)) = self.card_on_screen(model) else {
+            return Outcome::Close;
+        };
+        let online = tab.link.is_online();
+        heading(ui, palette, &format!("Apagar a conversa com \"{}\"?", card.title));
+        ui.add_space(4.0);
+        let counts = card.counts;
+        let files = counts.pictures + counts.sounds + counts.documents;
+        let holds = match files {
+            0 => "A conversa será apagada no WhatsApp, em todos os seus aparelhos, e neste Mac.".to_owned(),
+            1 => "A conversa será apagada no WhatsApp, em todos os seus aparelhos, e neste Mac, com o arquivo que ela tem.".to_owned(),
+            many => format!(
+                "A conversa será apagada no WhatsApp, em todos os seus aparelhos, e neste Mac, com os {many} arquivos que ela tem."
+            ),
+        };
+        ui.label(
+            RichText::new(format!("{holds} Não dá para desfazer.")).font(fonts::regular(13.5)).color(palette.text),
+        );
+        ui.add_space(8.0);
+        hint(
+            ui,
+            palette,
+            if online {
+                "Para a outra pessoa nada muda: ela continua com a conversa dela. O que você salvou em Downloads \
+                 fica onde está."
+            } else {
+                "Esta conta está desconectada: conecte-a para apagar a conversa."
+            },
+        );
+        ui.add_space(14.0);
+        let mut outcome = Outcome::Stay;
+        ui.horizontal(|ui| {
+            if primary(ui, "Apagar conversa", palette.alert, online).clicked() {
+                outcome = Outcome::DeleteChat;
+            }
+            if secondary(ui, "Cancelar").clicked() {
+                outcome = Outcome::Page(Page::Card);
+            }
+        });
+        outcome
+    }
+
+    fn settings_form(&mut self, ui: &mut Ui, model: &Model, tab: usize, palette: &Palette) -> Outcome {
+        let Some(account) = model.tabs.get(tab) else {
+            return Outcome::Close;
+        };
+        let accent = account_color(account.profile.color);
+        let mut outcome = Outcome::Stay;
+        heading(ui, palette, &format!("Configurações de {}", account.profile.label));
+        hint(ui, palette, "O que está aqui fica no WhatsApp e vale em todos os aparelhos desta conta.");
+        ui.add_space(8.0);
+
+        let busy = account.settings_state == SettingsState::Asking;
+        let Some(settings) = &account.settings else {
+            let (text, again) = match account.settings_state {
+                SettingsState::Unreachable => {
+                    ("Não foi possível ler as configurações. A conta precisa estar conectada.", true)
+                }
+                _ => ("Lendo as configurações no WhatsApp…", false),
+            };
+            ui.add_space(18.0);
+            ui.label(RichText::new(text).font(fonts::regular(14.0)).color(palette.weak));
+            ui.add_space(18.0);
+            ui.horizontal(|ui| {
+                if again && primary(ui, "Tentar de novo", accent, true).clicked() {
+                    outcome = Outcome::AskSettings(tab);
+                }
+                if secondary(ui, "Fechar").clicked() {
+                    outcome = Outcome::Close;
+                }
+            });
+            return outcome;
+        };
+        // The fields follow what the server tells, until the user writes in them.
+        let told = (settings.name.clone(), settings.about.clone());
+        if self.own_filled.as_ref() != Some(&told) {
+            self.own_name = told.0.clone().unwrap_or_default();
+            self.own_about = told.1.clone().unwrap_or_default();
+            self.own_filled = Some(told);
+        }
+        let can = account.link.is_online() && !busy;
+        let blocked = model.blocked_people(tab);
+
+        let tall = (ui.ctx().content_rect().height() - 230.0).clamp(240.0, 560.0);
+        egui::ScrollArea::vertical().max_height(tall).auto_shrink([false, true]).show(ui, |ui| {
+            section(ui, palette, "Perfil");
+            group(ui, palette, |ui| {
+                let name = self.own_name.trim().to_owned();
+                let changed = !name.is_empty() && Some(&name) != settings.name.as_ref();
+                if field(ui, palette, "Nome", "Como as pessoas veem você", &mut self.own_name, 25, can && changed) {
+                    outcome = Outcome::Setting(tab, SettingChange::Name(name));
+                }
+                divider(ui, palette);
+                let about = self.own_about.trim().to_owned();
+                let changed = about != settings.about.as_deref().unwrap_or_default();
+                if field(ui, palette, "Recado", "Uma linha sobre você", &mut self.own_about, 139, can && changed) {
+                    outcome = Outcome::Setting(tab, SettingChange::About(about));
+                }
+            });
+            ui.add_space(12.0);
+
+            section(ui, palette, "Privacidade");
+            group(ui, palette, |ui| {
+                for (index, (kind, rule)) in settings.privacy.iter().copied().enumerate() {
+                    if index > 0 {
+                        divider(ui, palette);
+                    }
+                    let line = Line {
+                        title: kind_title(kind),
+                        under: Some(kind_about(kind)),
+                        value: Some(rule_text(kind, rule)),
+                        ..Line::default()
+                    };
+                    let response = row(ui, palette, &line, Some(Icon::ChevronDown));
+                    egui::Popup::menu(&response).show(|ui| {
+                        ui.set_min_width(210.0);
+                        for choice in kind.choices() {
+                            let mark = if *choice == rule { "✓  " } else { "     " };
+                            let label = format!("{mark}{}", rule_text(kind, *choice));
+                            if ui.add_enabled(can, egui::Button::new(label)).clicked() {
+                                if *choice != rule {
+                                    outcome = Outcome::Setting(tab, SettingChange::Privacy(kind, *choice));
+                                }
+                                ui.close();
+                            }
+                        }
+                    });
+                }
+                if settings.privacy.is_empty() {
+                    let line = Line { title: "O WhatsApp não informou a privacidade desta conta.", ..Line::default() };
+                    row(ui, palette, &line, None);
+                }
+            });
+            if settings.privacy.iter().any(|(_, rule)| *rule == PrivacyRule::ContactsExcept) {
+                ui.add_space(4.0);
+                hint(ui, palette, "A lista de exceções de \"Meus contatos, exceto…\" só é editada no celular.");
+            }
+            ui.add_space(12.0);
+
+            section(ui, palette, &format!("Bloqueados ({})", blocked.len()));
+            group(ui, palette, |ui| {
+                if blocked.is_empty() {
+                    let line = Line {
+                        title: "Ninguém bloqueado",
+                        under: Some("Para bloquear alguém, abra a conversa e clique no nome, no alto."),
+                        ..Line::default()
+                    };
+                    row(ui, palette, &line, None);
+                }
+                for (index, (jid, name)) in blocked.iter().enumerate() {
+                    if index > 0 {
+                        divider(ui, palette);
+                    }
+                    let line = Line { title: name, value: Some("Desbloquear"), ..Line::default() };
+                    if row(ui, palette, &line, Some(Icon::Close)).clicked() && can {
+                        outcome = Outcome::Setting(tab, SettingChange::Unblock(jid.clone()));
+                    }
+                }
+            });
+        });
+
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            if secondary(ui, "Fechar").clicked() {
+                outcome = Outcome::Close;
+            }
+            let state = if busy {
+                "Falando com o WhatsApp…"
+            } else if !account.link.is_online() {
+                "Conta desconectada: nada pode ser mudado agora."
+            } else {
+                ""
+            };
+            ui.label(RichText::new(state).font(fonts::regular(12.5)).color(palette.weak));
+        });
+        outcome
+    }
+
+    fn edit_form(&mut self, ui: &mut Ui, model: &Model, tab: usize, palette: &Palette) -> Outcome {
+        if tab >= model.tabs.len() {
+            return Outcome::Close;
+        }
+        heading(ui, palette, "Editar conta");
+        hint(ui, palette, "O nome e a cor só existem aqui, no ZapSpace. O WhatsApp não é avisado.");
+        ui.add_space(10.0);
+        let name = self.name_field(ui, palette);
+        self.color_field(ui, palette);
+        ui.add_space(8.0);
+        let ready = !self.label.trim().is_empty();
+        let enter = ui.input(|input| input.key_pressed(Key::Enter)) && name.lost_focus();
+        let mut outcome = Outcome::Stay;
+        ui.horizontal(|ui| {
+            let accent = account_color(self.color);
+            if primary(ui, "Salvar", accent, ready).clicked() || (enter && ready) {
+                outcome = Outcome::Save(tab);
+            }
+            if secondary(ui, "Cancelar").clicked() {
+                outcome = Outcome::Close;
+            }
+        });
+        outcome
+    }
+
+    fn remove_form(&mut self, ui: &mut Ui, model: &Model, tab: usize, palette: &Palette) -> Outcome {
+        let Some(account) = model.tabs.get(tab) else {
+            return Outcome::Close;
+        };
+        heading(ui, palette, &format!("Remover \"{}\"?", account.profile.label));
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(
+                "As conversas deste número guardadas neste computador serão apagadas. \
+                 As conversas continuam no celular.",
+            )
+            .font(fonts::regular(13.5))
+            .color(palette.text),
+        );
+        ui.add_space(8.0);
+        ui.checkbox(&mut self.unlink, RichText::new("Desconectar também este aparelho no celular").size(13.5));
+        hint(
+            ui,
+            palette,
+            "Precisa que o número esteja conectado agora. Sem isso, o aparelho continua na lista do celular.",
+        );
+        ui.add_space(14.0);
+        let mut outcome = Outcome::Stay;
+        ui.horizontal(|ui| {
+            if primary(ui, "Remover", palette.alert, true).clicked() {
+                outcome = Outcome::Remove(tab);
+            }
+            if secondary(ui, "Cancelar").clicked() {
+                outcome = Outcome::Close;
+            }
+        });
+        outcome
+    }
+
+    fn name_field(&mut self, ui: &mut Ui, palette: &Palette) -> egui::Response {
+        ui.label(RichText::new("Nome").font(fonts::medium(12.5)).color(palette.weak));
+        let name = ui.add(
+            egui::TextEdit::singleline(&mut self.label)
+                .font(fonts::regular(14.5))
+                .desired_width(f32::INFINITY)
+                .margin(vec2(12.0, 9.0))
+                .char_limit(24),
+        );
+        if std::mem::take(&mut self.focus_name) {
+            name.request_focus();
+        }
+        ui.add_space(6.0);
+        name
+    }
+
+    fn color_field(&mut self, ui: &mut Ui, palette: &Palette) {
+        ui.label(RichText::new("Cor").font(fonts::medium(12.5)).color(palette.weak));
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            // A colour that is not one of the presets (set elsewhere) is kept as one more choice.
+            let mut choices = ACCOUNT_COLORS.to_vec();
+            if !choices.contains(&self.color) {
+                choices.insert(0, self.color);
+            }
+            for color in choices {
+                let fill = account_color(color);
+                let (rect, response) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::click());
+                ui.painter().circle_filled(rect.center(), 13.0, fill);
+                if color == self.color {
+                    ui.painter().circle_stroke(rect.center(), 16.5, Stroke::new(2.0, palette.text));
+                    paint_check(ui, rect, on_color(fill));
+                }
+                if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    self.color = color;
+                }
+            }
+        });
+        ui.add_space(6.0);
+    }
+}
+
+/// A check mark inside a swatch.
+fn paint_check(ui: &Ui, swatch: Rect, color: Color32) {
+    let c = swatch.center();
+    ui.painter().line(
+        vec![pos2(c.x - 5.0, c.y + 0.5), pos2(c.x - 1.5, c.y + 4.0), pos2(c.x + 5.5, c.y - 3.5)],
+        Stroke::new(2.2, color),
+    );
+}
+
+/// One of the buttons under the name: a drawing over a word.
+fn tile(ui: &mut Ui, palette: &Palette, width: f32, icon: Icon, label: &str, accent: Color32) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 64.0), Sense::click());
+    let fill = if response.hovered() { palette.hover } else { palette.raised };
+    ui.painter().rect_filled(rect, 14.0, fill);
+    icons::draw(ui.painter(), pos2(rect.center().x, rect.top() + 23.0), 19.0, icon, accent);
+    let at = pos2(rect.center().x, rect.top() + 46.0);
+    paint::centered_line(ui.painter(), at, label, fonts::medium(12.5), palette.text, width - 10.0);
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// The name of a part of a long window, over its card.
+fn section(ui: &mut Ui, palette: &Palette, text: &str) {
+    ui.label(RichText::new(text).font(fonts::semibold(13.0)).color(palette.weak));
+    ui.add_space(2.0);
+}
+
+/// A line of a card with something to write and the button that sends it. Says whether the
+/// button was clicked (or Enter pressed in the field) while `ready`.
+fn field(
+    ui: &mut Ui,
+    palette: &Palette,
+    title: &str,
+    hint_text: &str,
+    text: &mut String,
+    most: usize,
+    ready: bool,
+) -> bool {
+    let mut asked = false;
+    ui.add_space(8.0);
+    ui.label(RichText::new(title).font(fonts::medium(12.5)).color(palette.weak));
+    ui.horizontal(|ui| {
+        let width = (ui.available_width() - 96.0).max(120.0);
+        let edit = egui::TextEdit::singleline(text)
+            .hint_text(hint_text)
+            .char_limit(most)
+            .font(fonts::regular(14.5))
+            .desired_width(width);
+        let response = ui.add(edit);
+        let enter = response.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter));
+        let button = egui::Button::new(RichText::new("Salvar").font(fonts::medium(13.0))).corner_radius(14);
+        if (ui.add_enabled(ready, button).clicked() || enter) && ready {
+            asked = true;
+        }
+    });
+    ui.add_space(8.0);
+    asked
+}
+
+fn kind_title(kind: PrivacyKind) -> &'static str {
+    match kind {
+        PrivacyKind::LastSeen => "Visto por último",
+        PrivacyKind::Online => "Online",
+        PrivacyKind::Photo => "Foto do perfil",
+        PrivacyKind::About => "Recado",
+        PrivacyKind::Groups => "Grupos",
+        PrivacyKind::ReadReceipts => "Confirmações de leitura",
+        PrivacyKind::Calls => "Ligações",
+    }
+}
+
+fn kind_about(kind: PrivacyKind) -> &'static str {
+    match kind {
+        PrivacyKind::LastSeen => "Quem vê quando você esteve no WhatsApp pela última vez.",
+        PrivacyKind::Online => "Quem vê que você está no WhatsApp agora.",
+        PrivacyKind::Photo => "Quem vê a sua foto.",
+        PrivacyKind::About => "Quem vê o seu recado.",
+        PrivacyKind::Groups => "Quem pode adicionar você a grupos.",
+        PrivacyKind::ReadReceipts => "Sem elas, você também não vê quando leram.",
+        PrivacyKind::Calls => "Ligações de números desconhecidos podem não tocar.",
+    }
+}
+
+fn rule_text(kind: PrivacyKind, rule: PrivacyRule) -> &'static str {
+    match (kind, rule) {
+        (PrivacyKind::ReadReceipts, PrivacyRule::Everyone) => "Ativadas",
+        (PrivacyKind::ReadReceipts, _) => "Desativadas",
+        (PrivacyKind::Calls, PrivacyRule::Known) => "Silenciar desconhecidos",
+        (_, PrivacyRule::Everyone) => "Todos",
+        (_, PrivacyRule::Contacts) => "Meus contatos",
+        (_, PrivacyRule::ContactsExcept) => "Meus contatos, exceto…",
+        (_, PrivacyRule::Nobody) => "Ninguém",
+        (_, PrivacyRule::SameAsLastSeen) => "Igual ao visto por último",
+        (_, PrivacyRule::Known) => "Conhecidos",
+    }
+}
+
+/// A card that holds a few lines about one subject.
+fn group(ui: &mut Ui, palette: &Palette, lines: impl FnOnce(&mut Ui)) {
+    egui::Frame::new().fill(palette.raised).corner_radius(14).inner_margin(egui::Margin::symmetric(16, 2)).show(
+        ui,
+        |ui| {
+            ui.set_width(ui.available_width());
+            lines(ui);
+        },
+    );
+}
+
+/// The hairline between two lines of a card.
+fn divider(ui: &mut Ui, palette: &Palette) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+    ui.painter().rect_filled(rect, 0.0, palette.weak.gamma_multiply(0.22));
+}
+
+/// What one line of a card says.
+#[derive(Default)]
+struct Line<'a> {
+    icon: Option<Icon>,
+    title: &'a str,
+    /// A smaller line under the title; it wraps.
+    under: Option<&'a str>,
+    /// What is on the right, in a weaker colour.
+    value: Option<&'a str>,
+    /// The title is the subject of the card, not a label.
+    big: bool,
+}
+
+/// A line of a card. With `more`, it is something to click, and the drawing says so.
+fn row(ui: &mut Ui, palette: &Palette, line: &Line<'_>, more: Option<Icon>) -> egui::Response {
+    let width = ui.available_width();
+    let left = if line.icon.is_some() { 40.0 } else { 0.0 };
+    let right = if more.is_some() { 26.0 } else { 0.0 };
+    let title_font = if line.big { fonts::semibold(16.5) } else { fonts::medium(14.5) };
+    let painter = ui.painter().clone();
+    let value = line.value.map(|value| {
+        paint::ellipsis_galley(&painter, value, fonts::regular(14.0), palette.weak, (width - left - right) * 0.55)
+    });
+    let taken = value.as_ref().map_or(0.0, |value| value.size().x + 12.0);
+    let room = (width - left - right - taken).max(60.0);
+    let title = paint::ellipsis_galley(&painter, line.title, title_font, palette.text, room);
+    let under = line
+        .under
+        .map(|under| painter.layout(under.to_owned(), fonts::regular(12.5), palette.weak, width - left - right));
+    let text_height = title.size().y + under.as_ref().map_or(0.0, |under| under.size().y + 3.0);
+    let height = (text_height + 26.0).max(50.0);
+    let sense = if more.is_some() { Sense::click() } else { Sense::hover() };
+    let (rect, response) = ui.allocate_exact_size(vec2(width, height), sense);
+    if let Some(icon) = line.icon {
+        icons::draw(&painter, pos2(rect.left() + 12.0, rect.center().y), 19.0, icon, palette.text);
+    }
+    let top = rect.center().y - text_height / 2.0;
+    let title_height = title.size().y;
+    painter.galley(pos2(rect.left() + left, top), title, palette.text);
+    if let Some(under) = under {
+        painter.galley(pos2(rect.left() + left, top + title_height + 3.0), under, palette.weak);
+    }
+    if let Some(value) = value {
+        let at = pos2(rect.right() - right - value.size().x, rect.center().y - value.size().y / 2.0);
+        painter.galley(at, value, palette.weak);
+    }
+    if let Some(more) = more {
+        let color = if response.hovered() { palette.text } else { palette.weak };
+        icons::draw(&painter, pos2(rect.right() - 9.0, rect.center().y), 15.0, more, color);
+        return response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
+    response
+}
+
+pub(super) fn heading(ui: &mut Ui, palette: &Palette, text: &str) {
+    ui.label(RichText::new(text).font(fonts::bold(20.0)).color(palette.text));
+}
+
+pub(super) fn hint(ui: &mut Ui, palette: &Palette, text: &str) {
+    ui.label(RichText::new(text).font(fonts::regular(12.5)).color(palette.weak));
+}
+
+/// The button that does what the window is for.
+pub(super) fn primary(ui: &mut Ui, label: &str, fill: Color32, enabled: bool) -> egui::Response {
+    let button = egui::Button::new(RichText::new(label).font(fonts::semibold(14.0)).color(on_color(fill)))
+        .fill(fill)
+        .corner_radius(18)
+        .min_size(vec2(112.0, 36.0));
+    ui.add_enabled(enabled, button).on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+pub(super) fn secondary(ui: &mut Ui, label: &str) -> egui::Response {
+    let button =
+        egui::Button::new(RichText::new(label).font(fonts::medium(14.0))).corner_radius(18).min_size(vec2(96.0, 36.0));
+    ui.add(button).on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+// ---------------------------------------------------------------------------
+// The list of accounts
+// ---------------------------------------------------------------------------
+
+fn manage_list(ui: &mut Ui, model: &Model, palette: &Palette) -> Outcome {
+    let mut outcome = Outcome::Stay;
+    heading(ui, palette, "Contas");
+    hint(ui, palette, "Os números vinculados a este ZapSpace. Cada um tem a sua cor, em todo lugar.");
+    ui.add_space(10.0);
+    if model.tabs.is_empty() {
+        ui.label(RichText::new("Nenhum número vinculado ainda.").font(fonts::regular(13.5)).color(palette.weak));
+    }
+    for (index, tab) in model.tabs.iter().enumerate() {
+        if let Some(chosen) = account_line(ui, index, tab, palette) {
+            outcome = chosen;
+        }
+    }
+    ui.add_space(14.0);
+    ui.horizontal(|ui| {
+        if primary(ui, "Adicionar número", palette.accent, true).clicked() {
+            outcome = Outcome::Open(Open::Add);
+        }
+        if secondary(ui, "Fechar").clicked() {
+            outcome = Outcome::Close;
+        }
+    });
+    outcome
+}
+
+/// One account in the list: its tile, its name and state, and the buttons that act on it.
+fn account_line(ui: &mut Ui, index: usize, tab: &AccountTab, palette: &Palette) -> Option<Outcome> {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 60.0), Sense::hover());
+    let color = account_color(tab.profile.color);
+    let painter = ui.painter();
+    painter.line_segment(
+        [pos2(rect.left(), rect.bottom()), pos2(rect.right(), rect.bottom())],
+        Stroke::new(1.0, palette.line),
+    );
+    let mark = Rect::from_center_size(pos2(rect.left() + 20.0, rect.center().y), vec2(40.0, 40.0));
+    paint::tile(painter, mark, 13.0, color, &format::first_letter(&tab.profile.label), on_color(color));
+
+    /// What a button of the line does.
+    #[derive(Clone, Copy)]
+    enum Act {
+        Remove,
+        Toggle,
+        Edit,
+        Settings,
+    }
+    let running =
+        !matches!(tab.link, LinkState::Stopped | LinkState::LoggedOut | LinkState::NotLinked | LinkState::Blocked(_));
+    let toggle = if running { "Pausar" } else { "Conectar" };
+    let mut chosen = None;
+    let mut right = rect.right();
+    for (label, color, act) in [
+        ("Remover", palette.alert, Act::Remove),
+        (toggle, palette.text, Act::Toggle),
+        ("Editar", palette.text, Act::Edit),
+        ("Configurações", palette.text, Act::Settings),
+    ] {
+        let galley = ui.painter().layout_no_wrap(label.to_owned(), fonts::medium(12.5), color);
+        let width = galley.size().x + 22.0;
+        let button = Rect::from_center_size(pos2(right - width / 2.0, rect.center().y), vec2(width, 30.0));
+        let response = ui.interact(button, ui.make_persistent_id(("account_action", index, label)), Sense::click());
+        if response.hovered() {
+            ui.painter().rect_filled(button, 9.0, palette.hover);
+        }
+        ui.painter().galley(button.center() - galley.size() / 2.0, galley, color);
+        if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            match act {
+                Act::Remove => chosen = Some(Outcome::Open(Open::Remove(index))),
+                Act::Edit => chosen = Some(Outcome::Open(Open::Edit(index))),
+                Act::Settings => chosen = Some(Outcome::Open(Open::Settings(index))),
+                Act::Toggle if running => tab.handle.stop(),
+                Act::Toggle => tab.handle.start(None),
+            }
+        }
+        right = button.left() - 2.0;
+    }
+    // The name and the state take whatever room the buttons leave.
+    let text_left = mark.right() + 12.0;
+    let room = (right - 12.0 - text_left).max(60.0);
+    let painter = ui.painter();
+    paint::ellipsized(
+        painter,
+        pos2(text_left, rect.center().y - 10.0),
+        &tab.profile.label,
+        fonts::semibold(15.0),
+        palette.text,
+        room,
+    );
+    let status_y = rect.center().y + 10.0;
+    painter.circle_filled(pos2(text_left + 3.5, status_y), 3.5, rail::state_color(&tab.link, palette));
+    let mut status = format::status_label(&tab.link).to_owned();
+    if let Some(phone) = tab.profile.phone.as_deref() {
+        status.push_str("   ");
+        status.push_str(&format::pretty_digits(phone));
+    }
+    paint::ellipsized(
+        painter,
+        pos2(text_left + 12.0, status_y),
+        &status,
+        fonts::regular(12.5),
+        palette.weak,
+        room - 12.0,
+    );
+    chosen
+}

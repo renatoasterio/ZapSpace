@@ -1,0 +1,249 @@
+use rusqlite::Connection;
+
+use crate::error::StoreError;
+
+/// The schema version this build writes and understands.
+pub(crate) const LATEST: i64 = 9;
+
+/// "ZAPS", so a file can be told apart from other SQLite databases.
+const APPLICATION_ID: i64 = 0x5A41_5053;
+
+/// Version 1.
+///
+/// * `message.seq` is the rowid: stable, unique, and the join key of the search
+///   index. Messages are unique per `(chat, id)`.
+/// * The original protobuf lives in `message_raw`, apart from the message, so
+///   the rows the UI pages through stay small and dense in the cache.
+/// * The chat list is denormalised (last message, unread count) so showing it
+///   never touches the message table.
+/// * Search is an external-content FTS5 table kept in step by triggers. Only the
+///   body is indexed; `remove_diacritics 2` makes "acao" find "ação".
+pub(crate) const V1: &str = r#"
+CREATE TABLE chat (
+    jid          TEXT    NOT NULL PRIMARY KEY,
+    name         TEXT,
+    is_group     INTEGER NOT NULL DEFAULT 0,
+    last_ts      INTEGER NOT NULL DEFAULT 0,
+    last_kind    INTEGER NOT NULL DEFAULT 0,
+    last_text    TEXT,
+    last_from_me INTEGER NOT NULL DEFAULT 0,
+    unread       INTEGER NOT NULL DEFAULT 0,
+    pinned       INTEGER NOT NULL DEFAULT 0,
+    archived     INTEGER NOT NULL DEFAULT 0,
+    muted_until  INTEGER
+) WITHOUT ROWID;
+
+CREATE INDEX chat_list ON chat (archived, pinned DESC, last_ts DESC);
+
+CREATE TABLE message (
+    seq         INTEGER PRIMARY KEY,
+    chat        TEXT    NOT NULL,
+    id          TEXT    NOT NULL,
+    sender      TEXT    NOT NULL,
+    sender_name TEXT,
+    from_me     INTEGER NOT NULL,
+    ts          INTEGER NOT NULL,
+    kind        INTEGER NOT NULL,
+    status      INTEGER NOT NULL DEFAULT 0,
+    body        TEXT,
+    UNIQUE (chat, id)
+);
+
+CREATE INDEX message_by_chat ON message (chat, ts);
+
+-- Texts waiting to be sent: the app's outbox. Only these few rows are indexed.
+CREATE INDEX message_pending ON message (ts) WHERE from_me = 1 AND status = 0;
+
+-- Small facts about the account (its profile), kept inside the encrypted file.
+CREATE TABLE meta (
+    key   TEXT NOT NULL PRIMARY KEY,
+    value TEXT NOT NULL
+) WITHOUT ROWID;
+
+CREATE TABLE message_raw (
+    seq  INTEGER PRIMARY KEY REFERENCES message (seq) ON DELETE CASCADE,
+    data BLOB NOT NULL
+);
+
+CREATE VIRTUAL TABLE message_fts USING fts5 (
+    body,
+    content = 'message',
+    content_rowid = 'seq',
+    tokenize = 'unicode61 remove_diacritics 2'
+);
+
+CREATE TRIGGER message_after_insert AFTER INSERT ON message
+WHEN new.body IS NOT NULL
+BEGIN
+    INSERT INTO message_fts (rowid, body) VALUES (new.seq, new.body);
+END;
+
+CREATE TRIGGER message_after_delete AFTER DELETE ON message
+WHEN old.body IS NOT NULL
+BEGIN
+    INSERT INTO message_fts (message_fts, rowid, body) VALUES ('delete', old.seq, old.body);
+END;
+
+CREATE TRIGGER message_after_update AFTER UPDATE OF body ON message
+BEGIN
+    INSERT INTO message_fts (message_fts, rowid, body)
+        SELECT 'delete', old.seq, old.body WHERE old.body IS NOT NULL;
+    INSERT INTO message_fts (rowid, body)
+        SELECT new.seq, new.body WHERE new.body IS NOT NULL;
+END;
+"#;
+
+/// Version 2: attachments.
+///
+/// * One row per message that has an attachment, joined by `seq`. It holds what
+///   the window needs to lay a bubble out (size, pixels, duration, waveform)
+///   and, last on purpose, the preview picture: a query that stops before
+///   `thumb` never reads the pages that hold it, so a page of history stays
+///   cheap however many photos it has.
+/// * `outbox` is the prepared file of a message still being sent. It is the
+///   media half of the outbox, and it is empty once the server has the message.
+const V2: &str = r#"
+CREATE TABLE media (
+    seq       INTEGER PRIMARY KEY REFERENCES message (seq) ON DELETE CASCADE,
+    mime      TEXT    NOT NULL,
+    file_name TEXT,
+    size      INTEGER NOT NULL DEFAULT 0,
+    width     INTEGER NOT NULL DEFAULT 0,
+    height    INTEGER NOT NULL DEFAULT 0,
+    duration  INTEGER NOT NULL DEFAULT 0,
+    animated  INTEGER NOT NULL DEFAULT 0,
+    waveform  BLOB,
+    outbox    TEXT,
+    thumb     BLOB
+);
+
+CREATE INDEX media_outbox ON media (seq) WHERE outbox IS NOT NULL;
+"#;
+
+/// Version 3: the names of the files are searched too.
+///
+/// A document is looked for by its name as often as by what was written with it. The names
+/// get an index of their own, over the `media` table, so the index of the texts stays as it
+/// is; `rebuild` fills it with the names already stored.
+const V3: &str = r#"
+CREATE VIRTUAL TABLE file_fts USING fts5 (
+    file_name,
+    content = 'media',
+    content_rowid = 'seq',
+    tokenize = 'unicode61 remove_diacritics 2'
+);
+
+CREATE TRIGGER media_after_insert AFTER INSERT ON media
+WHEN new.file_name IS NOT NULL
+BEGIN
+    INSERT INTO file_fts (rowid, file_name) VALUES (new.seq, new.file_name);
+END;
+
+CREATE TRIGGER media_after_delete AFTER DELETE ON media
+WHEN old.file_name IS NOT NULL
+BEGIN
+    INSERT INTO file_fts (file_fts, rowid, file_name) VALUES ('delete', old.seq, old.file_name);
+END;
+
+INSERT INTO file_fts (file_fts) VALUES ('rebuild');
+"#;
+
+/// Version 4: a message says whether its author changed it after sending it.
+const V4: &str = "ALTER TABLE message ADD COLUMN edited INTEGER NOT NULL DEFAULT 0;";
+
+/// Version 5: who people are, and their pictures.
+///
+/// * `contact` is keyed by the address a message carries. `name` is the phone's address
+///   book, `push_name` what the person calls themselves, `phone` the number behind an
+///   address that hides it (`…@lid`). A name is looked up under the address and under
+///   the phone number, since the address book may know either.
+/// * `avatar` keeps a small profile picture, or the fact that there is none, with the
+///   time it was looked up, so the server is not asked again for a week.
+/// * The names people gave themselves are taken from the messages already stored.
+const V5: &str = r#"
+CREATE TABLE contact (
+    jid       TEXT NOT NULL PRIMARY KEY,
+    name      TEXT,
+    push_name TEXT,
+    phone     TEXT
+) WITHOUT ROWID;
+
+CREATE TABLE avatar (
+    jid     TEXT    NOT NULL PRIMARY KEY,
+    picture BLOB,
+    checked INTEGER NOT NULL
+) WITHOUT ROWID;
+
+INSERT INTO contact (jid, push_name)
+    SELECT sender, sender_name FROM message
+    WHERE seq IN (SELECT max(seq) FROM message
+                  WHERE from_me = 0 AND sender_name IS NOT NULL GROUP BY sender);
+"#;
+
+/// Version 6: a person is found by phone number too, for the chat that is kept under
+/// the number while what is known was told under the address that hides it.
+const V6: &str = "CREATE INDEX contact_by_phone ON contact (phone) WHERE phone IS NOT NULL;";
+
+/// Version 7: the emojis messages were answered with, one per person and message (this
+/// account's own under an empty `sender`). What people post for a day is no longer
+/// counted as unread messages of a chat.
+const V7: &str = "
+CREATE TABLE reaction (
+    seq    INTEGER NOT NULL REFERENCES message (seq) ON DELETE CASCADE,
+    sender TEXT    NOT NULL,
+    emoji  TEXT    NOT NULL,
+    PRIMARY KEY (seq, sender)
+) WITHOUT ROWID;
+
+UPDATE chat SET unread = 0, name = NULL WHERE jid = 'status@broadcast';
+";
+
+/// Version 8: chats pinned in this app only. WhatsApp keeps three pins; these are as many
+/// as the user likes, and its phone never hears of them.
+const V8: &str = "ALTER TABLE chat ADD COLUMN pinned_here INTEGER NOT NULL DEFAULT 0;";
+
+/// Version 9: the message a message answers, in one column (see `archive::quote_column`).
+const V9: &str = "ALTER TABLE message ADD COLUMN quote TEXT;";
+
+/// Brings the file to [`LATEST`]. Refuses files from the future.
+pub(crate) fn migrate(conn: &Connection) -> Result<(), StoreError> {
+    let current: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if current > LATEST {
+        return Err(StoreError::SchemaTooNew { found: current, supported: LATEST });
+    }
+    if current == LATEST {
+        return Ok(());
+    }
+    let tx = conn.unchecked_transaction()?;
+    if current < 1 {
+        tx.execute_batch(V1)?;
+        tx.execute_batch(&format!("PRAGMA application_id = {APPLICATION_ID};"))?;
+    }
+    if current < 2 {
+        tx.execute_batch(V2)?;
+    }
+    if current < 3 {
+        tx.execute_batch(V3)?;
+    }
+    if current < 4 {
+        tx.execute_batch(V4)?;
+    }
+    if current < 5 {
+        tx.execute_batch(V5)?;
+    }
+    if current < 6 {
+        tx.execute_batch(V6)?;
+    }
+    if current < 7 {
+        tx.execute_batch(V7)?;
+    }
+    if current < 8 {
+        tx.execute_batch(V8)?;
+    }
+    if current < 9 {
+        tx.execute_batch(V9)?;
+    }
+    tx.execute_batch(&format!("PRAGMA user_version = {LATEST};"))?;
+    tx.commit()?;
+    Ok(())
+}

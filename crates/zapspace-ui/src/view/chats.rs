@@ -1,0 +1,723 @@
+//! The list of chats: which accounts it shows, the search box, the filters and the chats.
+//!
+//! It shows the chats of every account at once, most recent first, or the chats
+//! of one account. When it mixes accounts each row says whose chat it is, with
+//! the account's colour and name; when it shows one account that is said once, above.
+
+use eframe::egui::{self, Align, Color32, Key, Layout, Rect, Response, Role, Sense, TextEdit, Ui, WidgetInfo};
+use eframe::egui::{pos2, vec2};
+
+use super::icons::{self, Icon};
+use super::paint;
+use super::rail;
+use crate::fonts;
+use crate::format;
+use zapspace_model::AccountId;
+
+use crate::state::{AccountTab, ChatRow, Model, Scope, Show};
+use crate::theme::{BROKEN, BUSY, ONLINE, Palette, account_color, mix, on_color};
+
+const ROW_HEIGHT: f32 = 72.0;
+const HEADER_HEIGHT: f32 = 70.0;
+const AVATAR_RADIUS: f32 = 24.0;
+/// The room an avatar takes at the left of a row.
+const TEXT_LEFT: f32 = 14.0 + 2.0 * AVATAR_RADIUS + 13.0;
+
+/// What the user asked for in the list this frame.
+#[derive(Default)]
+pub struct Request {
+    /// Put the cursor in the search box (Cmd+F).
+    pub focus_search: bool,
+    /// The list is kept narrow: faces only, and a name when the pointer is on one.
+    pub narrow: bool,
+}
+
+/// How wide the narrow list is: a face and its margins.
+pub const NARROW_WIDTH: f32 = 14.0 + 2.0 * AVATAR_RADIUS + 14.0;
+
+/// What the list asks the window to open.
+pub enum Action {
+    Manage,
+    /// Start a conversation with a phone number.
+    NewChat,
+    /// Choose a photo or a video to publish as the status of this account.
+    PostStatus(AccountId),
+    /// Write a status of words for this account.
+    WriteStatus(AccountId),
+}
+
+/// What a status is made of.
+#[derive(Clone, Copy)]
+enum Made {
+    Files,
+    Words,
+}
+
+/// The room the statuses take above the chats, when anybody posted one.
+const STORIES_HEIGHT: f32 = 84.0;
+
+pub fn show(ui: &mut Ui, model: &mut Model, request: &mut Request) -> Option<Action> {
+    let palette = Palette::of_ui(ui);
+    let accent = model.scope_tab().map_or(palette.accent, |tab| account_color(tab.profile.color));
+    if request.focus_search && request.narrow {
+        // The search box is in the wide list.
+        request.narrow = false;
+        crate::theme::keep_narrow_list(false);
+    }
+    if request.narrow {
+        if narrow_header(ui, model, &palette) {
+            request.narrow = false;
+            crate::theme::keep_narrow_list(false);
+        }
+        rows(ui, model, &palette, true);
+        return None;
+    }
+    let (action, shrink) = header(ui, model, &palette);
+    if shrink {
+        request.narrow = true;
+        crate::theme::keep_narrow_list(true);
+    }
+    attention(ui, model, &palette);
+    search(ui, model, request, &palette);
+    filters(ui, model, &palette, accent);
+    let post = stories(ui, model, &palette);
+    rows(ui, model, &palette, false);
+    action.or(post.map(|(account, made)| match made {
+        Made::Files => Action::PostStatus(account),
+        Made::Words => Action::WriteStatus(account),
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// Header
+// ---------------------------------------------------------------------------
+
+/// What people posted as their status in the last day: a row of faces, each ringed in the
+/// colour of the account the status came to. Before them, the button that publishes one.
+/// Returns the account the user wants to publish a status of, and what of.
+fn stories(ui: &mut Ui, model: &mut Model, palette: &Palette) -> Option<(AccountId, Made)> {
+    let shown: Vec<usize> =
+        (0..model.stories.len()).filter(|index| model.story_in_scope(&model.stories[*index])).collect();
+    if model.tabs.is_empty() || !model.search.is_empty() {
+        return None;
+    }
+    let mut post = None;
+    let (outer, _) = ui.allocate_exact_size(vec2(ui.available_width(), STORIES_HEIGHT), Sense::hover());
+    let mut strip = ui.new_child(egui::UiBuilder::new().max_rect(outer.shrink2(vec2(8.0, 0.0))));
+    let mut open = None;
+    egui::ScrollArea::horizontal().id_salt("stories").auto_shrink([false, false]).show(&mut strip, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            post = post_button(ui, model, palette);
+            for index in shown {
+                let story = &model.stories[index];
+                let Some(tab) = model.tabs.iter().find(|tab| tab.handle.id() == story.account) else {
+                    continue;
+                };
+                let (rect, response) = ui.allocate_exact_size(vec2(66.0, STORIES_HEIGHT - 6.0), Sense::click());
+                response.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Status de {}", story.name)));
+                if !ui.is_rect_visible(rect) {
+                    continue;
+                }
+                let painter = ui.painter();
+                if response.hovered() {
+                    painter.rect_filled(rect, 12.0, palette.hover);
+                }
+                let center = pos2(rect.center().x, rect.top() + 30.0);
+                painter.circle_stroke(center, 25.0, egui::Stroke::new(2.2, account_color(tab.profile.color)));
+                match model.faces.borrow_mut().get(ui.ctx(), &tab.handle, &story.sender) {
+                    Some(texture) => paint::face(painter, center, 21.0, texture),
+                    None => paint::avatar(painter, center, 21.0, story.tint, &story.initials),
+                }
+                let first = story.name.split_whitespace().next().unwrap_or(&story.name);
+                let label = if story.items[0].message.from_me { story.name.as_str() } else { first };
+                let galley =
+                    paint::ellipsis_galley(painter, label, fonts::regular(11.0), palette.weak, rect.width() - 6.0);
+                painter.galley(pos2(rect.center().x - galley.size().x / 2.0, rect.top() + 59.0), galley, palette.weak);
+                let hint = format!("{} · {} no último dia", story.name, story.items.len());
+                if response.on_hover_text(hint).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    open = Some(index);
+                }
+            }
+        });
+    });
+    if let Some(index) = open {
+        model.watch(index);
+    }
+    post
+}
+
+/// "Meu status": publishes a photo, a video or words. A small menu asks which, and, with
+/// every account on show, of which account.
+fn post_button(ui: &mut Ui, model: &Model, palette: &Palette) -> Option<(AccountId, Made)> {
+    let (rect, response) = ui.allocate_exact_size(vec2(66.0, STORIES_HEIGHT - 6.0), Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Publicar no meu status"));
+    let accent = model.scope_tab().map_or(palette.accent, |tab| account_color(tab.profile.color));
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        if response.hovered() {
+            painter.rect_filled(rect, 12.0, palette.hover);
+        }
+        let center = pos2(rect.center().x, rect.top() + 30.0);
+        painter.circle_filled(center, 23.0, palette.chip_fill(accent));
+        icons::draw(painter, center, 20.0, Icon::Plus, palette.chip_text(accent));
+        let galley = painter.layout_no_wrap("Meu status".to_owned(), fonts::regular(11.0), palette.weak);
+        painter.galley(pos2(rect.center().x - galley.size().x / 2.0, rect.top() + 59.0), galley, palette.weak);
+    }
+    let response = response
+        .on_hover_text("Publicar uma foto, um vídeo ou um texto no seu status")
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let one = model.scope_tab().or(match model.tabs.as_slice() {
+        [only] => Some(only),
+        _ => None,
+    });
+    let mut chosen = None;
+    egui::Popup::menu(&response).show(|ui| {
+        ui.set_min_width(170.0);
+        let mut kinds = |ui: &mut Ui, account: AccountId| {
+            if ui.button("Foto ou vídeo").clicked() {
+                chosen = Some((account, Made::Files));
+            }
+            if ui.button("Texto").clicked() {
+                chosen = Some((account, Made::Words));
+            }
+        };
+        match one {
+            Some(tab) => {
+                ui.label(egui::RichText::new("Publicar no status").color(palette.weak));
+                kinds(ui, tab.handle.id());
+            }
+            None => {
+                for (index, tab) in model.tabs.iter().enumerate() {
+                    if index > 0 {
+                        ui.separator();
+                    }
+                    ui.label(egui::RichText::new(&tab.profile.label).color(palette.weak));
+                    kinds(ui, tab.handle.id());
+                }
+            }
+        }
+    });
+    chosen
+}
+
+/// The title of what is shown, the button that starts a conversation and the one that opens
+/// the accounts. Returns what was asked for.
+/// The top of the narrow list: whose it is, and the button that makes it wide again.
+/// Returns whether that button was clicked.
+fn narrow_header(ui: &mut Ui, model: &Model, palette: &Palette) -> bool {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEADER_HEIGHT + 8.0), Sense::hover());
+    let mark = Rect::from_center_size(pos2(rect.center().x, rect.top() + 27.0), vec2(30.0, 30.0));
+    let painter = ui.painter();
+    match model.scope_tab() {
+        Some(tab) => {
+            let color = account_color(tab.profile.color);
+            paint::tile(painter, mark, 10.0, color, &format::first_letter(&tab.profile.label), on_color(color));
+        }
+        None => {
+            let colors: Vec<Color32> = model.tabs.iter().take(4).map(|tab| account_color(tab.profile.color)).collect();
+            paint::mosaic(painter, mark, 10.0, palette.raised, mix(palette.raised, palette.text, 0.10), &colors);
+        }
+    }
+    let button = Rect::from_center_size(pos2(rect.center().x, rect.top() + 61.0), vec2(34.0, 24.0));
+    let response = ui.interact(button, ui.make_persistent_id("widen_list"), Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Mostrar os nomes das conversas"));
+    if response.hovered() {
+        ui.painter().rect_filled(button, 8.0, palette.hover);
+    }
+    let ink = if response.hovered() { palette.text } else { palette.weak };
+    icons::draw(ui.painter(), button.center(), 16.0, Icon::ChevronRight, ink);
+    response.on_hover_text("Mostrar nomes e mensagens").on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}
+
+/// Returns what the window is asked to open, and whether the list was asked to go narrow.
+fn header(ui: &mut Ui, model: &Model, palette: &Palette) -> (Option<Action>, bool) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEADER_HEIGHT), Sense::hover());
+    let button = Rect::from_center_size(pos2(rect.right() - 30.0, rect.top() + 33.0), vec2(34.0, 34.0));
+    let start = button.translate(vec2(-38.0, 0.0));
+    let started = ui.interact(start, ui.make_persistent_id("new_chat"), Sense::click());
+    started.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Nova conversa"));
+    if started.hovered() {
+        ui.painter().rect_filled(start, 10.0, palette.hover);
+    }
+    icons::draw(
+        ui.painter(),
+        start.center(),
+        17.0,
+        Icon::Plus,
+        if started.hovered() { palette.text } else { palette.weak },
+    );
+    let started =
+        started.on_hover_text("Nova conversa com um número").on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
+    let narrow = start.translate(vec2(-38.0, 0.0));
+    let narrowed = ui.interact(narrow, ui.make_persistent_id("narrow_list"), Sense::click());
+    narrowed.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Encolher a lista de conversas"));
+    if narrowed.hovered() {
+        ui.painter().rect_filled(narrow, 10.0, palette.hover);
+    }
+    icons::draw(
+        ui.painter(),
+        narrow.center(),
+        17.0,
+        Icon::ChevronLeft,
+        if narrowed.hovered() { palette.text } else { palette.weak },
+    );
+    let narrowed = narrowed
+        .on_hover_text("Encolher: mostrar só as fotos, sem nomes nem mensagens")
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked();
+    let response = ui.interact(button, ui.make_persistent_id("manage_accounts"), Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Gerenciar as contas"));
+    let painter = ui.painter();
+    if response.hovered() {
+        painter.rect_filled(button, 10.0, palette.hover);
+    }
+    icons::draw(
+        painter,
+        button.center(),
+        20.0,
+        Icon::Sliders,
+        if response.hovered() { palette.text } else { palette.weak },
+    );
+
+    let mark = Rect::from_min_size(pos2(rect.left() + 18.0, rect.top() + 12.0), vec2(30.0, 30.0));
+    let (title, dot, status, detail) = match model.scope_tab() {
+        Some(tab) => {
+            let color = account_color(tab.profile.color);
+            paint::tile(painter, mark, 10.0, color, &format::first_letter(&tab.profile.label), on_color(color));
+            let (dot, status) = account_status(tab, palette);
+            (tab.profile.label.clone(), dot, status, tab.profile.phone.as_deref().map(format::pretty_digits))
+        }
+        None => {
+            let colors: Vec<Color32> = model.tabs.iter().take(4).map(|tab| account_color(tab.profile.color)).collect();
+            paint::mosaic(painter, mark, 10.0, palette.raised, mix(palette.raised, palette.text, 0.10), &colors);
+            let (dot, status) = all_status(model);
+            ("Todas as contas".to_owned(), dot, status, None)
+        }
+    };
+    let left = mark.right() + 11.0;
+    let room = narrow.left() - 8.0 - left;
+    paint::ellipsized(painter, pos2(left, mark.center().y), &title, fonts::bold(20.0), palette.text, room);
+
+    // The line under the title: a dot for the state, what it says, and the phone in a quieter colour.
+    let y = rect.top() + 56.0;
+    painter.circle_filled(pos2(rect.left() + 22.0, y), 3.5, dot);
+    let taken = paint::ellipsized(
+        painter,
+        pos2(rect.left() + 32.0, y),
+        &status,
+        fonts::regular(12.5),
+        palette.weak,
+        rect.right() - 60.0 - rect.left(),
+    );
+    if let Some(detail) = detail {
+        let at = rect.left() + 32.0 + taken + 12.0;
+        let quiet = mix(palette.weak, palette.panel, 0.3);
+        paint::ellipsized(painter, pos2(at, y), &detail, fonts::regular(12.5), quiet, rect.right() - 14.0 - at);
+    }
+    let managed =
+        response.on_hover_text("Gerenciar as contas").on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
+    (if started { Some(Action::NewChat) } else { managed.then_some(Action::Manage) }, narrowed)
+}
+
+/// The dot and the phrase under the title of an account's list.
+fn account_status(tab: &AccountTab, palette: &Palette) -> (Color32, String) {
+    let dot = rail::state_color(&tab.link, palette);
+    let text = match tab.history {
+        Some(percent) if matches!(tab.link, zapspace_model::LinkState::Connecting) => {
+            format!("Sincronizando o histórico: {percent}%")
+        }
+        _ => format::status_label(&tab.link).to_owned(),
+    };
+    (dot, text)
+}
+
+fn all_status(model: &Model) -> (Color32, String) {
+    let total = model.tabs.len();
+    let online = model.tabs.iter().filter(|tab| tab.link.is_online()).count();
+    let dot = match (online, total) {
+        (0, _) => BROKEN,
+        (online, total) if online == total => ONLINE,
+        _ => BUSY,
+    };
+    let plural = |count: usize| if count == 1 { "" } else { "s" };
+    let text = if online == total {
+        format!("{total} conta{} conectada{}", plural(total), plural(total))
+    } else {
+        format!("{online} de {total} conta{} conectada{}", plural(total), plural(online))
+    };
+    (dot, text)
+}
+
+/// Strips for the accounts that wait for the user, so that they are not forgotten while the list is on all accounts.
+fn attention(ui: &mut Ui, model: &mut Model, palette: &Palette) {
+    if model.scope != Scope::All {
+        return;
+    }
+    let mut go = None;
+    for index in model.needing_attention().into_iter().take(2) {
+        let tab = &model.tabs[index];
+        let (outer, _) = ui.allocate_exact_size(vec2(ui.available_width(), 56.0), Sense::hover());
+        let strip = outer.shrink2(vec2(14.0, 3.0));
+        let response = ui.interact(strip, ui.make_persistent_id(("attention", index)), Sense::click());
+        let status = format::status_label(&tab.link);
+        response.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("{}: {status}", tab.profile.label)));
+        let painter = ui.painter();
+        let fill = if response.hovered() { mix(palette.warning, palette.warning_text, 0.12) } else { palette.warning };
+        painter.rect_filled(strip, 12.0, fill);
+        painter.circle_filled(pos2(strip.left() + 18.0, strip.center().y), 5.5, account_color(tab.profile.color));
+        let open = painter.layout_no_wrap("Abrir".to_owned(), fonts::semibold(12.5), palette.warning_text);
+        let open_width = open.size().x;
+        painter.galley(
+            pos2(strip.right() - 16.0 - open_width, strip.center().y - open.size().y / 2.0),
+            open,
+            palette.warning_text,
+        );
+        let room = strip.width() - 34.0 - open_width - 30.0;
+        paint::ellipsized(
+            painter,
+            pos2(strip.left() + 34.0, strip.center().y - 9.0),
+            &tab.profile.label,
+            fonts::semibold(13.5),
+            palette.warning_text,
+            room,
+        );
+        paint::ellipsized(
+            painter,
+            pos2(strip.left() + 34.0, strip.center().y + 9.0),
+            status,
+            fonts::regular(12.0),
+            mix(palette.warning, palette.warning_text, 0.8),
+            room,
+        );
+        if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            go = Some(index);
+        }
+    }
+    if let Some(index) = go {
+        model.set_scope(Scope::Account(index));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Search and filters
+// ---------------------------------------------------------------------------
+
+fn search(ui: &mut Ui, model: &mut Model, request: &mut Request, palette: &Palette) {
+    let (outer, _) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::hover());
+    let field = outer.shrink2(vec2(14.0, 3.0));
+    let painter = ui.painter();
+    painter.rect_filled(field, 11.0, palette.raised);
+    icons::draw(painter, pos2(field.left() + 19.0, field.center().y), 16.0, Icon::Search, palette.weak);
+
+    let edit_area =
+        Rect::from_min_max(pos2(field.left() + 36.0, field.top()), pos2(field.right() - 34.0, field.bottom()));
+    let mut edit_ui =
+        ui.new_child(egui::UiBuilder::new().max_rect(edit_area).layout(Layout::left_to_right(Align::Center)));
+    let edit = TextEdit::singleline(&mut model.search)
+        .hint_text("Pesquisar conversas")
+        .font(fonts::regular(14.0))
+        .desired_width(edit_area.width())
+        .frame(egui::Frame::NONE);
+    let response = edit_ui.add(edit);
+    if response.changed() {
+        model.search_changed();
+    }
+    if std::mem::take(&mut request.focus_search) {
+        response.request_focus();
+    }
+    if response.has_focus() && ui.input(|input| input.key_pressed(Key::Escape)) {
+        model.search.clear();
+        model.search_changed();
+        response.surrender_focus();
+    }
+    if !model.search.is_empty() {
+        let clear = Rect::from_center_size(pos2(field.right() - 17.0, field.center().y), vec2(26.0, 26.0));
+        let click = ui.interact(clear, ui.make_persistent_id("clear_search"), Sense::click());
+        click.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Limpar a pesquisa"));
+        let tone = if click.hovered() { palette.text } else { palette.weak };
+        icons::draw(ui.painter(), clear.center(), 13.0, Icon::Close, tone);
+        if click.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            model.search.clear();
+            model.search_changed();
+        }
+    }
+}
+
+fn filters(ui: &mut Ui, model: &mut Model, palette: &Palette, accent: Color32) {
+    let (outer, _) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::hover());
+    let unread = model.unread_in_scope();
+    let options = [
+        (Show::Everything, "Tudo".to_owned()),
+        (
+            Show::Unread,
+            if unread > 0 { format!("Não lidas {}", format::badge_text(unread)) } else { "Não lidas".to_owned() },
+        ),
+        (Show::Groups, "Grupos".to_owned()),
+    ];
+    let mut x = outer.left() + 14.0;
+    let mut chosen = None;
+    for (show, label) in options {
+        let selected = model.show == show;
+        let (color, fill) = if selected {
+            (palette.chip_text(accent), palette.chip_fill(accent))
+        } else {
+            (palette.weak, palette.raised)
+        };
+        let font = if selected { fonts::semibold(13.0) } else { fonts::medium(13.0) };
+        let galley = ui.painter().layout_no_wrap(label.clone(), font, color);
+        let rect = Rect::from_min_size(pos2(x, outer.center().y - 15.0), vec2(galley.size().x + 28.0, 30.0));
+        let response = ui.interact(rect, ui.make_persistent_id(("filter", show as u8)), Sense::click());
+        response.widget_info(|| WidgetInfo::selected(Role::Button, true, selected, label.clone()));
+        let fill = if response.hovered() && !selected { palette.selected } else { fill };
+        ui.painter().rect_filled(rect, 15.0, fill);
+        ui.painter().galley(rect.center() - galley.size() / 2.0, galley, color);
+        if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            chosen = Some(show);
+        }
+        x = rect.right() + 8.0;
+    }
+    if let Some(show) = chosen {
+        model.set_show(show);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rows
+// ---------------------------------------------------------------------------
+
+fn rows(ui: &mut Ui, model: &mut Model, palette: &Palette, narrow: bool) {
+    if model.list.is_empty() {
+        if !narrow {
+            empty(ui, model, palette);
+        }
+        return;
+    }
+    let mixed = model.scope == Scope::All && model.tabs.len() > 1;
+    let mut open = None;
+    let mut pin = None;
+    ui.spacing_mut().item_spacing.y = 0.0;
+    egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(
+        ui,
+        if narrow { ROW_HEIGHT - 8.0 } else { ROW_HEIGHT },
+        model.list.len(),
+        |ui, range| {
+            for position in range {
+                let entry = model.list[position];
+                let (tab, row) = model.entry(entry);
+                let selected = model.is_open(entry.tab, &row.chat.jid);
+                let face = model.faces.borrow_mut().get(ui.ctx(), &tab.handle, &row.chat.jid);
+                let response = if narrow {
+                    // Named only to whoever puts the pointer on the face.
+                    let named =
+                        if mixed { format!("{} · {}", row.title, tab.profile.label) } else { row.title.clone() };
+                    paint_face_row(ui, tab, row, face, selected, mixed, palette).on_hover_text(named)
+                } else {
+                    paint_row(ui, tab, row, face, selected, mixed, palette)
+                };
+                if response.clicked() {
+                    open = Some((entry.tab, row.chat.jid.clone()));
+                }
+                response.context_menu(|ui| {
+                    let label = if row.chat.pinned { "Desafixar" } else { "Fixar no topo" };
+                    if ui.button(label).clicked() {
+                        pin = Some((entry.tab, row.chat.jid.clone(), !row.chat.pinned));
+                        ui.close();
+                    }
+                });
+            }
+        },
+    );
+    if let Some((tab, jid)) = open {
+        model.open_chat(tab, &jid);
+    }
+    if let Some((tab, jid, pinned)) = pin {
+        model.pin_chat(tab, &jid, pinned);
+    }
+}
+
+fn empty(ui: &mut Ui, model: &Model, palette: &Palette) {
+    let waiting = model.scope_tab().filter(|tab| tab.chats.is_empty());
+    let (title, detail) = if !model.search.trim().is_empty() {
+        ("Nada encontrado".to_owned(), "Tente outro nome ou parte da última mensagem.".to_owned())
+    } else if model.show == Show::Unread {
+        ("Nenhuma conversa não lida".to_owned(), "Você está em dia.".to_owned())
+    } else if model.show == Show::Groups {
+        ("Nenhum grupo".to_owned(), "Os grupos dos seus números aparecem aqui.".to_owned())
+    } else if let Some(percent) = waiting.and_then(|tab| tab.history) {
+        (format!("Sincronizando o histórico: {percent}%"), "As conversas aparecem aqui conforme chegam.".to_owned())
+    } else if waiting.is_some_and(|tab| tab.link.needs_attention()) {
+        ("Conta ainda não vinculada".to_owned(), "As conversas aparecem aqui depois de vincular o celular.".to_owned())
+    } else {
+        ("Nenhuma conversa ainda".to_owned(), "Quando o celular enviar o histórico, ele aparece aqui.".to_owned())
+    };
+    ui.add_space(48.0);
+    ui.vertical_centered(|ui| {
+        ui.label(egui::RichText::new(title).font(fonts::semibold(15.0)).color(palette.text));
+        ui.add_space(4.0);
+        ui.label(egui::RichText::new(detail).font(fonts::regular(13.0)).color(palette.weak));
+    });
+}
+
+/// A chat in the narrow list: its face, and how much is unread.
+fn paint_face_row(
+    ui: &mut Ui,
+    tab: &AccountTab,
+    row: &ChatRow,
+    face: Option<egui::TextureId>,
+    selected: bool,
+    mixed: bool,
+    palette: &Palette,
+) -> Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT - 8.0), Sense::click());
+    let chat = &row.chat;
+    response.widget_info(|| {
+        let unread = if chat.unread > 0 { format!(", {} não lida(s)", chat.unread) } else { String::new() };
+        WidgetInfo::labeled(Role::Button, true, format!("{}{unread}", row.title))
+    });
+    if !ui.is_rect_visible(rect) {
+        return response;
+    }
+    let painter = ui.painter();
+    let account = account_color(tab.profile.color);
+    let background = if selected {
+        palette.selected
+    } else if response.hovered() {
+        palette.hover
+    } else {
+        palette.panel
+    };
+    if background != palette.panel {
+        painter.rect_filled(rect, 0.0, background);
+    }
+    let avatar = rect.center();
+    match face {
+        Some(texture) => paint::face(painter, avatar, AVATAR_RADIUS, texture),
+        None => paint::avatar(painter, avatar, AVATAR_RADIUS, row.tint, &row.initials),
+    }
+    if mixed {
+        paint::dot(painter, avatar + vec2(17.5, 17.5), 6.0, account, background);
+    }
+    if chat.unread > 0 {
+        let fill = if chat.muted_until.is_some() { palette.weak } else { account };
+        paint::pill(
+            painter,
+            pos2(rect.right() - 5.0, avatar.y - AVATAR_RADIUS + 5.0),
+            &format::badge_text(chat.unread),
+            fill,
+            on_color(fill),
+        );
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn paint_row(
+    ui: &mut Ui,
+    tab: &AccountTab,
+    row: &ChatRow,
+    face: Option<egui::TextureId>,
+    selected: bool,
+    mixed: bool,
+    palette: &Palette,
+) -> Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::click());
+    let chat = &row.chat;
+    response.widget_info(|| {
+        let unread = if chat.unread > 0 { format!(", {} não lida(s)", chat.unread) } else { String::new() };
+        let whose = if mixed { format!(", {}", tab.profile.label) } else { String::new() };
+        WidgetInfo::labeled(Role::Button, true, format!("{}{unread}{whose}. {}", row.title, row.preview))
+    });
+    if !ui.is_rect_visible(rect) {
+        return response;
+    }
+    let painter = ui.painter();
+    let account = account_color(tab.profile.color);
+    let background = if selected {
+        palette.selected
+    } else if response.hovered() {
+        palette.hover
+    } else {
+        palette.panel
+    };
+    if background != palette.panel {
+        painter.rect_filled(rect, 0.0, background);
+    }
+
+    let avatar = pos2(rect.left() + 14.0 + AVATAR_RADIUS, rect.center().y);
+    match face {
+        Some(texture) => paint::face(painter, avatar, AVATAR_RADIUS, texture),
+        None => paint::avatar(painter, avatar, AVATAR_RADIUS, row.tint, &row.initials),
+    }
+    if mixed {
+        // Whose chat it is, even before reading the name: the account's colour on the avatar's corner.
+        paint::dot(painter, avatar + vec2(17.5, 17.5), 6.0, account, background);
+    }
+
+    let left = rect.left() + TEXT_LEFT;
+    let unread = chat.unread > 0;
+    let muted = chat.muted_until.is_some();
+    let first_line = rect.top() + 27.0;
+    let second_line = rect.top() + 50.0;
+
+    // First line, right side: the time, in the account's colour when there is something new, and the account's name.
+    let stamp_color = if unread && !muted { account } else { palette.weak };
+    let stamp = painter.layout_no_wrap(row.stamp.clone(), fonts::regular(11.5), stamp_color);
+    let stamp_width = stamp.size().x;
+    painter.galley(pos2(rect.right() - 14.0 - stamp_width, first_line - stamp.size().y / 2.0), stamp, stamp_color);
+    let mut title_right = rect.right() - 14.0 - stamp_width - 10.0;
+    let title_font = if unread { fonts::semibold(15.5) } else { fonts::medium(15.5) };
+    if mixed {
+        // The name comes first: the account's chip takes only the room the name leaves, and goes
+        // away when that is too little (the colour on the avatar still says whose chat it is).
+        let title_width = painter.layout_no_wrap(row.title.clone(), title_font.clone(), palette.text).size().x;
+        let free = title_right - left - title_width - 8.0 - 14.0;
+        let widest = free.min(78.0);
+        if widest >= 34.0 {
+            let mut job = egui::text::LayoutJob::simple_singleline(
+                tab.profile.label.clone(),
+                fonts::medium(10.5),
+                palette.chip_text(account),
+            );
+            job.wrap = egui::text::TextWrapping::truncate_at_width(widest);
+            let label = painter.layout_job(job);
+            let chip = Rect::from_center_size(
+                pos2(title_right - (label.size().x + 14.0) / 2.0, first_line),
+                vec2(label.size().x + 14.0, 18.0),
+            );
+            painter.rect_filled(chip, 9.0, palette.chip_fill(account));
+            painter.galley(chip.center() - label.size() / 2.0, label, palette.chip_text(account));
+            title_right = chip.left() - 8.0;
+        }
+    }
+    paint::ellipsized(painter, pos2(left, first_line), &row.title, title_font, palette.text, title_right - left);
+
+    // Second line, right side: the counter, then the marks; the last message takes what is left.
+    let mut right = rect.right() - 14.0;
+    if unread {
+        let fill = if muted { palette.weak } else { account };
+        let taken =
+            paint::pill(painter, pos2(right, second_line), &format::badge_text(chat.unread), fill, on_color(fill));
+        right = taken.left() - 8.0;
+    }
+    for (shown, icon) in [(chat.pinned, Icon::Pin), (muted, Icon::Muted)] {
+        if shown {
+            icons::draw(painter, pos2(right - 6.0, second_line), 13.0, icon, palette.weak);
+            right -= 20.0;
+        }
+    }
+    let preview_color = if unread { mix(palette.weak, palette.text, 0.55) } else { palette.weak };
+    paint::ellipsized(
+        painter,
+        pos2(left, second_line),
+        &row.preview,
+        fonts::regular(13.5),
+        preview_color,
+        right - left,
+    );
+
+    painter.line_segment(
+        [pos2(left, rect.bottom() - 0.5), pos2(rect.right(), rect.bottom() - 0.5)],
+        egui::Stroke::new(1.0, palette.line),
+    );
+    response
+}

@@ -1,0 +1,127 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+# `cargo build` and `cargo test` leave the window out: it pulls in a GPU stack
+# that the engine never needs. Build it with `cargo build --release -p zapspace-ui`.
+default-members = [
+    "crates/zapspace-model",
+    "crates/zapspace-store",
+    "crates/zapspace-wa",
+    "crates/zapspace-core",
+    "crates/zapspace-media",
+    "crates/zapspace-editor",
+    "crates/zapspace-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+# Minimum supported Rust version of whatsapp-rust 0.8.
+rust-version = "1.95"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+# Internal crates.
+zapspace-model = { path = "crates/zapspace-model" }
+zapspace-store = { path = "crates/zapspace-store" }
+zapspace-wa = { path = "crates/zapspace-wa" }
+zapspace-core = { path = "crates/zapspace-core" }
+zapspace-media = { path = "crates/zapspace-media" }
+zapspace-editor = { path = "crates/zapspace-editor" }
+
+# One small runtime is shared by every account (see docs/ARQUITETURA.md).
+tokio = { version = "1.54", default-features = false, features = ["rt", "rt-multi-thread", "sync", "time", "macros", "signal"] }
+
+# SQLCipher: both our message archive and whatsapp-rust's device store end up
+# on this single SQLite build, so everything on disk can be encrypted. On macOS
+# it uses Apple's CommonCrypto, so no OpenSSL is compiled.
+rusqlite = { version = "0.43", features = ["bundled-sqlcipher"] }
+
+# Protocol library. VoIP and the bundled plain SQLite are left out on purpose.
+whatsapp-rust = { version = "0.8", default-features = false, features = [
+    "sqlite-storage",
+    "tokio-transport",
+    "tokio-runtime",
+    "ureq-client",
+    "tokio-native",
+    "voip",
+] }
+
+# The connection type whatsapp-rust's device store hands to its key hook. Same
+# version it already uses, so no second copy is built.
+diesel = { version = "2.4", default-features = false, features = ["sqlite"] }
+
+# Pins the program's single SQLite build to SQLCipher. rusqlite asks for it too,
+# but a build that leaves rusqlite out (`cargo test -p zapspace-wa`) would
+# compile plain SQLite for diesel's sake, and `PRAGMA key` on plain SQLite does
+# nothing, silently: the device keys would sit on disk in clear. The device
+# store also refuses to open on anything but SQLCipher (see `device.rs`).
+libsqlite3-sys = { version = "0.40", features = ["bundled-sqlcipher"] }
+
+serde = { version = "1.0", features = ["derive", "rc"] }
+serde_json = "1.0"
+uuid = { version = "1.29", default-features = false, features = ["v4", "serde"] }
+zeroize = "1.9"
+thiserror = "2.0"
+tracing = "0.1"
+# Only the command-line tool prints logs; `fmt` without colours or regexes.
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
+# Renders the pairing QR code in a terminal (no image support compiled in).
+qrcode = { version = "0.14", default-features = false }
+fastrand = "2"
+tempfile = "3"
+
+# Photos are decoded and re-encoded here, nothing else: PNG and JPEG only. Anything
+# else (HEIC, WebP, TIFF...) is converted first by the system's own `sips`.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif"] }
+
+# Stickers are WebP. This is Google's libwebp (C, built from source by `libwebp-sys`): the only
+# encoder that makes a lossy picture with transparency small enough to be a sticker. Without its
+# `img` feature it does not pull a second configuration of `image` in.
+webp = { version = "0.3", default-features = false }
+
+# The microphone, for voice notes. Only the window uses it; on the Mac it goes straight to
+# Core Audio. Nothing else in the build records sound.
+cpal = "0.16"
+# The channels a call's sound goes through: the same ones whatsapp-rust takes.
+async-channel = "2"
+
+# The picture editor draws with these, on the CPU, offline: strokes and shapes
+# (tiny-skia) and the outlines of the letters (ab_glyph).
+tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
+ab_glyph = "0.2"
+
+# The window. egui draws with Metal (wgpu); the prototypes measured this exact
+# setup (docs/ARQUITETURA.md, section 10).
+eframe = "0.38"
+# Dates in the user's time zone, with no unsafe code of our own.
+jiff = "0.2"
+# Memory-maps the system font (San Francisco) through its safe API. It is the crate,
+# at the version and with the features, that eframe's own font provider already builds.
+fontique = { version = "0.13", default-features = false, features = ["std"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+# panic stays "unwind" on purpose: a panic inside one account's task must not
+# take the other accounts down with it.
+
+[profile.dev]
+# Line tables are enough for readable backtraces. Full debug info for ~300
+# crates cost several GB of disk, which is scarce on the development machine.
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+# Crypto, zlib and protobuf are painfully slow at opt-level 0.
+opt-level = 2
+debug = false
+
+[profile.dev.package.zapspace-editor]
+# Pixel work (shrinking, drawing, turning a picture) is far too slow at opt-level 0
+# for the editor to feel right in a development build.
+opt-level = 2
+
+[profile.dev.package.zapspace-media]
+opt-level = 2

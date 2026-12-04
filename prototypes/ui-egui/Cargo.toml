@@ -1,0 +1,21 @@
+[package]
+name = "ui-egui"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+description = "Throwaway egui window, built only to be measured (see ../README.md)."
+
+[dependencies]
+eframe = "0.38"
+libc = "0.2"
+
+# Stands on its own: it is not part of the ZapSpace workspace, so building the
+# engine never compiles a GUI toolkit.
+[workspace]
+
+# Same release profile as the real program, so binary sizes are comparable.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

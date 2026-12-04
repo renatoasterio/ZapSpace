@@ -1,0 +1,3810 @@
+//! What the window knows, with no drawing in it.
+//!
+//! The [`Model`] is the whole screen as data: one [`AccountTab`] per account
+//! (its chat list, the chat it remembers, what the user was typing), what the
+//! chat list shows ([`Scope`]: every account at once, or one), and the
+//! [`Thread`] of the conversation on screen. It reads the archives directly and
+//! acts through the engine's non-blocking calls, exactly as the engine's
+//! contract describes; the drawing code only looks at it and calls its methods.
+//!
+//! Engine events carry identifiers and no text. They only mark things stale;
+//! [`Model::refresh`] then re-reads each stale thing once per frame, so a burst
+//! of a hundred events costs one read.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use zapspace_core::{AccountHandle, Event, Focus, Problem, StatusReach, Workspace};
+use zapspace_editor::Fonts;
+use zapspace_media::Cancel;
+use zapspace_model::{
+    AccountId, AccountProfile, Chat, ChatFilter, DeliveryStatus, Jid, LinkPreview, LinkState, MediaPart, Message,
+    MessageId, Quote, Rgb, StoredMessage, Timestamp, Unread,
+};
+use zapspace_wa::{AccountSettings, SettingChange};
+
+use crate::attach::{self, Attach, Dispatch, FromLibrary, MAX_ITEMS, Shelf, Source, Target, Task};
+use crate::desk::{Alert, Counts};
+use crate::faces::Faces;
+use crate::format::{self, Clock};
+use crate::open::{MediaKey, Next, Opened, Want};
+use crate::record::Recording;
+use crate::thread::{Change, Thread};
+
+/// Chats read per account. The archive caps it at 5,000; a list that long is
+/// searched, not scrolled.
+const CHAT_LIMIT: usize = 1_000;
+/// Messages read when a conversation opens or refreshes.
+const NEWEST_PAGE: usize = 150;
+/// Messages added each time the user scrolls back to the start of what is loaded.
+const OLDER_PAGE: usize = 100;
+/// How many messages a search inside a chat finds at most: the newest ones.
+const FIND_MOST: usize = 200;
+/// How much history is read at a time on the way back to a message that was found.
+const FIND_PAGE: usize = 500;
+
+/// The search inside the open chat: what was typed and the messages that have it.
+#[derive(Default)]
+pub struct Find {
+    pub query: String,
+    /// When each message found was written and its number in the archive, newest first.
+    hits: Vec<(Timestamp, i64)>,
+    /// Which of them is on show.
+    at: usize,
+}
+
+impl Find {
+    pub fn count(&self) -> usize {
+        self.hits.len()
+    }
+
+    /// The place of the hit on show among the hits, from one.
+    pub fn place(&self) -> usize {
+        self.at + 1
+    }
+
+    /// There may be more than was found: only the newest are kept.
+    pub fn full(&self) -> bool {
+        self.hits.len() >= FIND_MOST
+    }
+
+    /// The archive's number of the message on show.
+    pub fn seq(&self) -> Option<i64> {
+        self.hits.get(self.at).map(|hit| hit.1)
+    }
+}
+/// The least time between two reads of one account's chats while events keep
+/// marking them stale. A history sync does that hundreds of times a second.
+const CHATS_MIN_INTERVAL: Duration = Duration::from_millis(150);
+/// How soon to look again for an account the workspace has not finished opening.
+const RESYNC_RETRY: Duration = Duration::from_millis(50);
+/// How long the typing of a status rests before the page of its address is asked for:
+/// an address half typed is not one to go knocking at.
+const PAGE_REST: Duration = Duration::from_millis(900);
+/// The most characters WhatsApp takes in a status of words.
+pub const STATUS_TEXT_MAX: usize = 700;
+/// How many avatar colours the theme has.
+pub const AVATAR_COLORS: usize = 8;
+
+/// What reaches the window from outside: the engine's events, and notes from
+/// background work that failed.
+pub enum Msg {
+    Event(Event),
+    /// A receiver fell behind and lost events: anything may have changed.
+    Resync,
+    /// Something the user should read, in a line.
+    Notice(String),
+    /// The user chose these files in the system's file dialog (none if they gave up).
+    Picked {
+        target: Target,
+        paths: Vec<PathBuf>,
+        /// The pictures among them are to become stickers.
+        stickers: bool,
+    },
+    /// The background worker finished something to do with attachments.
+    Attach(attach::Done),
+    /// The user chose the audio a sticker plays (or gave up).
+    PickedSound {
+        item: u64,
+        path: Option<PathBuf>,
+    },
+    /// The page of an address in the status being written, or `None` when it has none
+    /// that could be shown.
+    LinkPreview {
+        serial: u64,
+        preview: Option<LinkPreview>,
+    },
+}
+
+/// Whose chats the list shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    /// The chats of every account in one list, the most recent on top.
+    All,
+    /// The chats of the account at this position in [`Model::tabs`].
+    Account(usize),
+}
+
+/// What the list is narrowed to, besides the search.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Show {
+    #[default]
+    Everything,
+    Unread,
+    Groups,
+}
+
+/// One line of the list: a chat of one of the accounts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Entry {
+    /// Position in [`Model::tabs`].
+    pub tab: usize,
+    /// Position in that tab's `chats`.
+    pub row: usize,
+}
+
+/// A chat as the list draws it, with its texts built once.
+pub struct ChatRow {
+    pub chat: Chat,
+    pub title: String,
+    pub preview: String,
+    pub stamp: String,
+    pub initials: String,
+    pub tint: usize,
+}
+
+impl ChatRow {
+    fn new(chat: Chat, clock: &Clock, now: Timestamp) -> Self {
+        let title = format::chat_title(&chat);
+        Self {
+            preview: format::chat_preview(&chat),
+            stamp: clock.list_stamp(chat.last_timestamp, now),
+            initials: format::initials(&title),
+            tint: format::tint_index(&chat.jid, AVATAR_COLORS),
+            title,
+            chat,
+        }
+    }
+}
+
+/// One account as the window knows it.
+pub struct AccountTab {
+    pub handle: AccountHandle,
+    pub profile: AccountProfile,
+    pub link: LinkState,
+    pub unread: Unread,
+    /// How far the first history sync is, while it runs.
+    pub history: Option<u8>,
+    pub problem: Option<Problem>,
+    pub chats: Vec<ChatRow>,
+    chats_stale: bool,
+    /// When `chats` was last read.
+    loaded_at: Option<Instant>,
+    /// The chat this account shows, remembered while the user looks at something else.
+    pub selected: Option<Jid>,
+    /// What the user typed and did not send, per chat, so that nothing is lost
+    /// by changing chat or account.
+    pub drafts: HashMap<Jid, String>,
+    /// Who is in the groups the user wrote "@" in, as the server told it.
+    members: HashMap<Jid, Vec<Person>>,
+    /// When each of those groups was last asked about.
+    members_asked: HashMap<Jid, Instant>,
+    /// The people chosen from the list while writing, per chat: what is sent is "@" and
+    /// the digits of their address, not the name on screen.
+    pointing: HashMap<Jid, Vec<Person>>,
+    /// What the account is set to on WhatsApp, as the server last told it.
+    pub settings: Option<AccountSettings>,
+    pub settings_state: SettingsState,
+}
+
+/// How much is known of what an account is set to on WhatsApp.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SettingsState {
+    /// Nobody asked yet.
+    #[default]
+    Unasked,
+    /// The server was asked, or told to change something, and has not answered.
+    Asking,
+    Known,
+    /// The server could not be asked: the account is not connected.
+    Unreachable,
+}
+
+/// Somebody of a group who can be pointed at with "@".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Person {
+    pub name: String,
+    /// The digits of the address the group knows them by.
+    pub digits: String,
+}
+
+/// A group whose members could not be told is asked about again after this long.
+const MEMBERS_AGAIN: Duration = Duration::from_secs(30);
+
+impl AccountTab {
+    fn new(handle: AccountHandle) -> Self {
+        Self {
+            profile: handle.profile(),
+            link: handle.link_state(),
+            unread: handle.unread(),
+            handle,
+            history: None,
+            problem: None,
+            chats: Vec::new(),
+            chats_stale: true,
+            loaded_at: None,
+            selected: None,
+            drafts: HashMap::new(),
+            members: HashMap::new(),
+            members_asked: HashMap::new(),
+            pointing: HashMap::new(),
+            settings: None,
+            settings_state: SettingsState::Unasked,
+        }
+    }
+
+    fn reload_chats(&mut self, clock: &Clock, now: Timestamp) -> Result<(), String> {
+        self.loaded_at = Some(Instant::now());
+        let chats = self
+            .handle
+            .archive()
+            .chats(ChatFilter::default(), CHAT_LIMIT)
+            .map_err(|error| format!("Não foi possível ler as conversas: {error}"))?;
+        let (archive, own) = (self.handle.archive().clone(), self.profile.phone.clone());
+        self.chats = chats
+            .into_iter()
+            .map(|mut chat| {
+                // The line under a group's name tells who was pointed at by name, as the conversation does.
+                if let Some(named) = chat.last_text.as_deref().and_then(|text| {
+                    format::name_mentions(text, |digits| mentioned(&archive, own.as_deref(), digits)).text
+                }) {
+                    chat.last_text = Some(named);
+                }
+                ChatRow::new(chat, clock, now)
+            })
+            .collect();
+        self.chats_stale = false;
+        Ok(())
+    }
+
+    fn unread_in(&self, jid: &Jid) -> u32 {
+        self.chats.iter().find(|row| &row.chat.jid == jid).map_or(0, |row| row.chat.unread)
+    }
+}
+
+/// One fetched picture of a status post, by account and message; `None` when it could not be had.
+pub type StoryPicture = ((AccountId, MessageId), Option<std::sync::Arc<eframe::egui::ColorImage>>);
+
+/// What one person posted as their status in the last day.
+pub struct Story {
+    pub account: AccountId,
+    pub sender: Jid,
+    /// "Meu status" for what this account posted.
+    pub name: String,
+    pub initials: String,
+    pub tint: usize,
+    /// Oldest first.
+    pub items: Vec<StoredMessage>,
+}
+
+/// A status of words being written.
+pub struct StatusDraft {
+    pub account: AccountId,
+    pub text: String,
+    /// The page of the first address in the words.
+    pub page: Page,
+    /// The address whose page the user chose not to show.
+    dropped: Option<String>,
+    /// Which asking for a page is the latest: answers to older ones are let go.
+    serial: u64,
+    /// Stops the asking that is under way.
+    cancel: Cancel,
+}
+
+/// The page of the address in a status being written.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Page {
+    None,
+    /// The address just appeared: its page is asked for when the typing rests.
+    Resting {
+        shown: String,
+        since: Instant,
+    },
+    Fetching {
+        shown: String,
+    },
+    Ready(LinkPreview),
+    /// The address has no page that could be shown.
+    Missing {
+        shown: String,
+    },
+}
+
+impl Page {
+    /// The address, as it is written in the words.
+    fn shown(&self) -> Option<&str> {
+        match self {
+            Page::None => None,
+            Page::Resting { shown, .. } | Page::Fetching { shown } | Page::Missing { shown } => Some(shown),
+            Page::Ready(preview) => Some(&preview.url),
+        }
+    }
+}
+
+/// A page to bring from the web, for the status being written.
+pub struct LinkAsk {
+    pub serial: u64,
+    /// Where to ask.
+    pub address: String,
+    /// A private folder for what is on its way.
+    pub work: PathBuf,
+    pub cancel: Cancel,
+}
+
+/// The status on show: whose, and which of their posts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Watching {
+    pub story: usize,
+    pub item: usize,
+}
+
+/// A call that is ringing on one of the accounts.
+pub struct Ringing {
+    pub account: AccountId,
+    pub id: String,
+    /// Who is calling, by the best name known.
+    pub name: String,
+    pub video: bool,
+    pub group: bool,
+    since: std::time::Instant,
+}
+
+/// How far a call answered or placed here has got.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TalkStage {
+    /// Answered here; the two sides are still being connected.
+    Connecting,
+    /// Placed here; it rings on the other side.
+    Calling,
+    /// The two sides hear each other, since then.
+    Live(std::time::Instant),
+}
+
+/// Somebody of a call of several people.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TalkPerson {
+    /// The address the call's pictures name them by.
+    pub wire: Jid,
+    /// The best name known.
+    pub name: String,
+    /// In the call now; otherwise still being rung, or gone.
+    pub there: bool,
+}
+
+/// A call to a whole group, waiting for the user to say that it is meant: it rings for
+/// everybody in the group.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupCallAsked {
+    pub tab: usize,
+    pub chat: Jid,
+    pub name: String,
+    pub video: bool,
+}
+
+/// The call answered or placed here: one at a time.
+pub struct Talk {
+    pub account: AccountId,
+    /// Not known yet for a call that was just placed.
+    pub id: Option<String>,
+    /// Who is on the other side, by the best name known.
+    pub name: String,
+    /// A call of several people: of a group.
+    pub group: bool,
+    /// Who is in it, for a call of several people, as far as the call told.
+    pub people: Vec<TalkPerson>,
+    pub stage: TalkStage,
+    /// The microphone is closed.
+    pub muted: bool,
+    /// The user ended it before its id was known: it is ended as soon as it is.
+    leaving: bool,
+    /// The microphone and the speakers, open while the call lasts.
+    rig: crate::talk::Rig,
+    /// The camera and the other side's pictures, in a call that has them.
+    pub sight: Option<crate::sight::Sight>,
+}
+
+/// A call nobody stopped is taken to have stopped after this long.
+const RING_FOR: Duration = Duration::from_secs(75);
+
+/// What is known of the person (or the group) of the chat on screen.
+pub struct ContactCard {
+    pub tab: usize,
+    pub jid: Jid,
+    pub title: String,
+    pub initials: String,
+    pub tint: usize,
+    pub group: bool,
+    /// The name in the phone's address book.
+    pub saved: Option<String>,
+    /// The name the person gave themselves.
+    pub own: Option<String>,
+    pub phone: Option<String>,
+    /// How much of each sort of attachment the chat holds.
+    pub counts: zapspace_store::MediaCounts,
+}
+
+/// The message the next text answers, as the box shows it above what is typed.
+#[derive(Clone, Debug)]
+pub struct Replying {
+    pub quote: Quote,
+    /// Who wrote it, as the view names them.
+    pub who: String,
+}
+
+/// A sent message whose words are in the box, being rewritten.
+#[derive(Clone, Debug)]
+pub struct Editing {
+    pub account: AccountId,
+    pub chat: Jid,
+    pub id: MessageId,
+    /// What it says now.
+    was: String,
+    /// What was being typed in the box before, to give back.
+    kept: String,
+}
+
+pub struct Model {
+    workspace: Workspace,
+    clock: Clock,
+    pub tabs: Vec<AccountTab>,
+    pub scope: Scope,
+    pub show: Show,
+    /// What the user typed in the search box; the list keeps what matches.
+    pub search: String,
+    /// What the list shows: the chats of the scope that pass `show` and `search`.
+    pub list: Vec<Entry>,
+    list_stale: bool,
+    /// The chat open while the list shows every account.
+    all_selected: Option<(AccountId, Jid)>,
+    /// The conversation on screen: the chat the scope has open.
+    pub thread: Option<Thread>,
+    thread_stale: bool,
+    /// The search inside the open chat (Cmd+F), while its box is open.
+    pub find: Option<Find>,
+    /// The message the conversation has to bring into sight: the hit the search is at.
+    pub find_goal: Option<i64>,
+    /// The message just gone to from an answer to it, and when: it stands out for a moment.
+    pub jumped: Option<(i64, Instant)>,
+    /// The message of the open chat the next text answers.
+    pub replying: Option<Replying>,
+    /// The messages of the open chat picked to be sent on together; `Some` while picking.
+    pub picked: Option<Vec<MessageId>>,
+    /// What changed in the thread since the view last looked.
+    change: Change,
+    /// What the engine was last told the user is looking at.
+    focus: Focus,
+    /// The next account that appears should be switched to (the user just added it).
+    follow_new: bool,
+    /// An account was announced before the engine could hand it over.
+    resync_wanted: bool,
+    /// A line for the user, shown until they dismiss it.
+    pub notice: Option<String>,
+    /// The files being attached, and the ones on their way out.
+    pub attach: Attach,
+    /// The sticker panel.
+    pub shelf: Shelf,
+    /// What was opened from the conversation: the picture on show, the sound that plays.
+    pub opened: Opened,
+    /// How much of each attachment being sent has gone up, 0 to 100.
+    pub sending: HashMap<(AccountId, MessageId), u8>,
+    /// The sent message whose words are being rewritten in the box, if any.
+    pub editing: Option<Editing>,
+    /// Messages that deserve a banner, until the window hands them to the system.
+    alerts: Vec<Alert>,
+    /// Stickers whose file was asked for so that the conversation can show them. One that
+    /// could not be brought stays here, so that it is not asked for again and again.
+    previewing: std::collections::HashSet<(AccountId, MessageId)>,
+    /// Where the files of those stickers are, for the ones that move to be played.
+    pub sticker_files: HashMap<(AccountId, MessageId), PathBuf>,
+    /// Messages that got their small picture since the conversation last looked.
+    pub thumbed: Vec<(AccountId, i64)>,
+    /// The calls ringing now, oldest first.
+    pub ringing: Vec<Ringing>,
+    /// The call answered or placed here, if any.
+    pub talk: Option<Talk>,
+    /// A call to a group the user is being asked about.
+    pub group_call_asked: Option<GroupCallAsked>,
+    /// Calls open no microphone and no speaker (the demo, a script at the controls).
+    pub pretend_sound: bool,
+    /// The profile pictures on screen. Whatever draws a chat borrows it for a moment.
+    pub faces: std::cell::RefCell<Faces>,
+    /// What people posted as their status in the last day, the newest poster first.
+    pub stories: Vec<Story>,
+    stories_stale: bool,
+    pub watching: Option<Watching>,
+    /// The statuses whose picture was asked for, to be shown sharp.
+    story_wanted: std::collections::HashSet<(AccountId, MessageId)>,
+    /// The last few of those pictures, until the view takes them.
+    pub story_pictures: Vec<StoryPicture>,
+    /// The number a conversation is being started with: the chat opens when it is found.
+    finding: Option<(AccountId, String)>,
+    /// Who would see a status of each account, as last answered: `None` inside when it
+    /// could not be asked. Nothing for an account means the answer has not come yet.
+    pub status_reach: HashMap<AccountId, Option<StatusReach>>,
+    /// The status of words being written, if any.
+    pub status_draft: Option<StatusDraft>,
+    /// Pages to bring for it, until the window hands them over.
+    link_asks: Vec<LinkAsk>,
+    /// Work for the background worker that the window has not handed over yet.
+    tasks: Vec<Task>,
+}
+
+impl Model {
+    pub fn new(workspace: Workspace, clock: Clock) -> Self {
+        let tabs: Vec<AccountTab> = workspace.accounts().into_iter().map(AccountTab::new).collect();
+        let notice = workspace
+            .failed()
+            .first()
+            .map(|failed| format!("Não foi possível abrir a conta \"{}\": {}", failed.record.label, failed.reason));
+        let mut model = Self {
+            workspace,
+            clock,
+            tabs,
+            scope: Scope::All,
+            show: Show::Everything,
+            search: String::new(),
+            list: Vec::new(),
+            find: None,
+            find_goal: None,
+            jumped: None,
+            replying: None,
+            picked: None,
+            list_stale: true,
+            all_selected: None,
+            thread: None,
+            thread_stale: false,
+            change: Change::Nothing,
+            focus: Focus::default(),
+            follow_new: false,
+            resync_wanted: false,
+            notice,
+            attach: Attach::default(),
+            shelf: Shelf::default(),
+            opened: Opened::default(),
+            sending: HashMap::new(),
+            editing: None,
+            alerts: Vec::new(),
+            previewing: std::collections::HashSet::new(),
+            sticker_files: HashMap::new(),
+            thumbed: Vec::new(),
+            ringing: Vec::new(),
+            talk: None,
+            group_call_asked: None,
+            pretend_sound: false,
+            faces: std::cell::RefCell::default(),
+            stories: Vec::new(),
+            stories_stale: true,
+            watching: None,
+            story_wanted: std::collections::HashSet::new(),
+            story_pictures: Vec::new(),
+            finding: None,
+            status_reach: HashMap::new(),
+            status_draft: None,
+            link_asks: Vec::new(),
+            tasks: Vec::new(),
+        };
+        model.refresh();
+        model
+    }
+
+    // -- what is on screen -----------------------------------------------------
+
+    /// The account the list is limited to, when it is limited to one.
+    pub fn scope_tab(&self) -> Option<&AccountTab> {
+        match self.scope {
+            Scope::All => None,
+            Scope::Account(index) => self.tabs.get(index),
+        }
+    }
+
+    /// The chat on screen, as the position of its account in `tabs` and its address.
+    pub fn current_chat(&self) -> Option<(usize, &Jid)> {
+        match self.scope {
+            Scope::Account(index) => Some((index, self.tabs.get(index)?.selected.as_ref()?)),
+            Scope::All => {
+                let (account, jid) = self.all_selected.as_ref()?;
+                let index = self.tabs.iter().position(|tab| tab.handle.id() == *account)?;
+                Some((index, jid))
+            }
+        }
+    }
+
+    /// The list's row for the chat on screen, if the account has it loaded.
+    pub fn current_row(&self) -> Option<&ChatRow> {
+        let (index, jid) = self.current_chat()?;
+        self.tabs[index].chats.iter().find(|row| &row.chat.jid == jid)
+    }
+
+    pub fn is_open(&self, tab: usize, jid: &Jid) -> bool {
+        self.current_chat() == Some((tab, jid))
+    }
+
+    pub fn entry(&self, entry: Entry) -> (&AccountTab, &ChatRow) {
+        let tab = &self.tabs[entry.tab];
+        (tab, &tab.chats[entry.row])
+    }
+
+    /// Unread chats among the ones the scope covers, for the filter and the title of the list.
+    pub fn unread_in_scope(&self) -> u32 {
+        match self.scope {
+            Scope::All => self.unread_chats(),
+            Scope::Account(index) => self.tabs.get(index).map_or(0, |tab| tab.unread.chats),
+        }
+    }
+
+    /// Unread chats over all accounts, for the window title and the "all accounts" badge.
+    pub fn unread_chats(&self) -> u32 {
+        self.tabs.iter().map(|tab| tab.unread.chats).sum()
+    }
+
+    /// The accounts that wait for the user to do something (link, link again, wait out a block).
+    pub fn needing_attention(&self) -> Vec<usize> {
+        (0..self.tabs.len()).filter(|&index| self.tabs[index].link.needs_attention()).collect()
+    }
+
+    /// The messages that deserve a banner since the last call.
+    pub fn take_alerts(&mut self) -> Vec<Alert> {
+        std::mem::take(&mut self.alerts)
+    }
+
+    /// How much is unread, for the Dock and the menu bar.
+    pub fn unread_counts(&self) -> Counts {
+        let accounts = self
+            .tabs
+            .iter()
+            .filter(|tab| tab.unread.chats > 0)
+            .map(|tab| (tab.profile.label.clone(), tab.unread.chats))
+            .collect();
+        Counts { chats: self.unread_chats(), accounts }
+    }
+
+    pub fn window_title(&self) -> String {
+        match self.unread_chats() {
+            0 => "ZapSpace".to_owned(),
+            count => format!("({}) ZapSpace", format::badge_text(count)),
+        }
+    }
+
+    /// What changed in the open conversation since the last call.
+    pub fn take_change(&mut self) -> Change {
+        std::mem::take(&mut self.change)
+    }
+
+    // -- from the engine -----------------------------------------------------
+
+    pub fn apply(&mut self, msg: Msg) {
+        match msg {
+            Msg::Event(event) => self.on_event(event),
+            Msg::Resync => self.resync(),
+            Msg::Notice(text) => self.notice = Some(text),
+            Msg::Picked { target, paths, stickers } => {
+                self.attach.picking = false;
+                self.attach.stickers_next = stickers && !paths.is_empty();
+                self.attach_files(&target, paths.into_iter().map(Source::File).collect());
+            }
+            Msg::Attach(done) => {
+                let text = match done {
+                    done @ (attach::Done::Stickers(_)
+                    | attach::Done::StickerPreview { .. }
+                    | attach::Done::StickerSent(_)) => self.shelf.apply(done),
+                    attach::Done::Picture { key, image } => {
+                        let story = (key.account, key.id.clone());
+                        if self.story_wanted.contains(&story) && self.opened.viewer.is_none() {
+                            if self.story_pictures.len() >= 3 {
+                                self.story_pictures.remove(0);
+                            }
+                            self.story_pictures.push((story, image));
+                        } else {
+                            self.opened.picture(&key, image);
+                        }
+                        None
+                    }
+                    attach::Done::Sound { key, path } => self.opened.sound_ready(key, path),
+                    attach::Done::Thumbed { account, seq } => {
+                        self.thumbed.extend(seq.map(|seq| (account, seq)));
+                        None
+                    }
+                    attach::Done::Kept(outcome) => {
+                        // An open panel shows the newcomer.
+                        if outcome.is_ok() && self.shelf.open {
+                            self.tasks.push(Task::Stickers(self.workspace.clone()));
+                        }
+                        Some(match outcome {
+                            Ok(true) => "Figurinha guardada. Ela está no painel de figurinhas.".to_owned(),
+                            Ok(false) => "Essa figurinha já estava guardada.".to_owned(),
+                            Err(reason) => format!("Não foi possível guardar a figurinha: {reason}."),
+                        })
+                    }
+                    attach::Done::Saved(Ok(name)) => Some(format!("Salvo na pasta Downloads como \"{name}\".")),
+                    attach::Done::Saved(Err(reason)) => Some(format!("Não foi possível salvar: {reason}.")),
+                    done => {
+                        // A sticker that was just made is in the library now: an open panel shows it.
+                        let made = matches!(done, attach::Done::Dispatched { .. });
+                        let text = self.attach.apply(done);
+                        if made && self.shelf.open {
+                            self.tasks.push(Task::Stickers(self.workspace.clone()));
+                        }
+                        text
+                    }
+                };
+                if let Some(text) = text {
+                    self.notice = Some(text);
+                }
+            }
+            Msg::LinkPreview { serial, preview } => {
+                if let Some(draft) = self.status_draft.as_mut().filter(|draft| draft.serial == serial)
+                    && let Page::Fetching { shown } = &draft.page
+                {
+                    draft.page = match preview {
+                        Some(preview) => Page::Ready(LinkPreview { url: shown.clone(), ..preview }),
+                        None => Page::Missing { shown: shown.clone() },
+                    };
+                }
+            }
+            Msg::PickedSound { item, path } => {
+                self.attach.picking = false;
+                if let (Some(path), Some(sheet)) = (path, self.attach.sheet.as_mut())
+                    && let Some(item) = sheet.item_mut(item).filter(|item| item.is_sticker())
+                {
+                    item.sound = Some(path);
+                }
+            }
+        }
+    }
+
+    fn tab_mut(&mut self, id: AccountId) -> Option<&mut AccountTab> {
+        self.tabs.iter_mut().find(|tab| tab.handle.id() == id)
+    }
+
+    fn on_event(&mut self, event: Event) {
+        match event {
+            Event::AccountAdded(profile) => {
+                if let Some(tab) = self.tab_mut(profile.id) {
+                    tab.profile = profile;
+                } else if let Some(handle) = self.workspace.account(profile.id) {
+                    self.tabs.push(AccountTab::new(handle));
+                    self.list_stale = true;
+                    if self.follow_new {
+                        self.follow_new = false;
+                        self.set_scope(Scope::Account(self.tabs.len() - 1));
+                    }
+                } else {
+                    // Announced a moment before the engine lists it.
+                    self.resync_wanted = true;
+                }
+            }
+            Event::AccountRemoved(id) => {
+                if let Some(index) = self.tabs.iter().position(|tab| tab.handle.id() == id) {
+                    self.remove_tab(index);
+                }
+            }
+            Event::ProfileChanged(profile) => {
+                if let Some(tab) = self.tab_mut(profile.id) {
+                    tab.profile = profile;
+                }
+            }
+            Event::LinkChanged { account, state } => {
+                if let Some(tab) = self.tab_mut(account) {
+                    tab.link = state;
+                }
+            }
+            Event::ChatsChanged { account, chats } => {
+                self.stories_stale |= chats.iter().any(Jid::is_status);
+                if let Some(tab) = self.tab_mut(account) {
+                    tab.chats_stale = true;
+                }
+            }
+            Event::StatusReach { account, reach } => {
+                self.status_reach.insert(account, reach);
+            }
+            Event::GroupMembers { account, chat, members } => {
+                let Some(tab) = self.tab_mut(account) else {
+                    return;
+                };
+                let Some(members) = members else {
+                    return;
+                };
+                let (archive, own) = (tab.handle.archive(), tab.profile.phone.as_deref());
+                let mut people: Vec<Person> = members
+                    .iter()
+                    .filter(|member| member.phone.as_deref() != own || own.is_none())
+                    .filter_map(|member| {
+                        let digits = member.jid.user().to_owned();
+                        let name = mentioned(archive, own, &digits)
+                            .or_else(|| member.phone.as_deref().and_then(|phone| mentioned(archive, own, phone)))
+                            .or_else(|| member.phone.as_deref().map(format::pretty_digits))?;
+                        (name != "Você").then_some(Person { name, digits })
+                    })
+                    .collect();
+                people.sort_by_cached_key(|person| format::fold(&person.name));
+                tab.members.insert(chat, people);
+            }
+            Event::NumberFound { account, phone, chat } => {
+                if self.finding.as_ref() != Some(&(account, phone.clone())) {
+                    return;
+                }
+                self.finding = None;
+                let shown = format::pretty_digits(&phone);
+                match chat {
+                    Ok(Some(jid)) => {
+                        if let Some(index) = self.tabs.iter().position(|tab| tab.handle.id() == account) {
+                            // The list is read again first: the chat was just made.
+                            self.tabs[index].chats_stale = true;
+                            self.tabs[index].loaded_at = None;
+                            self.refresh();
+                            if matches!(self.scope, Scope::Account(on_screen) if on_screen != index) {
+                                self.set_scope(Scope::Account(index));
+                            }
+                            self.open_chat(index, &jid);
+                        }
+                    }
+                    Ok(None) => self.notice = Some(format!("O número {shown} não está no WhatsApp.")),
+                    Err(()) => {
+                        self.notice = Some(format!(
+                            "Não foi possível procurar o número {shown}. A conta precisa estar conectada."
+                        ));
+                    }
+                }
+            }
+            Event::ContactsChanged { account } => {
+                self.stories_stale = true;
+                // Titles in the list, and the names next to messages in a group.
+                if let Some(tab) = self.tab_mut(account) {
+                    tab.chats_stale = true;
+                }
+                if self.thread.as_ref().is_some_and(|thread| thread.account == account) {
+                    self.thread_stale = true;
+                }
+            }
+            Event::AvatarChanged { account, jid } => self.faces.get_mut().forget(account, &jid),
+            Event::MessagesChanged { account, chat } => {
+                // A status that went out, failed or was dropped reads differently among the statuses.
+                self.stories_stale |= chat.is_status();
+                if self.thread.as_ref().is_some_and(|thread| thread.account == account && thread.chat == chat) {
+                    self.thread_stale = true;
+                }
+            }
+            Event::UnreadChanged { account, unread } => {
+                if let Some(tab) = self.tab_mut(account) {
+                    tab.unread = unread;
+                }
+            }
+            Event::HistoryProgress { account, percent } => {
+                if let Some(tab) = self.tab_mut(account) {
+                    tab.history = (percent < 100).then_some(percent);
+                }
+            }
+            Event::Problem { account, problem } => {
+                if let Some(tab) = self.tab_mut(account) {
+                    tab.problem = Some(problem);
+                }
+            }
+            Event::Call { account, call } => {
+                use zapspace_wa::CallState;
+                let was_ringing = self.ringing.iter().any(|ringing| ringing.id == call.id);
+                self.ringing.retain(|ringing| ringing.id != call.id);
+                // The call of this device: by its id, or, while it has none yet, by being
+                // the only one that can be placed.
+                let ours = self.talk.as_ref().is_some_and(|talk| {
+                    talk.account == account
+                        && match &talk.id {
+                            Some(id) => *id == call.id,
+                            None => matches!(call.state, CallState::Calling | CallState::Failed),
+                        }
+                });
+                match call.state {
+                    CallState::Calling | CallState::Live | CallState::Over | CallState::Failed if ours => {
+                        self.talk_step(call.id, call.state);
+                    }
+                    // A step of a call that is not on screen any more.
+                    CallState::Calling | CallState::Live | CallState::Failed => {}
+                    CallState::Ringing => {
+                        let name = self.caller_name(account, &call.from);
+                        if self.ringing.len() >= 4 {
+                            self.ringing.remove(0);
+                        }
+                        self.ringing.push(Ringing {
+                            account,
+                            id: call.id,
+                            name,
+                            video: call.video,
+                            group: call.group,
+                            since: std::time::Instant::now(),
+                        });
+                    }
+                    CallState::Missed => {
+                        let name = self.caller_name(account, &call.from);
+                        self.notice = Some(format!("Ligação perdida de {name}."));
+                    }
+                    CallState::Over => {
+                        // Nothing to say of a call that was not on screen.
+                        let _ = was_ringing;
+                    }
+                }
+            }
+            Event::CallPeople { account, id, people } => {
+                let named: Vec<TalkPerson> = people
+                    .into_iter()
+                    .map(|person| TalkPerson {
+                        name: self.caller_name(account, &person.who),
+                        wire: person.wire,
+                        there: person.there,
+                    })
+                    .collect();
+                if let Some(talk) = self.talk.as_mut()
+                    && talk.account == account
+                    && talk.id.as_deref().is_none_or(|own| own == id)
+                {
+                    // Told at all, it is a call of several people, whatever it began as.
+                    talk.group = true;
+                    talk.people = named;
+                }
+            }
+            Event::ForwardRefused { .. } => {
+                self.notice = Some(
+                    "Não foi possível encaminhar: a conta precisa estar conectada, e a mensagem precisa ser uma que \
+                     ainda dá para enviar (não apagada, e com o anexo ainda guardado pelo WhatsApp)."
+                        .to_owned(),
+                );
+            }
+            Event::Settings { account, settings } => {
+                let Some(tab) = self.tab_mut(account) else {
+                    return;
+                };
+                match settings {
+                    Some(settings) => {
+                        tab.settings = Some(settings);
+                        tab.settings_state = SettingsState::Known;
+                    }
+                    None => tab.settings_state = SettingsState::Unreachable,
+                }
+            }
+            Event::SettingNotChanged { account } => {
+                if let Some(tab) = self.tab_mut(account) {
+                    tab.settings_state =
+                        if tab.settings.is_some() { SettingsState::Known } else { SettingsState::Unreachable };
+                }
+                self.notice =
+                    Some("O WhatsApp não aceitou a mudança; nada mudou. A conta precisa estar conectada.".to_owned());
+            }
+            Event::ChatNotDeleted { .. } => {
+                self.notice = Some(
+                    "Não foi possível apagar a conversa no WhatsApp; nada foi apagado. A conta precisa estar conectada."
+                        .to_owned(),
+                );
+            }
+            Event::ChatRefused { .. } => {
+                self.notice = Some("Não foi possível mudar a conversa. A conta precisa estar conectada.".to_owned());
+            }
+            // Alerts outside the window (banner, sound, Dock) are not wired yet.
+            Event::ChangeRefused { chat, .. } if chat.is_status() => {
+                self.notice = Some(
+                    "Não foi possível remover o status: continua publicado. É preciso estar conectado e ter a \
+                     agenda do celular aqui."
+                        .to_owned(),
+                );
+            }
+            Event::ChangeRefused { .. } => {
+                self.notice = Some(
+                    "Não foi possível alterar a mensagem nem reagir a ela: continua como estava. O WhatsApp só \
+                     deixa editar por alguns minutos, e é preciso estar conectado."
+                        .to_owned(),
+                );
+            }
+            Event::SendProgress { account, message, percent, .. } => {
+                // Messages that went out or failed long ago are of no interest any more.
+                if self.sending.len() > 64 {
+                    self.sending.clear();
+                }
+                self.sending.insert((account, message), percent);
+            }
+            Event::MediaFetched { account, chat, message, part, outcome } => {
+                let key = MediaKey { account, chat, id: message, part };
+                // The picture of a status, wanted sharp.
+                if part == MediaPart::Main
+                    && key.chat.is_status()
+                    && self.story_wanted.contains(&(account, key.id.clone()))
+                    && !self.opened.is_waiting(&key)
+                {
+                    match &outcome {
+                        Ok(path) => self.tasks.push(Task::Picture { key: key.clone(), path: path.clone() }),
+                        Err(_) => self.story_pictures.push(((account, key.id.clone()), None)),
+                    }
+                }
+                // A sticker brought to be shown in the conversation gets its small picture made.
+                if part == MediaPart::Main
+                    && self.previewing.contains(&(account, key.id.clone()))
+                    && let Ok(path) = &outcome
+                    && let Some(tab) = self.tabs.iter().find(|tab| tab.handle.id() == account)
+                {
+                    self.sticker_files.insert((account, key.id.clone()), path.clone());
+                    self.tasks.push(Task::Thumb {
+                        account,
+                        archive: tab.handle.archive().clone(),
+                        chat: key.chat.clone(),
+                        id: key.id.clone(),
+                        path: path.clone(),
+                    });
+                }
+                match self.opened.arrived(key, outcome) {
+                    Next::Nothing => {}
+                    Next::LoadPicture { key, path } => self.tasks.push(Task::Picture { key, path }),
+                    Next::PrepareSound { key, path } => self.tasks.push(Task::Sound { key, path }),
+                    Next::Save { from, name } => self.tasks.push(Task::Save { from, name }),
+                    Next::Keep { path } => {
+                        self.tasks.push(Task::KeepSticker { workspace: self.workspace.clone(), path });
+                    }
+                    Next::Notice(text) => self.notice = Some(text),
+                }
+            }
+            Event::Notify { account, chat, .. } => {
+                if let Some(tab) = self.tabs.iter().find(|tab| tab.handle.id() == account) {
+                    // Read here, not from the list: the list is not kept fresh while the window is hidden.
+                    let title = match tab.handle.archive().chat(&chat) {
+                        Ok(Some(chat)) => format::chat_title(&chat),
+                        _ => "Nova conversa".to_owned(),
+                    };
+                    if self.alerts.len() < 16 {
+                        self.alerts.push(Alert {
+                            chat: title,
+                            account: tab.profile.label.clone(),
+                            target: (account, chat.clone()),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    /// Forgets the account at `index`, and moves what pointed at it: a list limited to it
+    /// goes back to every account, and one that came after it is one place closer.
+    fn remove_tab(&mut self, index: usize) {
+        let removed = self.tabs.remove(index).handle.id();
+        self.scope = match self.scope {
+            Scope::Account(on_screen) if on_screen == index => Scope::All,
+            Scope::Account(on_screen) if on_screen > index => Scope::Account(on_screen - 1),
+            scope => scope,
+        };
+        if self.all_selected.as_ref().is_some_and(|(account, _)| *account == removed) {
+            self.all_selected = None;
+        }
+        // Whatever was about to be sent from that number has nowhere to go.
+        if self.attach.sheet.as_ref().is_some_and(|sheet| sheet.target.account == removed) {
+            self.attach.close();
+        }
+        self.list_stale = true;
+        self.sync_thread();
+    }
+
+    /// Rebuilds everything from the engine's current state, for when events
+    /// were lost.
+    fn resync(&mut self) {
+        let handles = self.workspace.accounts();
+        for index in (0..self.tabs.len()).rev() {
+            if !handles.iter().any(|handle| handle.id() == self.tabs[index].handle.id()) {
+                self.remove_tab(index);
+            }
+        }
+        for handle in handles {
+            match self.tab_mut(handle.id()) {
+                Some(tab) => {
+                    tab.profile = handle.profile();
+                    tab.link = handle.link_state();
+                    tab.unread = handle.unread();
+                    tab.chats_stale = true;
+                }
+                None => self.tabs.push(AccountTab::new(handle)),
+            }
+        }
+        if let Scope::Account(index) = self.scope
+            && index >= self.tabs.len()
+        {
+            self.scope = Scope::All;
+        }
+        self.list_stale = true;
+        self.sync_thread();
+        self.thread_stale = self.thread.is_some();
+    }
+
+    /// Reads what events marked stale. Returns how long until it has to run again, when it
+    /// has to (an account that is still on its way, or a read put off to spare the disk).
+    pub fn refresh(&mut self) -> Option<Duration> {
+        let mut again = None;
+        if std::mem::take(&mut self.resync_wanted) {
+            self.resync();
+            if self.tabs.len() < self.workspace.accounts().len() {
+                again = Some(RESYNC_RETRY);
+            }
+        }
+        let (reloaded, waiting) = self.load_stale_chats();
+        if let Some(wait) = waiting {
+            again = Some(again.map_or(wait, |sooner: Duration| sooner.min(wait)));
+        }
+        if self.list_stale {
+            self.rebuild_list();
+        }
+        // Whatever the user is looking at counts as read.
+        if reloaded && self.focus.window_active {
+            self.mark_open_chat_read();
+        }
+        if self.thread_stale {
+            self.reload_thread();
+        }
+        if std::mem::take(&mut self.stories_stale) {
+            self.reload_stories();
+        }
+        again
+    }
+
+    /// Reads the chats of the accounts the screen needs, if events marked them stale.
+    /// Returns whether it read any, and how long until the first one it put off may be read.
+    fn load_stale_chats(&mut self) -> (bool, Option<Duration>) {
+        let now = Timestamp::now();
+        let open = self.current_chat().map(|(index, _)| index);
+        let (mut reloaded, mut waiting) = (false, None::<Duration>);
+        for index in 0..self.tabs.len() {
+            let wanted = match self.scope {
+                Scope::All => true,
+                Scope::Account(on_screen) => on_screen == index,
+            } || open == Some(index);
+            let tab = &mut self.tabs[index];
+            if !wanted || !tab.chats_stale {
+                continue;
+            }
+            let since = tab.loaded_at.map(|at| at.elapsed());
+            if let Some(since) = since.filter(|since| *since < CHATS_MIN_INTERVAL) {
+                let wait = CHATS_MIN_INTERVAL - since;
+                waiting = Some(waiting.map_or(wait, |sooner| sooner.min(wait)));
+                continue;
+            }
+            if let Err(error) = tab.reload_chats(&self.clock, now) {
+                tab.chats_stale = false;
+                self.notice = Some(error);
+            }
+            reloaded = true;
+        }
+        if reloaded {
+            self.list_stale = true;
+        }
+        (reloaded, waiting)
+    }
+
+    /// Works out which chats the list shows. Call after changing `search` or `show`;
+    /// everything else that changes what is shown marks the list stale on its own.
+    pub fn rebuild_list(&mut self) {
+        self.list_stale = false;
+        let query = format::fold(self.search.trim());
+        let open = self.current_chat().map(|(index, jid)| (index, jid.clone()));
+        let tabs = match self.scope {
+            Scope::All => 0..self.tabs.len(),
+            Scope::Account(index) => index..(index + 1).min(self.tabs.len()),
+        };
+        self.list.clear();
+        for index in tabs {
+            for (position, row) in self.tabs[index].chats.iter().enumerate() {
+                // The chat on screen stays in the list, even once reading it made it "read".
+                let is_open = open.as_ref().is_some_and(|(tab, jid)| *tab == index && *jid == row.chat.jid);
+                let shown = match self.show {
+                    Show::Everything => true,
+                    Show::Unread => row.chat.unread > 0 || is_open,
+                    Show::Groups => row.chat.is_group,
+                };
+                if shown && matches_query(&query, row) {
+                    self.list.push(Entry { tab: index, row: position });
+                }
+            }
+        }
+        if self.scope == Scope::All && self.tabs.len() > 1 {
+            // Each account's chats come ordered already; merge them the same way
+            // (pinned ones first, then the most recent). The sort keeps ties in account order.
+            let tabs = &self.tabs;
+            self.list.sort_by(|a, b| {
+                let (a, b) = (&tabs[a.tab].chats[a.row].chat, &tabs[b.tab].chats[b.row].chat);
+                b.pinned.cmp(&a.pinned).then(b.last_timestamp.cmp(&a.last_timestamp))
+            });
+        }
+    }
+
+    fn reload_thread(&mut self) {
+        self.thread_stale = false;
+        let Some(thread) = self.thread.as_mut() else {
+            return;
+        };
+        let Some(tab) = self.tabs.iter().find(|tab| tab.handle.id() == thread.account) else {
+            self.thread = None;
+            return;
+        };
+        match tab.handle.archive().page(&thread.chat, None, NEWEST_PAGE) {
+            Ok(mut page) => {
+                let marks = name_people(&mut page, tab);
+                let quotes = name_quotes(&page, tab, &thread.chat);
+                self.change = self.change.then(thread.merge_newest(page));
+                thread.mark_mentions(marks);
+                thread.mark_quotes(quotes);
+            }
+            Err(error) => self.notice = Some(format!("Não foi possível ler as mensagens: {error}")),
+        }
+    }
+
+    // -- from the user -------------------------------------------------------
+
+    /// Shows the chats of every account, or of one. A scope that does not exist is ignored.
+    pub fn set_scope(&mut self, scope: Scope) {
+        let exists = match scope {
+            Scope::All => true,
+            Scope::Account(index) => index < self.tabs.len(),
+        };
+        if !exists || scope == self.scope {
+            return;
+        }
+        self.drop_empty_drafts();
+        self.scope = scope;
+        // Read what the new scope needs now, so that the very next frame draws it.
+        self.load_stale_chats();
+        self.rebuild_list();
+        self.sync_thread();
+        self.mark_open_chat_read();
+    }
+
+    pub fn set_show(&mut self, show: Show) {
+        if self.show != show {
+            self.show = show;
+            self.rebuild_list();
+        }
+    }
+
+    /// Call after `search` changes.
+    pub fn search_changed(&mut self) {
+        self.rebuild_list();
+    }
+
+    /// Opens a chat of the account at `tab`. In a list limited to another account this does nothing.
+    pub fn open_chat(&mut self, tab: usize, jid: &Jid) {
+        if tab >= self.tabs.len() || self.is_open(tab, jid) {
+            return;
+        }
+        match self.scope {
+            Scope::Account(on_screen) if on_screen != tab => return,
+            Scope::Account(_) => {}
+            Scope::All => self.all_selected = Some((self.tabs[tab].handle.id(), jid.clone())),
+        }
+        // The account remembers it too, for when the user goes to it.
+        self.tabs[tab].selected = Some(jid.clone());
+        self.drop_empty_drafts();
+        self.list_stale = true;
+        self.sync_thread();
+        self.mark_open_chat_read();
+    }
+
+    /// Opens a chat of an account wherever the window is: what a click on a banner asks.
+    pub fn show_chat(&mut self, account: AccountId, jid: &Jid) {
+        let Some(tab) = self.tabs.iter().position(|tab| tab.handle.id() == account) else {
+            return;
+        };
+        if matches!(self.scope, Scope::Account(on_screen) if on_screen != tab) {
+            self.set_scope(Scope::Account(tab));
+        }
+        self.open_chat(tab, jid);
+    }
+
+    /// Leaves the open chat (Escape).
+    pub fn close_chat(&mut self) {
+        if let Some((index, jid)) = self.current_chat().map(|(index, jid)| (index, jid.clone())) {
+            let tab = &mut self.tabs[index];
+            if tab.selected.as_ref() == Some(&jid) {
+                tab.selected = None;
+            }
+        }
+        self.all_selected = match self.scope {
+            Scope::All => None,
+            Scope::Account(_) => self.all_selected.take(),
+        };
+        // The chat that was open may have been kept in the list only because it was open.
+        self.rebuild_list();
+        self.sync_thread();
+    }
+
+    /// The next account the engine announces becomes the one on screen.
+    pub fn follow_next_account(&mut self) {
+        self.follow_new = true;
+    }
+
+    /// Makes the thread on screen the open chat's, reading it afresh only when the chat is another.
+    fn sync_thread(&mut self) {
+        let wanted = self.current_chat().map(|(index, jid)| (self.tabs[index].handle.id(), jid.clone()));
+        let shown = self.thread.as_ref().map(|thread| (thread.account, thread.chat.clone()));
+        if wanted == shown {
+            return;
+        }
+        // What was playing or on show belonged to the chat that is leaving the screen.
+        self.opened.hush();
+        self.opened.viewer = None;
+        // A search is about the chat it was made in.
+        self.find = None;
+        self.find_goal = None;
+        // So are an answer being written and what was picked.
+        self.jumped = None;
+        self.replying = None;
+        self.picked = None;
+        self.thread = wanted.map(|(account, chat)| Thread::new(account, chat, self.clock.clone()));
+        self.thread_stale = self.thread.is_some();
+        self.change = Change::Nothing;
+    }
+
+    fn drop_empty_drafts(&mut self) {
+        for tab in &mut self.tabs {
+            tab.drafts.retain(|_, text| !text.is_empty());
+        }
+    }
+
+    fn mark_open_chat_read(&self) {
+        let Some((index, jid)) = self.current_chat() else {
+            return;
+        };
+        let tab = &self.tabs[index];
+        if tab.unread_in(jid) > 0 {
+            tab.handle.mark_read(jid);
+        }
+    }
+
+    /// Tells the engine what the user is looking at. Call every frame; it only
+    /// speaks when something changed.
+    pub fn sync_focus(&mut self, window_active: bool) {
+        let open = self.current_chat();
+        let account = match (open, self.scope) {
+            (Some((index, _)), _) | (None, Scope::Account(index)) => self.tabs.get(index).map(|tab| tab.handle.id()),
+            (None, Scope::All) => None,
+        };
+        let wanted = Focus { account, chat: open.map(|(_, jid)| jid.clone()), window_active };
+        if wanted == self.focus {
+            return;
+        }
+        let regained = window_active && !self.focus.window_active;
+        self.focus = wanted.clone();
+        self.workspace.set_focus(wanted);
+        if regained {
+            self.mark_open_chat_read();
+        }
+    }
+
+    /// What the user is typing in the open chat.
+    pub fn draft_mut(&mut self) -> Option<&mut String> {
+        let (index, jid) = self.current_chat().map(|(index, jid)| (index, jid.clone()))?;
+        Some(self.tabs[index].drafts.entry(jid).or_default())
+    }
+
+    /// Sends what is typed in the open chat. The engine stores it as pending at
+    /// once and sends it when the account is online. Returns whether anything
+    /// was sent.
+    pub fn send_draft(&mut self) -> bool {
+        if self.finish_edit() {
+            return true;
+        }
+        let Some((index, jid)) = self.current_chat().map(|(index, jid)| (index, jid.clone())) else {
+            return false;
+        };
+        let tab = &mut self.tabs[index];
+        let text = tab.drafts.get(&jid).map(|draft| draft.trim().to_owned()).unwrap_or_default();
+        if text.is_empty() {
+            return false;
+        }
+        let text = point_by_address(text, tab.pointing.remove(&jid).unwrap_or_default());
+        match self.replying.take() {
+            Some(replying) => tab.handle.send_reply(&jid, text, replying.quote),
+            None => tab.handle.send_text(&jid, text),
+        };
+        tab.drafts.remove(&jid);
+        true
+    }
+
+    /// Who can be pointed at with "@" in the chat on screen: the members of the group, by
+    /// name. `None` when it is not a group; empty until the server answers. The server is
+    /// asked the first time, and again after a while when it did not answer.
+    pub fn people_to_point_at(&mut self) -> Option<Vec<Person>> {
+        let (index, jid) = self.current_chat().map(|(index, jid)| (index, jid.clone()))?;
+        if !jid.is_group() {
+            return None;
+        }
+        let tab = &mut self.tabs[index];
+        let known = tab.members.get(&jid);
+        let waited = tab.members_asked.get(&jid).is_none_or(|asked| asked.elapsed() >= MEMBERS_AGAIN);
+        if known.is_none() && waited && tab.link.is_online() {
+            tab.members_asked.insert(jid.clone(), Instant::now());
+            tab.handle.ask_group_members(&jid);
+        }
+        Some(known.cloned().unwrap_or_default())
+    }
+
+    /// The user chose somebody from the list while writing in the chat on screen.
+    pub fn point_at(&mut self, person: Person) {
+        if let Some((index, jid)) = self.current_chat().map(|(index, jid)| (index, jid.clone())) {
+            let chosen = self.tabs[index].pointing.entry(jid).or_default();
+            if !chosen.contains(&person) {
+                chosen.push(person);
+            }
+        }
+    }
+
+    // -- changing what was sent ------------------------------------------------
+
+    /// Whether the box of the chat on screen holds the words of a sent message being rewritten.
+    pub fn editing_here(&self) -> bool {
+        match (&self.editing, self.current_chat()) {
+            (Some(editing), Some((index, jid))) => {
+                self.tabs[index].handle.id() == editing.account && *jid == editing.chat
+            }
+            _ => false,
+        }
+    }
+
+    /// Puts the words of a sent message of the chat on screen in the box, to be rewritten.
+    /// What was being typed there is kept and comes back afterwards.
+    pub fn begin_edit(&mut self, id: &MessageId, text: &str) {
+        self.cancel_edit();
+        let Some((index, jid)) = self.current_chat().map(|(index, jid)| (index, jid.clone())) else {
+            return;
+        };
+        let tab = &mut self.tabs[index];
+        let kept = tab.drafts.insert(jid.clone(), text.to_owned()).unwrap_or_default();
+        self.editing =
+            Some(Editing { account: tab.handle.id(), chat: jid, id: id.clone(), was: text.to_owned(), kept });
+    }
+
+    /// Leaves the message as it is and gives the box back what was being typed.
+    pub fn cancel_edit(&mut self) {
+        let Some(editing) = self.editing.take() else {
+            return;
+        };
+        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.handle.id() == editing.account) {
+            if editing.kept.is_empty() {
+                tab.drafts.remove(&editing.chat);
+            } else {
+                tab.drafts.insert(editing.chat, editing.kept);
+            }
+        }
+    }
+
+    /// Asks for the message being rewritten to say what is in the box now. Words that are
+    /// the same, or none at all, change nothing. Returns whether there was a message being
+    /// rewritten in the chat on screen.
+    fn finish_edit(&mut self) -> bool {
+        if !self.editing_here() {
+            return false;
+        }
+        let Some(editing) = self.editing.clone() else {
+            return false;
+        };
+        if let Some(tab) = self.tabs.iter().find(|tab| tab.handle.id() == editing.account) {
+            let text = tab.drafts.get(&editing.chat).map(|draft| draft.trim().to_owned()).unwrap_or_default();
+            if !text.is_empty() && text != editing.was.trim() {
+                tab.handle.edit_message(&editing.chat, &editing.id, &text);
+            }
+        }
+        self.cancel_edit();
+        true
+    }
+
+    /// Takes back, for everyone, a sent message of the chat on screen.
+    pub fn revoke_message(&mut self, id: &MessageId) {
+        if self.editing.as_ref().is_some_and(|editing| editing.id == *id) {
+            self.cancel_edit();
+        }
+        if let Some((tab, chat)) = self.current_chat() {
+            self.tabs[tab].handle.revoke_message(chat, id);
+        }
+    }
+
+    /// Makes the next text of the chat on screen an answer to one of its messages.
+    pub fn begin_reply(&mut self, id: &MessageId) {
+        self.cancel_edit();
+        let Some(row) = self.thread.as_ref().and_then(|thread| thread.rows().iter().find(|row| row.message.id == *id))
+        else {
+            return;
+        };
+        let message = &row.message;
+        let who = if message.from_me {
+            "Você".to_owned()
+        } else {
+            let named = message.sender_name.clone().filter(|name| !name.trim().is_empty());
+            named.or_else(|| format::phone_text(&message.sender)).unwrap_or_else(|| message.sender.user().to_owned())
+        };
+        self.replying = Some(Replying { quote: Quote::of(message), who });
+    }
+
+    /// Brings into sight the message of the chat on screen that an answer was given to,
+    /// reading the history back to it if need be.
+    pub fn show_message(&mut self, id: &MessageId) {
+        let Some((tab, chat)) = self.current_chat() else {
+            return;
+        };
+        let Ok(Some(stored)) = self.tabs[tab].handle.archive().message(chat, id) else {
+            self.notice = Some("A mensagem respondida não está guardada neste Mac.".to_owned());
+            return;
+        };
+        let key = (stored.message.timestamp, stored.seq);
+        if self.thread_stale {
+            self.reload_thread();
+        }
+        while self.thread.as_ref().is_some_and(|thread| thread.rows().first().is_none_or(|row| row.key() > key))
+            && self.load_older_by(FIND_PAGE) > 0
+        {}
+        self.find_goal = Some(key.1);
+        self.jumped = Some((key.1, Instant::now()));
+    }
+
+    /// Picks a message of the chat on screen to be sent on with others, or lets go of it.
+    /// Letting go of the last one ends the picking.
+    pub fn toggle_pick(&mut self, id: &MessageId) {
+        let picked = self.picked.get_or_insert_with(Vec::new);
+        match picked.iter().position(|known| known == id) {
+            Some(index) => {
+                picked.remove(index);
+            }
+            None => picked.push(id.clone()),
+        }
+        if picked.is_empty() {
+            self.picked = None;
+        }
+    }
+
+    /// The picked messages in the order of the conversation, as they are sent on.
+    pub fn picked_messages(&self) -> Vec<Message> {
+        let (Some(picked), Some(thread)) = (&self.picked, &self.thread) else {
+            return Vec::new();
+        };
+        thread.rows().iter().filter(|row| picked.contains(&row.message.id)).map(|row| row.message.clone()).collect()
+    }
+
+    /// Sends a message of the chat on screen on to other chats of the same account.
+    pub fn forward(&mut self, id: &MessageId, to: &[Jid]) {
+        if let Some((tab, chat)) = self.current_chat() {
+            self.tabs[tab].handle.forward(chat, id, to);
+        }
+    }
+
+    // -- attachments ---------------------------------------------------------
+
+    /// Where an attachment would go if the user chose one now: the chat on screen.
+    pub fn attach_target(&self) -> Option<Target> {
+        let (index, jid) = self.current_chat()?;
+        Some(Target { account: self.tabs[index].handle.id(), chat: jid.clone() })
+    }
+
+    /// Where a photo or a video goes to be published as the status of an account.
+    pub fn status_target(account: AccountId) -> Target {
+        Target { account, chat: Jid::new(Jid::STATUS) }
+    }
+
+    /// The name of a chat and of the number it belongs to, and that number's colour, for the sheet.
+    pub fn describe(&self, target: &Target) -> Option<(String, &AccountProfile)> {
+        let tab = self.tabs.iter().find(|tab| tab.handle.id() == target.account)?;
+        if target.chat.is_status() {
+            return Some(("Meu status".to_owned(), &tab.profile));
+        }
+        let title = tab.chats.iter().find(|row| row.chat.jid == target.chat).map_or_else(
+            || format::phone_text(&target.chat).unwrap_or_else(|| target.chat.user().to_owned()),
+            |row| row.title.clone(),
+        );
+        Some((title, &tab.profile))
+    }
+
+    /// Puts files in the sheet of `target`. The worker looks at them; the sheet shows them meanwhile.
+    pub fn attach_files(&mut self, target: &Target, sources: Vec<Source>) {
+        if sources.is_empty() {
+            return;
+        }
+        let Some(tab) = self.tabs.iter().find(|tab| tab.handle.id() == target.account) else {
+            return;
+        };
+        let work = match tab.handle.outbox_dir() {
+            Ok(dir) => dir,
+            Err(error) => {
+                self.notice = Some(format!("Não foi possível preparar a pasta de envio: {error}"));
+                return;
+            }
+        };
+        if target.chat.is_status() {
+            // Who will see it is shown in the sheet: asked anew each time, the rule may have changed.
+            self.status_reach.remove(&target.account);
+            tab.handle.ask_status_reach();
+        }
+        match self.attach.stage(target, sources, &work) {
+            Ok(staged) => {
+                self.tasks.extend(staged.tasks);
+                if staged.left_out > 0 {
+                    self.notice = Some(format!(
+                        "Dá para enviar até {MAX_ITEMS} arquivos por vez: {} ficaram de fora.",
+                        staged.left_out
+                    ));
+                }
+            }
+            Err(reason) => self.notice = Some(reason),
+        }
+    }
+
+    /// The outbox folder of the account the sheet is for.
+    fn sheet_outbox(&mut self) -> Option<(AccountHandle, PathBuf)> {
+        let account = self.attach.sheet.as_ref()?.target.account;
+        let Some(tab) = self.tabs.iter().find(|tab| tab.handle.id() == account) else {
+            self.attach.close();
+            self.notice = Some("Este número não está mais no ZapSpace.".to_owned());
+            return None;
+        };
+        match tab.handle.outbox_dir() {
+            Ok(dir) => Some((tab.handle.clone(), dir)),
+            Err(error) => {
+                self.notice = Some(format!("Não foi possível preparar a pasta de envio: {error}"));
+                None
+            }
+        }
+    }
+
+    /// Sends what is ready in the sheet and closes it. The files are made ready, and handed to the
+    /// account one after the other, by the worker; `fonts` draws the text of edited pictures.
+    pub fn send_sheet(&mut self, fonts: Option<&Fonts>) {
+        let Some((handle, outbox)) = self.sheet_outbox() else {
+            return;
+        };
+        match self.attach.take_jobs(fonts) {
+            Ok((target, jobs)) => {
+                self.tasks.extend(jobs.into_iter().map(|job| {
+                    Task::Dispatch(Box::new(Dispatch {
+                        job,
+                        handle: handle.clone(),
+                        chat: target.chat.clone(),
+                        outbox: outbox.clone(),
+                        workspace: self.workspace.clone(),
+                    }))
+                }));
+            }
+            Err(reason) => self.notice = Some(reason),
+        }
+    }
+
+    /// Opens the sticker panel, or closes it.
+    pub fn toggle_stickers(&mut self) {
+        if self.shelf.open {
+            self.shelf.close();
+        } else {
+            let task = self.shelf.open(&self.workspace);
+            self.tasks.push(task);
+        }
+    }
+
+    /// The picture of a sticker is about to be drawn: has it read, once.
+    pub fn want_sticker_preview(&mut self, id: i64) {
+        self.tasks.extend(self.shelf.want(&self.workspace, id));
+    }
+
+    /// Sends a sticker of the library to the chat on screen, from the number it belongs to.
+    pub fn send_sticker(&mut self, id: i64) {
+        let Some(target) = self.attach_target() else {
+            return;
+        };
+        let Some(tab) = self.tabs.iter().find(|tab| tab.handle.id() == target.account) else {
+            return;
+        };
+        match tab.handle.outbox_dir() {
+            Ok(outbox) => self.tasks.push(Task::SendSticker(Box::new(FromLibrary {
+                id,
+                handle: tab.handle.clone(),
+                chat: target.chat,
+                outbox,
+                workspace: self.workspace.clone(),
+            }))),
+            Err(error) => self.notice = Some(format!("Não foi possível preparar a pasta de envio: {error}")),
+        }
+    }
+
+    /// The user asked for the file of a message of the chat on screen: to see it, hear it,
+    /// have the system show it or keep a copy.
+    pub fn open_media(&mut self, message: &Message, part: MediaPart, want: Want) {
+        let Some(target) = self.attach_target() else {
+            return;
+        };
+        let Some(tab) = self.tabs.iter().find(|tab| tab.handle.id() == target.account) else {
+            return;
+        };
+        let key = MediaKey { account: target.account, chat: target.chat.clone(), id: message.id.clone(), part };
+        if self.opened.ask(key, want, message) {
+            tab.handle.fetch_media(&target.chat, &message.id, part);
+        }
+    }
+
+    // -- statuses ("stories") ---------------------------------------------------
+
+    /// Reads what people posted in the last day, of every account.
+    fn reload_stories(&mut self) {
+        let since = Timestamp::from_millis(Timestamp::now().as_millis() - zapspace_core::STORY_LIFE.as_millis() as i64);
+        let on_show = self
+            .watching
+            .and_then(|watching| self.stories.get(watching.story))
+            .map(|story| (story.account, story.sender.clone(), self.watching.map_or(0, |watching| watching.item)));
+        let mut stories: Vec<Story> = Vec::new();
+        for tab in &self.tabs {
+            let account = tab.handle.id();
+            let Ok(posts) = tab.handle.archive().stories(since) else {
+                continue;
+            };
+            for post in posts {
+                let mine = post.message.from_me;
+                let found = stories.iter_mut().find(|story| {
+                    story.account == account
+                        && if mine { story.items[0].message.from_me } else { story.sender == post.message.sender }
+                });
+                match found {
+                    Some(story) => story.items.push(post),
+                    None => {
+                        let sender = post.message.sender.clone();
+                        let name = if mine {
+                            "Meu status".to_owned()
+                        } else {
+                            post.message
+                                .sender_name
+                                .clone()
+                                .filter(|name| !name.trim().is_empty())
+                                .or_else(|| format::phone_text(&sender))
+                                .unwrap_or_else(|| "Contato".to_owned())
+                        };
+                        stories.push(Story {
+                            account,
+                            initials: format::initials(&name),
+                            tint: format::tint_index(&sender, AVATAR_COLORS),
+                            name,
+                            sender,
+                            items: vec![post],
+                        });
+                    }
+                }
+            }
+        }
+        let newest = |story: &Story| story.items.last().map_or(Timestamp::ZERO, |post| post.message.timestamp);
+        stories.sort_by_key(|story| std::cmp::Reverse(newest(story)));
+        self.stories = stories;
+        // What is on show stays on show, if it is still there.
+        self.watching = on_show.and_then(|(account, sender, item)| {
+            let story = self.stories.iter().position(|story| story.account == account && story.sender == sender)?;
+            Some(Watching { story, item: item.min(self.stories[story].items.len() - 1) })
+        });
+    }
+
+    // -- a status of words ---------------------------------------------------------
+
+    /// Opens the sheet where a status of words is written for `account`.
+    pub fn write_status(&mut self, account: AccountId) {
+        let Some(tab) = self.tabs.iter().find(|tab| tab.handle.id() == account) else {
+            return;
+        };
+        // Who will see it is shown in the sheet: asked anew each time, the rule may have changed.
+        self.status_reach.remove(&account);
+        tab.handle.ask_status_reach();
+        self.close_status_draft();
+        self.status_draft = Some(StatusDraft {
+            account,
+            text: String::new(),
+            page: Page::None,
+            dropped: None,
+            serial: 0,
+            cancel: Cancel::new(),
+        });
+    }
+
+    /// Gives up on the status being written.
+    pub fn close_status_draft(&mut self) {
+        if let Some(draft) = self.status_draft.take() {
+            draft.cancel.cancel();
+        }
+    }
+
+    /// The words of the status changed: the page shown is that of their first address.
+    pub fn status_text_changed(&mut self) {
+        let Some(draft) = self.status_draft.as_mut() else {
+            return;
+        };
+        let shown = format::links(&draft.text).first().map(|link| draft.text[link.bytes.clone()].to_owned());
+        let shown = shown.filter(|shown| draft.dropped.as_ref() != Some(shown));
+        if shown.as_deref() == draft.page.shown() {
+            return;
+        }
+        // Whatever was being asked is of no use any more.
+        draft.cancel.cancel();
+        draft.cancel = Cancel::new();
+        draft.serial += 1;
+        draft.page = match shown {
+            Some(shown) => Page::Resting { shown, since: Instant::now() },
+            None => Page::None,
+        };
+    }
+
+    /// Asks for the page of the address once the typing has rested. Returns how soon to
+    /// look again, while there is something to wait for.
+    pub fn tend_status_draft(&mut self) -> Option<Duration> {
+        let pretend = self.pretend_sound;
+        let draft = self.status_draft.as_mut()?;
+        let Page::Resting { shown, since } = &draft.page else {
+            return None;
+        };
+        let rested = since.elapsed();
+        if rested < PAGE_REST {
+            return Some(PAGE_REST - rested);
+        }
+        let shown = shown.clone();
+        if pretend {
+            // A demonstration and a script ask nothing of the network.
+            draft.page = Page::Ready(pretend_page(&shown));
+            return None;
+        }
+        let address = format::links(&shown).first().map(|link| link.url.clone());
+        let work = self.tabs.iter().find(|tab| tab.handle.id() == draft.account).map(|tab| tab.handle.outbox_dir());
+        draft.page = match (address, work) {
+            (Some(address), Some(Ok(work))) => {
+                self.link_asks.push(LinkAsk { serial: draft.serial, address, work, cancel: draft.cancel.clone() });
+                Page::Fetching { shown }
+            }
+            _ => Page::Missing { shown },
+        };
+        None
+    }
+
+    /// The status goes out without the page of its address.
+    pub fn drop_status_page(&mut self) {
+        if let Some(draft) = self.status_draft.as_mut()
+            && let Some(shown) = draft.page.shown().map(str::to_owned)
+        {
+            draft.cancel.cancel();
+            draft.cancel = Cancel::new();
+            draft.serial += 1;
+            draft.dropped = Some(shown);
+            draft.page = Page::None;
+        }
+    }
+
+    /// Whether a status of `account` published now would reach anybody, as far as is known.
+    pub fn status_can_go(&self, account: AccountId) -> bool {
+        match self.status_reach.get(&account) {
+            None => false,
+            // Away: it is kept and goes out when the account is back.
+            Some(None) => true,
+            Some(Some(reach)) => reach.rule != zapspace_core::StatusRule::Unsupported && reach.people > 0,
+        }
+    }
+
+    /// Whether the status being written can be published as it is.
+    pub fn status_draft_ready(&self) -> bool {
+        self.status_draft.as_ref().is_some_and(|draft| {
+            let length = draft.text.trim().chars().count();
+            (1..=STATUS_TEXT_MAX).contains(&length) && self.status_can_go(draft.account)
+        })
+    }
+
+    /// Publishes the status being written, on a card of the colour `background`
+    /// (0xAARRGGBB). Returns whether it went.
+    pub fn publish_status_text(&mut self, background: u32) -> bool {
+        if !self.status_draft_ready() {
+            return false;
+        }
+        let Some(draft) = self.status_draft.take() else {
+            return false;
+        };
+        draft.cancel.cancel();
+        let Some(tab) = self.tabs.iter().find(|tab| tab.handle.id() == draft.account) else {
+            return false;
+        };
+        let link = match draft.page {
+            Page::Ready(preview) => Some(preview),
+            _ => None,
+        };
+        tab.handle.post_status_text(draft.text.trim(), background, link);
+        true
+    }
+
+    /// The pages to bring from the web that have piled up since the last call.
+    pub fn take_link_asks(&mut self) -> Vec<LinkAsk> {
+        std::mem::take(&mut self.link_asks)
+    }
+
+    /// Takes a status of `account` back: one that went out, for everybody who got it;
+    /// one still on its way or that failed is simply dropped.
+    pub fn remove_status(&mut self, account: AccountId, message: &Message) {
+        let Some(tab) = self.tabs.iter().find(|tab| tab.handle.id() == account) else {
+            return;
+        };
+        if !message.from_me {
+            return;
+        }
+        let chat = Jid::new(Jid::STATUS);
+        match message.status {
+            DeliveryStatus::Pending => tab.handle.cancel_send(&chat, &message.id),
+            DeliveryStatus::Failed => tab.handle.discard_send(&chat, &message.id),
+            _ => tab.handle.remove_status(&message.id),
+        }
+    }
+
+    /// The hour and minute of a moment, in the clock of the window.
+    pub fn hour_of(&self, at: Timestamp) -> String {
+        self.clock.hour_minute(at)
+    }
+
+    /// Whether a status belongs to what the list shows: every account, or the one on screen.
+    pub fn story_in_scope(&self, story: &Story) -> bool {
+        match self.scope_tab() {
+            Some(tab) => tab.handle.id() == story.account,
+            None => true,
+        }
+    }
+
+    /// Shows what a person posted, from their first post of the day.
+    pub fn watch(&mut self, story: usize) {
+        if story < self.stories.len() {
+            self.watching = Some(Watching { story, item: 0 });
+        }
+    }
+
+    /// Answers a status somebody posted: the words go to the chat with that person,
+    /// saying which status they are about. Returns whether anything was sent.
+    pub fn reply_to_story(&mut self, account: AccountId, post: &Message, text: &str) -> bool {
+        let text = text.trim();
+        let Some(tab) = self.tabs.iter().find(|tab| tab.handle.id() == account) else {
+            return false;
+        };
+        if text.is_empty() || post.from_me {
+            return false;
+        }
+        // The chat with the person: the one there already is, under either of their addresses.
+        let archive = tab.handle.archive();
+        let known = |jid: &Jid| matches!(archive.chat(jid), Ok(Some(_)));
+        let by_phone = || {
+            let phone = archive.contact(&post.sender).ok().flatten()?.phone?;
+            Some(Jid::new(format!("{phone}@s.whatsapp.net")))
+        };
+        let chat =
+            if known(&post.sender) { post.sender.clone() } else { by_phone().unwrap_or_else(|| post.sender.clone()) };
+        tab.handle.send_reply(&chat, text, Quote::of(post));
+        true
+    }
+
+    pub fn stop_watching(&mut self) {
+        self.watching = None;
+        self.story_pictures.clear();
+    }
+
+    /// Whether the file of a status that plays (a film, a sound) was asked for and has not
+    /// come, or is being made ready to play.
+    pub fn story_file_pending(&self, account: AccountId, message: &Message) -> bool {
+        Want::by_default(message).is_some_and(|(_, part)| {
+            let key = MediaKey { account, chat: Jid::new(Jid::STATUS), id: message.id.clone(), part };
+            self.opened.is_waiting(&key)
+        })
+    }
+
+    /// The status on show is left behind: what it was playing stops.
+    pub fn leave_story_post(&mut self, kind: zapspace_model::MessageKind) {
+        match kind {
+            zapspace_model::MessageKind::Video => self.opened.close_story_film(),
+            zapspace_model::MessageKind::Audio | zapspace_model::MessageKind::Voice => self.opened.hush(),
+            _ => {}
+        }
+    }
+
+    /// Goes to the next post (or the one before): of the same person, then of the next
+    /// person the list shows. Past the last one, the statuses close.
+    pub fn step_story(&mut self, forward: bool) {
+        let Some(Watching { story, item }) = self.watching else {
+            return;
+        };
+        let Some(current) = self.stories.get(story) else {
+            self.watching = None;
+            return;
+        };
+        if forward && item + 1 < current.items.len() {
+            self.watching = Some(Watching { story, item: item + 1 });
+        } else if !forward && item > 0 {
+            self.watching = Some(Watching { story, item: item - 1 });
+        } else {
+            let in_scope = |index: &usize| self.story_in_scope(&self.stories[*index]);
+            let next = if forward {
+                (story + 1..self.stories.len()).find(in_scope).map(|story| Watching { story, item: 0 })
+            } else {
+                (0..story)
+                    .rev()
+                    .find(in_scope)
+                    .map(|story| Watching { story, item: self.stories[story].items.len() - 1 })
+            };
+            match next {
+                Some(next) => self.watching = Some(next),
+                None if forward => self.stop_watching(),
+                None => {}
+            }
+        }
+    }
+
+    /// Asks for the file of a status that is a picture, to show it sharp. Once.
+    pub fn want_story_picture(&mut self, account: AccountId, id: &MessageId) {
+        if self.story_wanted.len() < 512
+            && self.story_wanted.insert((account, id.clone()))
+            && let Some(tab) = self.tabs.iter().find(|tab| tab.handle.id() == account)
+        {
+            tab.handle.fetch_media_unasked(&Jid::new(Jid::STATUS), id, MediaPart::Main);
+        }
+    }
+
+    /// Opens the file of a status the way a click on an attachment does: a video goes to
+    /// the system's viewer, a sound plays.
+    pub fn open_story_file(&mut self, account: AccountId, message: &Message) {
+        let Some((want, part)) = Want::by_default(message) else {
+            return;
+        };
+        let Some(tab) = self.tabs.iter().find(|tab| tab.handle.id() == account) else {
+            return;
+        };
+        let chat = Jid::new(Jid::STATUS);
+        let key = MediaKey { account, chat: chat.clone(), id: message.id.clone(), part };
+        if self.opened.ask(key, want, message) {
+            tab.handle.fetch_media(&chat, &message.id, part);
+        }
+    }
+
+    // -- people ------------------------------------------------------------------
+
+    /// Starts a conversation with a phone number, from the account at `tab`. The chat
+    /// opens when the server says the number is on WhatsApp; a line says so when it is not.
+    pub fn start_chat(&mut self, tab: usize, phone: &str) {
+        let Some(account) = self.tabs.get(tab) else {
+            return;
+        };
+        self.finding = Some((account.handle.id(), phone.to_owned()));
+        account.handle.start_chat(phone);
+    }
+
+    /// When something of a chat was sent, the short way: the hour today, then the day.
+    pub fn stamp(&self, at: Timestamp) -> String {
+        self.clock.list_stamp(at, Timestamp::now())
+    }
+
+    /// Deletes the chat on screen on every device of the account and from this computer,
+    /// with everything it holds: its messages, its previews and the files brought to be
+    /// seen. It goes from the list once the server took it.
+    pub fn delete_current_chat(&mut self) {
+        let Some((tab, jid)) = self.current_chat().map(|(tab, jid)| (tab, jid.clone())) else {
+            return;
+        };
+        if self.editing.as_ref().is_some_and(|editing| editing.chat == jid) {
+            self.cancel_edit();
+        }
+        self.opened.hush();
+        self.close_chat();
+        self.tabs[tab].drafts.remove(&jid);
+        self.tabs[tab].handle.delete_chat(&jid);
+    }
+
+    /// What is known of who the chat on screen is with.
+    pub fn contact_card(&self) -> Option<ContactCard> {
+        let (tab, jid) = self.current_chat()?;
+        let row = self.current_row();
+        let known = self.tabs[tab].handle.archive().contact(jid).ok().flatten();
+        let title = row.map_or_else(|| jid.user().to_owned(), |row| row.title.clone());
+        let phone = row
+            .and_then(|row| format::chat_phone(&row.chat))
+            .or_else(|| format::phone_text(jid))
+            .or_else(|| known.as_ref().and_then(|known| known.phone.as_deref()).map(format::pretty_digits));
+        Some(ContactCard {
+            tab,
+            jid: jid.clone(),
+            initials: format::initials(&title),
+            tint: format::tint_index(jid, AVATAR_COLORS),
+            title,
+            group: jid.is_group(),
+            saved: known.as_ref().and_then(|known| known.name.clone()),
+            own: known.as_ref().and_then(|known| known.push_name.clone()),
+            phone,
+            counts: self.tabs[tab].handle.archive().media_counts(jid).unwrap_or_default(),
+        })
+    }
+
+    /// Who is calling: the name of their chat, or what is known of them, or the number.
+    fn caller_name(&self, account: AccountId, from: &Jid) -> String {
+        let archive = self.tabs.iter().find(|tab| tab.handle.id() == account).map(|tab| tab.handle.archive());
+        archive
+            .and_then(|archive| archive.chat(from).ok().flatten())
+            .map(|chat| format::chat_title(&chat))
+            .or_else(|| {
+                let known = archive?.contact(from).ok().flatten()?;
+                known.name.or(known.push_name)
+            })
+            .or_else(|| format::phone_text(from))
+            .unwrap_or_else(|| "número desconhecido".to_owned())
+    }
+
+    /// Refuses a call that is ringing; it leaves the screen when the server says it stopped.
+    pub fn reject_call(&mut self, id: &str) {
+        if let Some(ringing) = self.ringing.iter().find(|ringing| ringing.id == id)
+            && let Some(tab) = self.tabs.iter().find(|tab| tab.handle.id() == ringing.account)
+        {
+            tab.handle.reject_call(id);
+        }
+        self.dismiss_call(id);
+    }
+
+    /// What became of the call of this device.
+    fn talk_step(&mut self, id: String, state: zapspace_wa::CallState) {
+        use zapspace_wa::CallState;
+        let Some(talk) = self.talk.as_mut() else {
+            return;
+        };
+        match state {
+            CallState::Calling => {
+                talk.id = Some(id);
+                talk.stage = TalkStage::Calling;
+                if talk.leaving {
+                    self.hang_up();
+                }
+            }
+            CallState::Live => {
+                if !matches!(talk.stage, TalkStage::Live(_)) {
+                    talk.stage = TalkStage::Live(std::time::Instant::now());
+                }
+                // A microphone closed while it rang is told now that somebody listens.
+                if talk.muted
+                    && let Some(id) = talk.id.clone()
+                    && let Some(tab) = self.tabs.iter().find(|tab| tab.handle.id() == talk.account)
+                {
+                    tab.handle.mute_call(&id, true);
+                }
+            }
+            CallState::Over | CallState::Failed => {
+                let Some(talk) = self.talk.take() else {
+                    return;
+                };
+                if talk.leaving {
+                    return;
+                }
+                self.notice = Some(match (state, talk.stage) {
+                    (CallState::Failed, _) => format!(
+                        "Não foi possível completar a ligação com {}. Veja se a conta está conectada.",
+                        talk.name
+                    ),
+                    (_, TalkStage::Calling) if talk.group => format!("Ninguém de {} atendeu.", talk.name),
+                    (_, TalkStage::Calling) => format!("{} não atendeu.", talk.name),
+                    (_, TalkStage::Connecting) => format!("A ligação de {} terminou antes de conectar.", talk.name),
+                    (_, TalkStage::Live(since)) => format!(
+                        "Ligação com {} encerrada ({}).",
+                        talk.name,
+                        format::duration_text(u32::try_from(since.elapsed().as_millis()).unwrap_or(u32::MAX))
+                    ),
+                });
+            }
+            CallState::Ringing | CallState::Missed => {}
+        }
+    }
+
+    /// Opens the microphone and the speakers for a call; `None`, with the reason on
+    /// screen, when another call is going on or they could not be opened.
+    fn open_sound(&mut self) -> Option<(crate::talk::Rig, zapspace_wa::CallAudio)> {
+        if self.talk.is_some() {
+            self.notice = Some("Termine a ligação atual antes de começar outra.".to_owned());
+            return None;
+        }
+        if self.pretend_sound {
+            return Some(crate::talk::Rig::pretend());
+        }
+        match crate::talk::Rig::open() {
+            Ok(opened) => Some(opened),
+            Err(error) => {
+                self.notice = Some(error.text().to_owned());
+                None
+            }
+        }
+    }
+
+    /// Opens the camera for a call with pictures. `None`, with the reason on screen, when
+    /// this build cannot show them: the call is then voice only.
+    fn open_sight(&mut self, group: bool) -> Option<(crate::sight::Sight, zapspace_wa::CallVideo)> {
+        let opened = crate::sight::Sight::open(self.pretend_sound, group);
+        if opened.is_none() {
+            self.notice = Some("Esta instalação não tem o auxiliar de vídeo; a ligação segue só com voz.".to_owned());
+        }
+        opened
+    }
+
+    /// Answers a call that is ringing: with voice only, or, with `video` and when the
+    /// caller offered pictures, with the camera too.
+    pub fn answer_call(&mut self, id: &str, video: bool) {
+        let Some(at) = self.ringing.iter().position(|ringing| ringing.id == id) else {
+            return;
+        };
+        let Some((rig, audio)) = self.open_sound() else {
+            return;
+        };
+        let ringing = self.ringing.remove(at);
+        let (sight, pictures) = if video && ringing.video { self.open_sight(ringing.group) } else { None }.unzip();
+        let Some(tab) = self.tabs.iter().find(|tab| tab.handle.id() == ringing.account) else {
+            return;
+        };
+        tab.handle.answer_call(id, audio, pictures);
+        self.talk = Some(Talk {
+            account: ringing.account,
+            id: Some(ringing.id),
+            name: ringing.name,
+            group: ringing.group,
+            people: Vec::new(),
+            stage: TalkStage::Connecting,
+            muted: false,
+            leaving: false,
+            rig,
+            sight,
+        });
+    }
+
+    /// Calls who the chat on screen is with: voice only, or with the camera too. A group
+    /// is not called at once: it rings for everybody in it, so the user is asked first
+    /// ([`Model::group_call_asked`], then [`Model::confirm_group_call`]).
+    pub fn call_current(&mut self, video: bool) {
+        let Some((tab, chat)) = self.current_chat().map(|(tab, chat)| (tab, chat.clone())) else {
+            return;
+        };
+        if chat.is_group() {
+            if self.talk.is_some() {
+                self.notice = Some("Termine a ligação atual antes de começar outra.".to_owned());
+                return;
+            }
+            let name = self.caller_name(self.tabs[tab].handle.id(), &chat);
+            self.group_call_asked = Some(GroupCallAsked { tab, chat, name, video });
+            return;
+        }
+        self.place_call(tab, &chat, video);
+    }
+
+    /// Places the call to a group the user was asked about.
+    pub fn confirm_group_call(&mut self) {
+        if let Some(asked) = self.group_call_asked.take()
+            && asked.tab < self.tabs.len()
+        {
+            self.place_call(asked.tab, &asked.chat, asked.video);
+        }
+    }
+
+    fn place_call(&mut self, tab: usize, chat: &Jid, video: bool) {
+        let Some((rig, audio)) = self.open_sound() else {
+            return;
+        };
+        let group = chat.is_group();
+        let (sight, pictures) = if video { self.open_sight(group) } else { None }.unzip();
+        let account = self.tabs[tab].handle.id();
+        let name = self.caller_name(account, chat);
+        self.tabs[tab].handle.place_call(chat, audio, pictures);
+        self.talk = Some(Talk {
+            account,
+            id: None,
+            name,
+            group,
+            people: Vec::new(),
+            stage: TalkStage::Calling,
+            muted: false,
+            leaving: false,
+            rig,
+            sight,
+        });
+    }
+
+    /// Closes the camera of the call (the other side stops seeing the user, and the
+    /// camera's light goes out), or opens it again.
+    pub fn toggle_talk_camera(&mut self) {
+        let Some(talk) = self.talk.as_mut() else {
+            return;
+        };
+        let Some(sight) = talk.sight.as_mut() else {
+            return;
+        };
+        let on = !sight.camera_on();
+        sight.set_camera(on);
+        if let Some(id) = &talk.id
+            && let Some(tab) = self.tabs.iter().find(|tab| tab.handle.id() == talk.account)
+        {
+            tab.handle.call_camera(id, on);
+        }
+    }
+
+    /// Ends the call of this device.
+    pub fn hang_up(&mut self) {
+        let Some(talk) = self.talk.as_mut() else {
+            return;
+        };
+        match talk.id.clone() {
+            Some(id) => {
+                if let Some(tab) = self.tabs.iter().find(|tab| tab.handle.id() == talk.account) {
+                    tab.handle.hang_up(&id);
+                }
+                // The devices close now; what the server says of the end finds nothing here.
+                self.talk = None;
+            }
+            // It has not left yet: it is ended when its id comes. The microphone stays
+            // open until then, which is a moment.
+            None => talk.leaving = true,
+        }
+    }
+
+    /// Closes the microphone of the call, or opens it again.
+    pub fn toggle_talk_mute(&mut self) {
+        let Some(talk) = self.talk.as_mut() else {
+            return;
+        };
+        talk.muted = !talk.muted;
+        if let Some(id) = &talk.id
+            && let Some(tab) = self.tabs.iter().find(|tab| tab.handle.id() == talk.account)
+        {
+            tab.handle.mute_call(id, talk.muted);
+        }
+    }
+
+    /// Looks after the call of this device: one whose microphone or speakers went away is
+    /// ended. Returns when to look again, while there is a call.
+    pub fn tend_talk(&mut self) -> Option<Duration> {
+        let talk = self.talk.as_mut()?;
+        if let Some(trouble) = talk.sight.as_mut().and_then(crate::sight::Sight::take_trouble) {
+            self.notice = Some(trouble.text().to_owned());
+        }
+        let talk = self.talk.as_ref()?;
+        if talk.rig.is_broken() {
+            self.hang_up();
+            self.notice =
+                Some("O microfone ou a saída de som deixou de funcionar; a ligação foi encerrada.".to_owned());
+            return None;
+        }
+        Some(Duration::from_millis(500))
+    }
+
+    /// Takes a call off the screen. It keeps ringing on the phone.
+    pub fn dismiss_call(&mut self, id: &str) {
+        self.ringing.retain(|ringing| ringing.id != id);
+    }
+
+    /// Lets go of calls that rang for too long. Returns when to look again, if any rings.
+    pub fn expire_calls(&mut self) -> Option<Duration> {
+        self.ringing.retain(|ringing| ringing.since.elapsed() < RING_FOR);
+        (!self.ringing.is_empty()).then_some(Duration::from_secs(5))
+    }
+
+    /// Pins a chat to the top of the list, or lets it go: here only, and as many as wanted.
+    pub fn pin_chat(&mut self, tab: usize, chat: &Jid, pinned: bool) {
+        if let Some(account) = self.tabs.get(tab) {
+            account.handle.pin_chat(chat, pinned);
+        }
+    }
+
+    /// Pins the chat on screen, or lets it go.
+    pub fn pin_current(&mut self, pinned: bool) {
+        if let Some((tab, chat)) = self.current_chat() {
+            self.tabs[tab].handle.pin_chat(chat, pinned);
+        }
+    }
+
+    /// Mutes the chat on screen for `millis` from now (`None` for good), on every device.
+    pub fn mute_current(&mut self, millis: Option<i64>) {
+        if let Some((tab, chat)) = self.current_chat() {
+            let until =
+                millis.map_or(Timestamp::MAX, |millis| Timestamp::from_millis(Timestamp::now().as_millis() + millis));
+            self.tabs[tab].handle.mute_chat(chat, Some(until));
+        }
+    }
+
+    /// Lets the chat on screen ring again.
+    pub fn unmute_current(&mut self) {
+        if let Some((tab, chat)) = self.current_chat() {
+            self.tabs[tab].handle.mute_chat(chat, None);
+        }
+    }
+
+    /// Until when the chat on screen is muted, if it is now.
+    pub fn muted_now(&self) -> Option<Timestamp> {
+        let now = Timestamp::now();
+        self.current_row().and_then(|row| row.chat.muted_until).filter(|until| *until > now)
+    }
+
+    /// Says for how long a chat is muted, in a few words.
+    pub fn mute_text(&self, until: Option<Timestamp>) -> String {
+        const DAY: i64 = 24 * 60 * 60 * 1000;
+        let Some(until) = until else {
+            return "Não".to_owned();
+        };
+        let left = until.as_millis().saturating_sub(Timestamp::now().as_millis());
+        if left > 400 * DAY {
+            "Sempre".to_owned()
+        } else if left > DAY {
+            format!("Por mais {} dias", (left + DAY - 1) / DAY)
+        } else {
+            format!("Até {}", self.hour_of(until))
+        }
+    }
+
+    /// Answers a message of the chat on screen with an emoji, or takes the answer back.
+    pub fn react(&mut self, id: &MessageId, emoji: Option<&str>) {
+        if let Some((tab, chat)) = self.current_chat() {
+            self.tabs[tab].handle.react(chat, id, emoji);
+        }
+    }
+
+    /// Asks for the file of a sticker or a photo of the chat on screen that has no small
+    /// picture, so that the conversation can show it: a sticker arrives without one, and so
+    /// do some photos. Asked once; a few hundred at most in a session.
+    pub fn preview_sticker(&mut self, id: &MessageId) {
+        let Some((tab, chat)) = self.current_chat() else {
+            return;
+        };
+        let chat = chat.clone();
+        let account = self.tabs[tab].handle.id();
+        if self.previewing.len() < 4096 && self.previewing.insert((account, id.clone())) {
+            self.tabs[tab].handle.fetch_media_unasked(&chat, id, MediaPart::Main);
+        }
+    }
+
+    /// A private folder of the account of the chat on screen, for a file that lives a moment.
+    pub fn scratch_dir(&self) -> Option<PathBuf> {
+        let (tab, _) = self.current_chat()?;
+        self.tabs[tab].handle.outbox_dir().ok()
+    }
+
+    /// Sends again a message of the chat on screen that failed to go out.
+    pub fn retry_send(&mut self, id: &MessageId) {
+        if let Some((tab, chat)) = self.current_chat() {
+            self.tabs[tab].handle.retry_send(chat, id);
+        }
+    }
+
+    /// Gives up on a message of the chat on screen that has not gone out yet.
+    pub fn cancel_send(&mut self, id: &MessageId) {
+        if let Some((tab, chat)) = self.current_chat() {
+            self.tabs[tab].handle.cancel_send(chat, id);
+        }
+    }
+
+    /// Throws away a message of the chat on screen that failed to go out.
+    pub fn discard_send(&mut self, id: &MessageId) {
+        if let Some((tab, chat)) = self.current_chat() {
+            self.tabs[tab].handle.discard_send(chat, id);
+        }
+    }
+
+    /// Copies the picture on show to the Downloads folder.
+    pub fn save_viewed(&mut self) {
+        if let Some(viewer) = &self.opened.viewer {
+            self.tasks.push(Task::Save { from: viewer.path.clone(), name: viewer.name.clone() });
+        }
+    }
+
+    /// Sends what the microphone recorded to the chat on screen, as a voice note.
+    pub fn send_voice(&mut self, recording: Recording) {
+        let Some(target) = self.attach_target() else {
+            return;
+        };
+        let Some(tab) = self.tabs.iter().find(|tab| tab.handle.id() == target.account) else {
+            return;
+        };
+        match tab.handle.outbox_dir() {
+            Ok(outbox) => {
+                let job = self.attach.voice_job(&target, recording.rate, recording.samples);
+                self.tasks.push(Task::Dispatch(Box::new(Dispatch {
+                    job,
+                    handle: tab.handle.clone(),
+                    chat: target.chat,
+                    outbox,
+                    workspace: self.workspace.clone(),
+                })));
+            }
+            Err(error) => self.notice = Some(format!("Não foi possível preparar a pasta de envio: {error}")),
+        }
+    }
+
+    /// Takes a sticker out of the library.
+    pub fn remove_sticker(&mut self, id: i64) {
+        self.tasks.push(Task::RemoveSticker { workspace: self.workspace.clone(), id });
+    }
+
+    /// Opens the editor on the picture on show in the sheet.
+    pub fn edit_current_picture(&mut self) {
+        let Some((_, work)) = self.sheet_outbox() else {
+            return;
+        };
+        self.tasks.extend(self.attach.edit_current(&work));
+    }
+
+    /// The work for the background worker that has piled up since the last call.
+    pub fn take_tasks(&mut self) -> Vec<Task> {
+        std::mem::take(&mut self.tasks)
+    }
+
+    /// Asks the server what an account is set to on WhatsApp; `settings` of the tab has the answer.
+    pub fn ask_settings(&mut self, tab: usize) {
+        if let Some(tab) = self.tabs.get_mut(tab) {
+            tab.settings_state = SettingsState::Asking;
+            tab.handle.ask_settings();
+        }
+    }
+
+    /// Changes one setting of an account on WhatsApp, on every device of it.
+    pub fn change_setting(&mut self, tab: usize, change: SettingChange) {
+        if let Some(tab) = self.tabs.get_mut(tab) {
+            tab.settings_state = SettingsState::Asking;
+            tab.handle.change_setting(change);
+        }
+    }
+
+    /// The people an account blocked, by the name they are known by here (or their number).
+    pub fn blocked_people(&self, tab: usize) -> Vec<(Jid, String)> {
+        let Some(tab) = self.tabs.get(tab) else {
+            return Vec::new();
+        };
+        let (archive, own) = (tab.handle.archive(), tab.profile.phone.as_deref());
+        tab.settings
+            .iter()
+            .flat_map(|settings| &settings.blocked)
+            .map(|blocked| {
+                let name = mentioned(archive, None, blocked.jid.user())
+                    .or_else(|| blocked.phone.as_deref().and_then(|phone| mentioned(archive, own, phone)))
+                    .or_else(|| blocked.phone.as_deref().map(format::pretty_digits))
+                    .unwrap_or_else(|| "Contato sem número conhecido".to_owned());
+                (blocked.jid.clone(), name)
+            })
+            .collect()
+    }
+
+    /// Whether the account blocked who this chat is with: the address it is listed by, when
+    /// it is. `None` while the server has not told who is blocked.
+    pub fn blocked_as(&self, tab: usize, chat: &Jid) -> Option<Option<Jid>> {
+        let settings = self.tabs.get(tab)?.settings.as_ref()?;
+        let phone = chat.as_str().ends_with("@s.whatsapp.net").then(|| chat.user());
+        Some(
+            settings
+                .blocked
+                .iter()
+                .find(|blocked| blocked.jid == *chat || (phone.is_some() && blocked.phone.as_deref() == phone))
+                .map(|blocked| blocked.jid.clone()),
+        )
+    }
+
+    /// Opens the search inside the chat on screen. Returns whether there is a chat to search.
+    pub fn open_find(&mut self) -> bool {
+        if self.thread.is_none() {
+            return false;
+        }
+        self.find.get_or_insert_with(Find::default);
+        true
+    }
+
+    pub fn close_find(&mut self) {
+        self.find = None;
+        self.find_goal = None;
+    }
+
+    /// Call after the words of the search change: looks through the whole history of the chat,
+    /// in the archive, and goes to the newest message that has them.
+    pub fn find_changed(&mut self) {
+        let (Some(find), Some(thread)) = (self.find.as_mut(), self.thread.as_ref()) else {
+            return;
+        };
+        find.at = 0;
+        find.hits.clear();
+        let Some(tab) = self.tabs.iter().find(|tab| tab.handle.id() == thread.account) else {
+            return;
+        };
+        match tab.handle.archive().search(&find.query, Some(&thread.chat), FIND_MOST) {
+            Ok(hits) => find.hits = hits.into_iter().map(|hit| (hit.timestamp, hit.seq)).collect(),
+            Err(error) => self.notice = Some(format!("Não foi possível buscar na conversa: {error}")),
+        }
+        self.show_hit();
+    }
+
+    /// Goes to the next hit back in time (`1`) or forward (`-1`), around the ends.
+    pub fn find_step(&mut self, by: isize) {
+        let Some(find) = self.find.as_mut().filter(|find| !find.hits.is_empty()) else {
+            return;
+        };
+        find.at = (find.at as isize + by).rem_euclid(find.hits.len() as isize) as usize;
+        self.show_hit();
+    }
+
+    /// Reads the history back to the hit the search is at, and asks the conversation to show it.
+    fn show_hit(&mut self) {
+        let Some(key) = self.find.as_ref().and_then(|find| find.hits.get(find.at).copied()) else {
+            self.find_goal = None;
+            return;
+        };
+        if self.thread_stale {
+            self.reload_thread();
+        }
+        while self.thread.as_ref().is_some_and(|thread| thread.rows().first().is_none_or(|row| row.key() > key))
+            && self.load_older_by(FIND_PAGE) > 0
+        {}
+        self.find_goal = Some(key.1);
+    }
+
+    /// Reads one more page of history before what is loaded. Returns how many
+    /// rows it added at the start.
+    pub fn load_older(&mut self) -> usize {
+        self.load_older_by(OLDER_PAGE)
+    }
+
+    fn load_older_by(&mut self, limit: usize) -> usize {
+        let Some(thread) = self.thread.as_mut() else {
+            return 0;
+        };
+        let Some(cursor) = thread.older() else {
+            return 0;
+        };
+        let Some(tab) = self.tabs.iter().find(|tab| tab.handle.id() == thread.account) else {
+            return 0;
+        };
+        match tab.handle.archive().page(&thread.chat, Some(cursor), limit) {
+            Ok(mut page) => {
+                let marks = name_people(&mut page, tab);
+                let quotes = name_quotes(&page, tab, &thread.chat);
+                let added = thread.prepend_older(page);
+                thread.mark_mentions(marks);
+                thread.mark_quotes(quotes);
+                added
+            }
+            Err(error) => {
+                self.notice = Some(format!("Não foi possível ler as mensagens antigas: {error}"));
+                0
+            }
+        }
+    }
+
+    // -- accounts ------------------------------------------------------------
+
+    /// Connects the account again (after a stop, a logout or a refusal).
+    pub fn connect(&self, tab: usize) {
+        if let Some(tab) = self.tabs.get(tab) {
+            tab.handle.start(None);
+        }
+    }
+
+    /// Gives the account another name and colour.
+    pub fn set_appearance(&mut self, tab: usize, label: &str, color: Rgb) {
+        let Some(tab) = self.tabs.get(tab) else {
+            return;
+        };
+        if let Err(error) = self.workspace.set_appearance(tab.handle.id(), label, color) {
+            self.notice = Some(format!("Não foi possível salvar o nome e a cor: {error}"));
+        }
+    }
+}
+
+/// Whether a chat's title or last message has every word of the folded `query`.
+fn matches_query(query: &str, row: &ChatRow) -> bool {
+    query.is_empty()
+        || format::contains_all_words(&format::fold(&row.title), query)
+        || format::contains_all_words(&format::fold(&row.preview), query)
+}
+
+/// The name to write for somebody a message points at with "@" and the digits of their
+/// address: the name in the address book, else the one they gave themselves, else their
+/// phone number when the digits are of the address that hides it. `None` for a stranger.
+/// Writes "@" and the digits of the address where the text has "@" and the name of
+/// somebody chosen from the list: that is how WhatsApp points at a person.
+fn point_by_address(mut text: String, mut chosen: Vec<Person>) -> String {
+    // A name that starts with another is looked for first.
+    chosen.sort_by_key(|person| std::cmp::Reverse(person.name.len()));
+    for person in &chosen {
+        text = text.replace(&format!("@{}", person.name), &format!("@{}", person.digits));
+    }
+    text
+}
+
+fn mentioned(archive: &zapspace_store::Archive, own_phone: Option<&str>, digits: &str) -> Option<String> {
+    if own_phone == Some(digits) {
+        return Some("Você".to_owned());
+    }
+    // The digits do not say which kind of address they are of: the hidden kind first,
+    // which is what groups use.
+    for server in ["lid", "s.whatsapp.net"] {
+        let Ok(Some(contact)) = archive.contact(&Jid::new(format!("{digits}@{server}"))) else {
+            continue;
+        };
+        if contact.phone.as_deref().is_some_and(|phone| own_phone == Some(phone)) {
+            return Some("Você".to_owned());
+        }
+        let name = contact.name.or(contact.push_name).filter(|name| !name.trim().is_empty());
+        if let Some(shown) = name.or_else(|| contact.phone.as_deref().map(format::pretty_digits)) {
+            return Some(shown);
+        }
+    }
+    None
+}
+
+/// Who wrote the messages that messages of a page answer, by the answer's place in the
+/// archive: as the answered message itself says when it is kept here, and by the
+/// address the answer names otherwise.
+fn name_quotes(page: &zapspace_model::MessagePage, tab: &AccountTab, chat: &Jid) -> Vec<(i64, String)> {
+    let (archive, own) = (tab.handle.archive(), tab.profile.phone.as_deref());
+    let mut names = Vec::new();
+    for stored in &page.messages {
+        let Some(quote) = &stored.message.quote else {
+            continue;
+        };
+        let who = match archive.message(chat, &quote.id) {
+            Ok(Some(answered)) if answered.message.from_me => Some("Você".to_owned()),
+            Ok(Some(answered)) => answered.message.sender_name.filter(|name| !name.trim().is_empty()),
+            _ => None,
+        };
+        let who = who
+            .or_else(|| mentioned(archive, own, quote.sender.user()))
+            .or_else(|| format::phone_text(&quote.sender))
+            .unwrap_or_else(|| quote.sender.user().to_owned());
+        names.push((stored.seq, who));
+    }
+    names
+}
+
+/// Writes by name the people the messages of a page point at. Returns where they are
+/// in each message that points at somebody, by the message's place in the archive.
+fn name_people(page: &mut zapspace_model::MessagePage, tab: &AccountTab) -> Vec<(i64, Vec<std::ops::Range<usize>>)> {
+    let (archive, own) = (tab.handle.archive(), tab.profile.phone.as_deref());
+    // The same few people are pointed at again and again in a conversation.
+    let mut known: HashMap<String, Option<String>> = HashMap::new();
+    let mut marks = Vec::new();
+    for stored in &mut page.messages {
+        let Some(text) = stored.message.text.as_deref().filter(|text| text.contains('@')) else {
+            continue;
+        };
+        let pointed = format::name_mentions(text, |digits| {
+            known.entry(digits.to_owned()).or_insert_with(|| mentioned(archive, own, digits)).clone()
+        });
+        if let Some(named) = pointed.text {
+            stored.message.text = Some(named);
+        }
+        if !pointed.spans.is_empty() {
+            marks.push((stored.seq, pointed.spans));
+        }
+    }
+    marks
+}
+
+/// What stands for the page of an address where nothing is asked of the network.
+fn pretend_page(shown: &str) -> LinkPreview {
+    use zapspace_media::image::{ImageFormat, Rgb, RgbImage};
+    let picture = RgbImage::from_fn(96, 96, |x, y| Rgb([40 + x as u8, 110 + y as u8, 150]));
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    let thumbnail = picture.write_to(&mut bytes, ImageFormat::Jpeg).ok().map(|()| bytes.into_inner());
+    LinkPreview {
+        url: shown.to_owned(),
+        title: "Página de demonstração".to_owned(),
+        description: Some("Na demonstração nada é buscado na internet: esta prévia é de mentira.".to_owned()),
+        thumbnail,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use tokio::runtime::Runtime;
+    use tokio::sync::broadcast;
+    use tokio::time::{sleep, timeout};
+    use zapspace_core::{StaticKeys, WorkspaceConfig};
+    use zapspace_model::DeliveryStatus;
+    use zapspace_wa::mock::{MockBackend, MockServer, fake_history};
+
+    use super::*;
+
+    const ANA: &str = "5511911110001@s.whatsapp.net";
+    const BRUNO: &str = "5511911110002@s.whatsapp.net";
+    const EMPRESA: usize = 0;
+    const PESSOAL: usize = 1;
+
+    /// A workspace of two linked mock accounts, each with two chats of history.
+    struct Fixture {
+        runtime: Runtime,
+        workspace: Workspace,
+        servers: Vec<Arc<MockServer>>,
+        events: broadcast::Receiver<Event>,
+        model: Model,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let runtime = Runtime::new().unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let backend = MockBackend::new();
+            let (workspace, servers, events) = runtime.block_on(async {
+                let workspace = Workspace::open(
+                    WorkspaceConfig::new(dir.path()),
+                    Arc::new(backend.clone()),
+                    &StaticKeys::ephemeral(),
+                )
+                .await
+                .unwrap();
+                let events = workspace.subscribe();
+                let mut servers = Vec::new();
+                for (label, phone) in [("Empresa", "5511900000001"), ("Pessoal", "5511900000003")] {
+                    let handle = workspace.add_account(label, Rgb(0x25, 0xd3, 0x66), None).await.unwrap();
+                    let server = backend.server(handle.id());
+                    server.set_profile(phone, label);
+                    server.queue_history(fake_history(&Jid::new(ANA), "Ana Souza", 30, 10));
+                    server.queue_history(fake_history(&Jid::new(BRUNO), "Bruno Lima", 20, 30));
+                    let mut state = handle.watch_link_state();
+                    timeout(Duration::from_secs(10), state.wait_for(|s| matches!(s, LinkState::Pairing(_))))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    server.scan();
+                    timeout(Duration::from_secs(10), state.wait_for(LinkState::is_online)).await.unwrap().unwrap();
+                    let filled = async {
+                        while handle.archive().stats().map_or(0, |stats| stats.messages) < 50 {
+                            sleep(Duration::from_millis(20)).await;
+                        }
+                    };
+                    timeout(Duration::from_secs(10), filled).await.unwrap();
+                    servers.push(server);
+                }
+                (workspace, servers, events)
+            });
+            let model = Model::new(workspace.clone(), Clock::utc());
+            Self { runtime, workspace, servers, events, model, _dir: dir }
+        }
+
+        /// Hands the model every event the engine has produced so far, after
+        /// giving the engine a moment to finish what it is doing.
+        fn settle(&mut self) {
+            self.runtime.block_on(async { sleep(Duration::from_millis(250)).await });
+            while let Ok(event) = self.events.try_recv() {
+                self.model.apply(Msg::Event(event));
+            }
+            self.model.refresh();
+        }
+
+        /// The (account, title) of every line of the list, in order.
+        fn lines(&self) -> Vec<(usize, String)> {
+            self.model.list.iter().map(|&entry| (entry.tab, self.model.entry(entry).1.title.clone())).collect()
+        }
+    }
+
+    fn jid(text: &str) -> Jid {
+        Jid::new(text)
+    }
+
+    #[test]
+    fn it_starts_on_every_account_with_all_their_chats_in_one_list() {
+        let mut fixture = Fixture::new();
+        fixture.settle();
+        let model = &fixture.model;
+        assert_eq!(model.scope, Scope::All);
+        assert_eq!(model.tabs.len(), 2);
+        assert_eq!(model.tabs[EMPRESA].profile.label, "Empresa");
+        assert_eq!(model.tabs[PESSOAL].profile.label, "Pessoal");
+        assert!(model.tabs[EMPRESA].link.is_online());
+        assert_eq!(model.list.len(), 4, "two chats of each account: {:?}", fixture.lines());
+        let accounts: Vec<usize> = model.list.iter().map(|entry| entry.tab).collect();
+        assert!(accounts.contains(&EMPRESA) && accounts.contains(&PESSOAL));
+        // Ana's last message is newer than Bruno's in both accounts, so her two chats come first.
+        let titles: Vec<String> = fixture.lines().into_iter().map(|(_, title)| title).collect();
+        assert_eq!(titles, ["Ana Souza", "Ana Souza", "Bruno Lima", "Bruno Lima"]);
+        let stamps: Vec<Timestamp> = model.list.iter().map(|&entry| model.entry(entry).1.chat.last_timestamp).collect();
+        assert!(stamps.windows(2).all(|pair| pair[0] >= pair[1]), "the most recent first: {stamps:?}");
+        assert!(model.thread.is_none(), "no chat is open until the user picks one");
+    }
+
+    #[test]
+    fn a_status_of_words_goes_out_with_the_page_of_its_address_and_is_taken_back() {
+        use zapspace_model::ContactInfo;
+
+        let mut fixture = Fixture::new();
+        fixture.servers[EMPRESA]
+            .tell_contacts(vec![ContactInfo { name: Some("Ana Souza".into()), ..ContactInfo::new(jid(ANA)) }]);
+        fixture.settle();
+        let account = fixture.model.tabs[EMPRESA].handle.id();
+        fixture.model.write_status(account);
+        assert!(!fixture.model.status_can_go(account), "who would see it is not known yet");
+        fixture.settle();
+        assert!(fixture.model.status_can_go(account));
+        assert!(!fixture.model.status_draft_ready(), "there is nothing written");
+
+        // An address is typed: its page is asked for once the typing rests, not before.
+        let rest = |model: &mut Model| {
+            if let Some(Page::Resting { since, .. }) = model.status_draft.as_mut().map(|draft| &mut draft.page) {
+                *since -= PAGE_REST;
+            }
+        };
+        let write = |model: &mut Model, text: &str| {
+            model.status_draft.as_mut().unwrap().text = text.to_owned();
+            model.status_text_changed();
+        };
+        write(&mut fixture.model, "Novidade em www.exemplo.com.br, vejam!");
+        assert!(fixture.model.tend_status_draft().is_some(), "it waits for the typing to rest");
+        assert!(fixture.model.take_link_asks().is_empty());
+        rest(&mut fixture.model);
+        assert!(fixture.model.tend_status_draft().is_none());
+        let asks = fixture.model.take_link_asks();
+        assert_eq!(asks.len(), 1);
+        assert_eq!(asks[0].address, "https://www.exemplo.com.br");
+        let page = |title: &str| LinkPreview {
+            url: "https://www.exemplo.com.br".into(),
+            title: title.into(),
+            description: None,
+            thumbnail: None,
+        };
+        // An answer to an older asking is let go; the one awaited is shown under the
+        // address as it was written.
+        fixture.model.apply(Msg::LinkPreview { serial: asks[0].serial + 7, preview: Some(page("Outra")) });
+        assert!(matches!(fixture.model.status_draft.as_ref().unwrap().page, Page::Fetching { .. }));
+        fixture.model.apply(Msg::LinkPreview { serial: asks[0].serial, preview: Some(page("Exemplo")) });
+        let shown = LinkPreview { url: "www.exemplo.com.br".into(), ..page("Exemplo") };
+        assert_eq!(fixture.model.status_draft.as_ref().unwrap().page, Page::Ready(shown.clone()));
+        // More words around the same address ask for nothing again.
+        write(&mut fixture.model, "Novidade em www.exemplo.com.br, vejam só!");
+        assert_eq!(fixture.model.status_draft.as_ref().unwrap().page, Page::Ready(shown.clone()));
+
+        // The page is left out, and stays out while the address is the same.
+        fixture.model.drop_status_page();
+        write(&mut fixture.model, "Novidade em www.exemplo.com.br, vejam!");
+        assert_eq!(fixture.model.status_draft.as_ref().unwrap().page, Page::None);
+        // Another address: where nothing is asked of the network its page is a pretend one.
+        fixture.model.pretend_sound = true;
+        write(&mut fixture.model, "  Agora em https://exemplo.org/a  ");
+        rest(&mut fixture.model);
+        assert!(fixture.model.tend_status_draft().is_none());
+        assert!(fixture.model.take_link_asks().is_empty(), "nothing is asked of the network");
+        let Page::Ready(pretend) = fixture.model.status_draft.as_ref().unwrap().page.clone() else {
+            panic!("the pretend page is there at once");
+        };
+        assert_eq!(pretend.url, "https://exemplo.org/a");
+
+        assert!(fixture.model.publish_status_text(0xFF10_2030));
+        assert!(fixture.model.status_draft.is_none(), "the sheet closes");
+        fixture.settle();
+        let posted = fixture.servers[EMPRESA].posted_texts();
+        assert_eq!(posted.len(), 1);
+        assert_eq!((posted[0].1, posted[0].2.as_ref()), (0xFF10_2030, Some(&pretend)));
+        let mine = fixture.model.stories.iter().find(|story| story.items[0].message.from_me).expect("my status");
+        assert_eq!((mine.account, mine.name.as_str(), mine.items.len()), (account, "Meu status", 1));
+        let message = mine.items[0].message.clone();
+        assert_eq!(message.text.as_deref(), Some("Agora em https://exemplo.org/a"), "without the blanks around");
+
+        // Somebody else's status is nobody's to take back; one's own goes for everyone.
+        let mut theirs = message.clone();
+        theirs.from_me = false;
+        fixture.model.remove_status(account, &theirs);
+        fixture.settle();
+        assert!(fixture.servers[EMPRESA].revoked_statuses().is_empty());
+        fixture.model.remove_status(account, &message);
+        fixture.settle();
+        assert_eq!(fixture.servers[EMPRESA].revoked_statuses(), vec![(message.id.clone(), vec![jid(ANA)])]);
+        assert!(fixture.model.stories.iter().all(|story| !story.items[0].message.from_me), "it is gone from here");
+
+        // Too many words do not go.
+        fixture.model.write_status(account);
+        fixture.settle();
+        write(&mut fixture.model, &"a".repeat(STATUS_TEXT_MAX + 1));
+        assert!(!fixture.model.publish_status_text(0xFF10_2030));
+        fixture.model.close_status_draft();
+        assert!(fixture.model.status_draft.is_none());
+    }
+
+    #[test]
+    fn names_chosen_from_the_list_go_out_as_addresses() {
+        let chosen = vec![
+            Person { name: "Ana".into(), digits: "111112222".into() },
+            Person { name: "Ana Paula".into(), digits: "333334444".into() },
+        ];
+        let sent = point_by_address("Oi @Ana Paula e @Ana, e @Bruno".into(), chosen);
+        assert_eq!(sent, "Oi @333334444 e @111112222, e @Bruno");
+    }
+
+    #[test]
+    fn people_pointed_at_in_a_group_are_shown_by_name() {
+        use zapspace_model::ContactInfo;
+
+        let mut fixture = Fixture::new();
+        fixture.settle();
+        let group = jid("120363111111111111@g.us");
+        let hidden = jid("196847041777902@lid");
+        fixture.servers[EMPRESA].tell_contacts(vec![
+            ContactInfo { name: Some("Carla Obras".into()), ..ContactInfo::new(hidden) },
+            ContactInfo { phone: Some("5511900000001".into()), ..ContactInfo::new(jid("777000111222333@lid")) },
+        ]);
+        let mut said = zapspace_wa::mock::fake_incoming(&group, "Ana Souza", Duration::ZERO);
+        said.sender = jid(ANA);
+        // Somebody of the address book, the account itself under its hidden address and
+        // under its number, and a stranger.
+        said.text = Some("@196847041777902 e @777000111222333 (@5511900000001), falem com @5511955554444".to_owned());
+        fixture.servers[EMPRESA].deliver(vec![said]);
+        fixture.settle();
+        let named = "@Carla Obras e @Você (@Você), falem com @5511955554444";
+        let row = fixture.model.tabs[EMPRESA].chats.iter().find(|row| row.chat.jid == group).expect("the group");
+        assert!(row.preview.ends_with(named), "the list says it by name too: {}", row.preview);
+        fixture.model.open_chat(EMPRESA, &group);
+        fixture.model.refresh();
+        let thread = fixture.model.thread.as_ref().unwrap();
+        let last = thread.rows().last().unwrap();
+        assert_eq!(last.message.text.as_deref(), Some(named));
+        let marked: Vec<&str> = last.mentions.iter().map(|span| &named[span.clone()]).collect();
+        assert_eq!(marked, ["@Carla Obras", "@Você", "@Você", "@5511955554444"]);
+    }
+
+    #[test]
+    fn a_call_is_answered_here_and_one_is_placed_from_the_open_chat() {
+        use zapspace_wa::{CallNotice, CallState};
+
+        let mut fixture = Fixture::new();
+        fixture.model.pretend_sound = true;
+        fixture.settle();
+        let ring = |id: &str, state| CallNotice { id: id.into(), from: jid(ANA), video: false, group: false, state };
+        fixture.servers[EMPRESA].call(ring("C1", CallState::Ringing));
+        fixture.settle();
+        assert_eq!(fixture.model.ringing.len(), 1);
+        fixture.model.answer_call("C1", false);
+        assert!(fixture.model.ringing.is_empty(), "the band of the ring gives way to the band of the call");
+        let talk = fixture.model.talk.as_ref().expect("a call is going on");
+        assert_eq!((talk.name.as_str(), talk.stage), ("Ana Souza", TalkStage::Connecting));
+        fixture.settle();
+        assert!(matches!(fixture.model.talk.as_ref().unwrap().stage, TalkStage::Live(_)));
+        assert_eq!(fixture.servers[EMPRESA].answered_calls(), ["C1"]);
+
+        // Another call rings meanwhile: it cannot be answered until this one ends.
+        fixture.servers[PESSOAL].call(ring("C2", CallState::Ringing));
+        fixture.settle();
+        fixture.model.answer_call("C2", false);
+        assert_eq!(fixture.model.talk.as_ref().unwrap().id.as_deref(), Some("C1"));
+        assert_eq!(fixture.model.ringing.len(), 1);
+        assert!(fixture.model.notice.take().unwrap().contains("ligação atual"));
+
+        fixture.model.toggle_talk_mute();
+        assert!(fixture.model.talk.as_ref().unwrap().muted);
+        fixture.model.hang_up();
+        assert!(fixture.model.talk.is_none());
+        fixture.settle();
+        assert_eq!(fixture.servers[EMPRESA].muted_calls(), [("C1".to_owned(), true)]);
+        assert_eq!(fixture.servers[EMPRESA].hung_up_calls(), ["C1"]);
+        assert!(fixture.model.notice.is_none(), "ending it oneself needs no telling");
+
+        // Placing one: it rings there, is answered, and the other side hangs up.
+        fixture.servers[PESSOAL].answer_calls_after(Some(Duration::from_millis(400)));
+        fixture.model.open_chat(PESSOAL, &jid(BRUNO));
+        fixture.model.call_current(false);
+        let talk = fixture.model.talk.as_ref().expect("the call is on screen at once");
+        assert_eq!((talk.name.as_str(), talk.stage, talk.id.as_deref()), ("Bruno Lima", TalkStage::Calling, None));
+        fixture.settle();
+        let placed = fixture.servers[PESSOAL].placed_calls();
+        assert_eq!(placed.len(), 1);
+        assert_eq!(placed[0].0, jid(BRUNO));
+        assert_eq!(fixture.model.talk.as_ref().unwrap().id.as_deref(), Some(placed[0].1.as_str()));
+        fixture.settle();
+        fixture.settle();
+        assert!(matches!(fixture.model.talk.as_ref().unwrap().stage, TalkStage::Live(_)));
+        fixture.servers[PESSOAL].call(CallNotice {
+            id: placed[0].1.clone(),
+            from: jid(BRUNO),
+            video: false,
+            group: false,
+            state: CallState::Over,
+        });
+        fixture.settle();
+        assert!(fixture.model.talk.is_none());
+        assert!(fixture.model.notice.take().unwrap().starts_with("Ligação com Bruno Lima encerrada"));
+
+        // One the server does not take is told, and nothing is left on screen.
+        fixture.servers[PESSOAL].fail_sends(true);
+        fixture.model.call_current(false);
+        fixture.settle();
+        assert!(fixture.model.talk.is_none());
+        assert!(fixture.model.notice.take().unwrap().contains("Não foi possível completar"));
+
+        // One given up before it left is ended as soon as it has an id.
+        fixture.servers[PESSOAL].fail_sends(false);
+        fixture.servers[PESSOAL].answer_calls_after(None);
+        fixture.model.call_current(false);
+        fixture.model.hang_up();
+        assert!(fixture.model.talk.is_some(), "it waits for its id");
+        fixture.settle();
+        assert!(fixture.model.talk.is_none());
+        fixture.settle();
+        assert_eq!(fixture.servers[PESSOAL].hung_up_calls().len(), 1);
+        assert!(fixture.model.notice.is_none());
+    }
+
+    #[test]
+    fn a_group_is_called_only_after_the_user_says_so_and_the_call_tells_who_came_in() {
+        let mut fixture = Fixture::new();
+        fixture.model.pretend_sound = true;
+        fixture.settle();
+        let group = jid("120363111111111111@g.us");
+        let said = zapspace_wa::mock::fake_incoming(&group, "Ana Souza", Duration::ZERO);
+        fixture.servers[EMPRESA].deliver(vec![said]);
+        let member = |address: &str| zapspace_wa::GroupMember { jid: jid(address), phone: None };
+        fixture.servers[EMPRESA].set_group_members(&group, vec![member(ANA), member(BRUNO)]);
+        fixture.servers[EMPRESA].answer_calls_after(Some(Duration::from_millis(400)));
+        fixture.settle();
+        fixture.model.open_chat(EMPRESA, &group);
+
+        // Asked first: nothing rings yet, and it can be given up.
+        fixture.model.call_current(false);
+        assert!(fixture.model.talk.is_none());
+        assert_eq!(
+            fixture.model.group_call_asked.as_ref().map(|asked| (&asked.chat, asked.video)),
+            Some((&group, false))
+        );
+        fixture.settle();
+        assert!(fixture.servers[EMPRESA].placed_calls().is_empty());
+        fixture.model.group_call_asked = None;
+        fixture.model.confirm_group_call();
+        assert!(fixture.model.talk.is_none(), "given up, there is nothing to confirm");
+
+        fixture.model.call_current(false);
+        fixture.model.confirm_group_call();
+        assert!(fixture.model.group_call_asked.is_none());
+        let talk = fixture.model.talk.as_ref().expect("the call is on screen at once");
+        assert!(talk.group);
+        assert_eq!(talk.stage, TalkStage::Calling);
+        fixture.settle();
+        assert_eq!(fixture.servers[EMPRESA].placed_calls()[0].0, group);
+        let people = &fixture.model.talk.as_ref().unwrap().people;
+        assert_eq!(people.len(), 2, "everybody of the group is rung");
+        assert!(people.iter().all(|person| !person.there));
+        assert!(people.iter().any(|person| person.name == "Ana Souza"), "by the names the chats know: {people:?}");
+        fixture.settle();
+        fixture.settle();
+        let talk = fixture.model.talk.as_ref().unwrap();
+        assert!(matches!(talk.stage, TalkStage::Live(_)));
+        assert_eq!(talk.people.iter().filter(|person| person.there).count(), 1, "one came in, one is still rung");
+        fixture.model.hang_up();
+        assert!(fixture.model.talk.is_none());
+    }
+
+    #[test]
+    fn one_account_shows_only_its_own_chats_and_all_accounts_brings_the_rest_back() {
+        let mut fixture = Fixture::new();
+        fixture.settle();
+        fixture.model.set_scope(Scope::Account(PESSOAL));
+        assert_eq!(fixture.model.scope_tab().unwrap().profile.label, "Pessoal");
+        assert_eq!(fixture.model.list.len(), 2);
+        assert!(fixture.model.list.iter().all(|entry| entry.tab == PESSOAL));
+        fixture.model.set_scope(Scope::Account(7));
+        assert_eq!(fixture.model.scope, Scope::Account(PESSOAL), "an account that does not exist is ignored");
+        fixture.model.set_scope(Scope::All);
+        assert_eq!(fixture.model.list.len(), 4);
+        assert!(fixture.model.scope_tab().is_none());
+    }
+
+    #[test]
+    fn a_new_message_takes_its_chat_to_the_top_of_the_list_of_all_accounts() {
+        let mut fixture = Fixture::new();
+        fixture.settle();
+        fixture.model.sync_focus(true);
+        let incoming = zapspace_wa::mock::fake_incoming(&jid(BRUNO), "Bruno Lima", Duration::ZERO);
+        fixture.servers[PESSOAL].deliver(vec![incoming]);
+        fixture.settle();
+
+        let first = fixture.model.list[0];
+        let (tab, row) = fixture.model.entry(first);
+        assert_eq!((first.tab, row.chat.jid.clone()), (PESSOAL, jid(BRUNO)), "{:?}", fixture.lines());
+        assert_eq!(row.chat.unread, 1);
+        assert_eq!(tab.unread.chats, 1);
+        assert_eq!(fixture.model.unread_in_scope(), 1);
+        assert_eq!(fixture.model.window_title(), "(1) ZapSpace");
+        fixture.model.set_scope(Scope::Account(EMPRESA));
+        assert_eq!(fixture.model.unread_in_scope(), 0, "that account has nothing new");
+    }
+
+    #[test]
+    fn the_unread_filter_keeps_the_chat_being_read_and_the_group_filter_finds_groups() {
+        let mut fixture = Fixture::new();
+        fixture.settle();
+        fixture.model.sync_focus(true);
+        let incoming = zapspace_wa::mock::fake_incoming(&jid(BRUNO), "Bruno Lima", Duration::ZERO);
+        fixture.servers[EMPRESA].deliver(vec![incoming]);
+        let group = jid("120363111111111111@g.us");
+        fixture.servers[PESSOAL].deliver(fake_history(&group, "Time Comercial", 5, 3));
+        fixture.settle();
+        // A group's subject is not in what its messages carry, so the list calls it by the placeholder.
+        let group_line = (PESSOAL, "Grupo sem nome".to_owned());
+
+        fixture.model.set_show(Show::Unread);
+        assert_eq!(fixture.lines(), [(EMPRESA, "Bruno Lima".to_owned()), group_line.clone()]);
+        fixture.model.set_show(Show::Groups);
+        assert_eq!(fixture.lines(), std::slice::from_ref(&group_line));
+
+        // Opening the unread chat reads it, and it does not vanish from under the user's eyes.
+        fixture.model.set_show(Show::Unread);
+        fixture.model.open_chat(EMPRESA, &jid(BRUNO));
+        fixture.model.sync_focus(true);
+        fixture.settle();
+        assert_eq!(fixture.model.tabs[EMPRESA].unread.chats, 0, "it was read");
+        assert!(fixture.lines().contains(&(EMPRESA, "Bruno Lima".to_owned())), "{:?}", fixture.lines());
+        // Leave it, and the list is only what is still unread.
+        fixture.model.close_chat();
+        assert_eq!(fixture.lines(), [group_line]);
+        fixture.model.set_show(Show::Everything);
+        assert_eq!(fixture.model.list.len(), 5);
+    }
+
+    #[test]
+    fn the_search_box_looks_through_every_account_without_caring_for_accents_or_case() {
+        let mut fixture = Fixture::new();
+        fixture.settle();
+        fixture.model.search = "BRUNO".into();
+        fixture.model.search_changed();
+        // Both accounts have a Bruno made a moment apart, so which one is newer is not what is being tested.
+        let mut found = fixture.lines();
+        found.sort();
+        assert_eq!(found, [(EMPRESA, "Bruno Lima".to_owned()), (PESSOAL, "Bruno Lima".to_owned())]);
+        fixture.model.set_scope(Scope::Account(PESSOAL));
+        assert_eq!(fixture.lines(), [(PESSOAL, "Bruno Lima".to_owned())], "the words stay, the scope narrows");
+        fixture.model.search = "zzz".into();
+        fixture.model.search_changed();
+        assert!(fixture.model.list.is_empty());
+        fixture.model.search = "  ".into();
+        fixture.model.search_changed();
+        assert_eq!(fixture.model.list.len(), 2);
+    }
+
+    #[test]
+    fn opening_a_chat_shows_its_messages_and_tells_the_engine() {
+        let mut fixture = Fixture::new();
+        fixture.settle();
+        fixture.model.sync_focus(true);
+        fixture.model.open_chat(EMPRESA, &jid(ANA));
+        fixture.model.sync_focus(true);
+        fixture.model.refresh();
+        let thread = fixture.model.thread.as_ref().expect("the chat is open");
+        assert_eq!(thread.rows().len(), 30);
+        assert_eq!(fixture.model.take_change(), Change::Reset);
+        assert_eq!(fixture.model.take_change(), Change::Nothing, "taking the change clears it");
+        let focus = fixture.workspace.focus();
+        assert_eq!(focus.chat, Some(jid(ANA)));
+        assert_eq!(focus.account, Some(fixture.model.tabs[EMPRESA].handle.id()));
+        assert!(focus.window_active);
+    }
+
+    #[test]
+    fn a_chat_opened_from_the_list_of_all_accounts_belongs_to_its_account() {
+        let mut fixture = Fixture::new();
+        fixture.settle();
+        fixture.model.open_chat(PESSOAL, &jid(BRUNO));
+        fixture.model.sync_focus(true);
+        let pessoal = fixture.model.tabs[PESSOAL].handle.id();
+        assert_eq!(fixture.model.current_chat(), Some((PESSOAL, &jid(BRUNO))));
+        assert_eq!(fixture.model.tabs[PESSOAL].profile.label, "Pessoal");
+        assert_eq!(fixture.model.thread.as_ref().unwrap().account, pessoal, "the thread reads that account's archive");
+        assert_eq!(fixture.workspace.focus().account, Some(pessoal), "only that number is online");
+        assert!(fixture.model.is_open(PESSOAL, &jid(BRUNO)) && !fixture.model.is_open(EMPRESA, &jid(BRUNO)));
+        assert_eq!(fixture.model.current_row().unwrap().title, "Bruno Lima");
+
+        // The account has it open too, and keeps the very same conversation on screen.
+        fixture.model.refresh();
+        fixture.model.take_change();
+        fixture.model.set_scope(Scope::Account(PESSOAL));
+        assert_eq!(fixture.model.current_chat(), Some((PESSOAL, &jid(BRUNO))));
+        assert_eq!(fixture.model.take_change(), Change::Nothing, "the conversation was not read again");
+        // The other account has no chat of its own open yet.
+        fixture.model.set_scope(Scope::Account(EMPRESA));
+        assert!(fixture.model.thread.is_none());
+        assert_eq!(fixture.workspace.focus().account, Some(pessoal), "not told yet: it is told every frame");
+        fixture.model.sync_focus(true);
+        assert_eq!(fixture.workspace.focus().account, Some(fixture.model.tabs[EMPRESA].handle.id()));
+        assert_eq!(fixture.workspace.focus().chat, None);
+
+        // Leaving the chat with Escape forgets it everywhere.
+        fixture.model.set_scope(Scope::All);
+        assert_eq!(fixture.model.current_chat(), Some((PESSOAL, &jid(BRUNO))));
+        fixture.model.close_chat();
+        assert!(fixture.model.thread.is_none());
+        fixture.model.set_scope(Scope::Account(PESSOAL));
+        assert!(fixture.model.thread.is_none(), "closed there too");
+        fixture.model.sync_focus(true);
+        fixture.model.set_scope(Scope::All);
+        fixture.model.sync_focus(true);
+        assert_eq!(fixture.workspace.focus().account, None, "no chat open on all accounts: nobody is online");
+    }
+
+    #[test]
+    fn a_message_that_arrives_in_the_open_chat_appears_and_is_read_at_once() {
+        let mut fixture = Fixture::new();
+        fixture.settle();
+        fixture.model.sync_focus(true);
+        fixture.model.open_chat(EMPRESA, &jid(ANA));
+        fixture.model.sync_focus(true);
+        fixture.model.refresh();
+        fixture.model.take_change();
+
+        let incoming = zapspace_wa::mock::fake_incoming(&jid(ANA), "Ana Souza", Duration::ZERO);
+        fixture.servers[EMPRESA].deliver(vec![incoming]);
+        fixture.settle();
+
+        assert_eq!(fixture.model.thread.as_ref().unwrap().rows().len(), 31);
+        assert_eq!(fixture.model.take_change(), Change::Appended(1));
+        let ana = fixture.model.tabs[EMPRESA].chats.iter().find(|row| row.chat.jid == jid(ANA)).unwrap();
+        assert_eq!(ana.chat.unread, 0, "the user is looking at it");
+        assert_eq!(fixture.model.tabs[EMPRESA].unread.chats, 0);
+    }
+
+    #[test]
+    fn a_message_in_another_chat_is_counted_and_not_opened() {
+        let mut fixture = Fixture::new();
+        fixture.settle();
+        fixture.model.sync_focus(true);
+        fixture.model.open_chat(EMPRESA, &jid(ANA));
+        fixture.model.sync_focus(true);
+        fixture.model.refresh();
+
+        let incoming = zapspace_wa::mock::fake_incoming(&jid(BRUNO), "Bruno Lima", Duration::ZERO);
+        fixture.servers[EMPRESA].deliver(vec![incoming]);
+        fixture.settle();
+
+        let bruno = fixture.model.tabs[EMPRESA].chats.iter().find(|row| row.chat.jid == jid(BRUNO)).unwrap();
+        assert_eq!(bruno.chat.unread, 1);
+        assert_eq!(fixture.model.tabs[EMPRESA].unread.chats, 1);
+        assert_eq!(fixture.model.window_title(), "(1) ZapSpace");
+        assert_eq!(fixture.model.thread.as_ref().unwrap().chat, jid(ANA), "the open chat did not change");
+        assert_eq!(fixture.model.tabs[EMPRESA].chats[0].chat.jid, jid(BRUNO), "the chat with the news goes to the top");
+    }
+
+    #[test]
+    fn a_message_for_an_account_not_on_screen_is_counted_on_its_badge() {
+        let mut fixture = Fixture::new();
+        fixture.settle();
+        fixture.model.set_scope(Scope::Account(EMPRESA));
+        fixture.model.sync_focus(true);
+        let incoming = zapspace_wa::mock::fake_incoming(&jid(ANA), "Ana Souza", Duration::ZERO);
+        fixture.servers[PESSOAL].deliver(vec![incoming]);
+        fixture.settle();
+        assert_eq!(fixture.model.tabs[EMPRESA].unread.chats, 0);
+        assert_eq!(fixture.model.tabs[PESSOAL].unread.chats, 1, "the badge of the other account counts it");
+        assert_eq!(fixture.model.list.len(), 2, "the list of this account did not change");
+        // The list of that account is read when the user gets there.
+        fixture.model.set_scope(Scope::Account(PESSOAL));
+        let ana = fixture.model.tabs[PESSOAL].chats.iter().find(|row| row.chat.jid == jid(ANA)).unwrap();
+        assert_eq!(ana.chat.unread, 1);
+    }
+
+    #[test]
+    fn each_account_remembers_its_chat_and_its_drafts() {
+        let mut fixture = Fixture::new();
+        fixture.settle();
+        fixture.model.set_scope(Scope::Account(EMPRESA));
+        fixture.model.open_chat(EMPRESA, &jid(ANA));
+        *fixture.model.draft_mut().unwrap() = "rascunho da empresa".into();
+
+        fixture.model.set_scope(Scope::Account(PESSOAL));
+        assert!(fixture.model.thread.is_none(), "the other account has no chat open yet");
+        assert!(fixture.model.draft_mut().is_none());
+        fixture.model.refresh();
+        fixture.model.open_chat(PESSOAL, &jid(BRUNO));
+        *fixture.model.draft_mut().unwrap() = "rascunho pessoal".into();
+        fixture.model.open_chat(EMPRESA, &jid(BRUNO));
+        assert_eq!(fixture.model.current_chat(), Some((PESSOAL, &jid(BRUNO))), "this list holds Pessoal's chats only");
+
+        fixture.model.set_scope(Scope::Account(EMPRESA));
+        fixture.model.refresh();
+        assert_eq!(fixture.model.thread.as_ref().unwrap().chat, jid(ANA), "back where the user was");
+        assert_eq!(fixture.model.draft_mut().unwrap().as_str(), "rascunho da empresa");
+        fixture.model.set_scope(Scope::Account(PESSOAL));
+        assert_eq!(fixture.model.draft_mut().unwrap().as_str(), "rascunho pessoal");
+        // The drafts are still there on the list of all accounts, for whichever chat is open.
+        fixture.model.set_scope(Scope::All);
+        fixture.model.open_chat(EMPRESA, &jid(ANA));
+        assert_eq!(fixture.model.draft_mut().unwrap().as_str(), "rascunho da empresa");
+    }
+
+    #[test]
+    fn sending_stores_the_text_first_and_hands_it_to_the_engine() {
+        let mut fixture = Fixture::new();
+        fixture.settle();
+        fixture.model.sync_focus(true);
+        fixture.model.open_chat(EMPRESA, &jid(ANA));
+        fixture.model.sync_focus(true);
+        fixture.model.refresh();
+
+        assert!(!fixture.model.send_draft(), "nothing typed, nothing sent");
+        *fixture.model.draft_mut().unwrap() = "  Olá, tudo bem?\n ".into();
+        assert!(fixture.model.send_draft());
+        assert!(fixture.model.draft_mut().unwrap().is_empty(), "the box is empty again");
+        fixture.settle();
+
+        let sent = fixture.servers[EMPRESA].sent();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].text, "Olá, tudo bem?");
+        assert_eq!(sent[0].chat, jid(ANA));
+        assert!(fixture.servers[PESSOAL].sent().is_empty(), "nothing left the other number");
+        let rows = fixture.model.thread.as_ref().unwrap().rows();
+        let last = rows.last().unwrap();
+        assert!(last.message.from_me);
+        assert_eq!(last.message.text.as_deref(), Some("Olá, tudo bem?"));
+        assert!(matches!(last.message.status, DeliveryStatus::Sent | DeliveryStatus::Delivered));
+    }
+
+    /// Does the background work of the window right here, until there is none left.
+    fn work_through(model: &mut Model) {
+        loop {
+            let tasks = model.take_tasks();
+            if tasks.is_empty() {
+                return;
+            }
+            let reports = std::cell::RefCell::new(Vec::new());
+            for task in tasks {
+                crate::attach::run(task, &|msg| reports.borrow_mut().push(msg));
+            }
+            for msg in reports.into_inner() {
+                model.apply(msg);
+            }
+        }
+    }
+
+    #[test]
+    fn files_chosen_for_a_chat_reach_that_number_in_order_with_their_captions() {
+        use zapspace_media::image::{Rgb, RgbImage};
+
+        let mut fixture = Fixture::new();
+        fixture.settle();
+        fixture.model.sync_focus(true);
+        fixture.model.open_chat(EMPRESA, &jid(ANA));
+        fixture.model.sync_focus(true);
+        fixture.model.refresh();
+        let files = tempfile::tempdir().unwrap();
+        let photo = files.path().join("foto.png");
+        RgbImage::from_pixel(3000, 2000, Rgb([20, 120, 220])).save(&photo).unwrap();
+        let contract = files.path().join("contrato.pdf");
+        std::fs::write(&contract, "%PDF-1.4 teste").unwrap();
+
+        let target = fixture.model.attach_target().expect("a chat is open");
+        assert_eq!((target.chat.clone(), target.account), (jid(ANA), fixture.model.tabs[EMPRESA].handle.id()));
+        fixture.model.attach_files(&target, vec![Source::File(photo), Source::File(contract)]);
+        assert!(fixture.model.attach.sheet.is_some(), "the sheet opens at once, before the worker has looked");
+        work_through(&mut fixture.model);
+        {
+            let sheet = fixture.model.attach.sheet.as_mut().unwrap();
+            assert_eq!(sheet.ready_count(), 2);
+            sheet.items[0].caption = "olha a foto".into();
+            sheet.items[1].caption = "o contrato".into();
+        }
+        let (title, profile) = fixture.model.describe(&target).unwrap();
+        assert_eq!((title.as_str(), profile.label.as_str()), ("Ana Souza", "Empresa"));
+
+        fixture.model.send_sheet(None);
+        assert!(fixture.model.attach.sheet.is_none());
+        assert_eq!(fixture.model.attach.preparing.len(), 2, "both are being made ready");
+        work_through(&mut fixture.model);
+        assert!(fixture.model.attach.preparing.is_empty());
+        fixture.settle();
+
+        let sent = fixture.servers[EMPRESA].sent_media();
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert_eq!(
+            (sent[0].kind, sent[0].caption.as_deref()),
+            (zapspace_model::MessageKind::Image, Some("olha a foto"))
+        );
+        assert_eq!(
+            (sent[1].kind, sent[1].caption.as_deref()),
+            (zapspace_model::MessageKind::Document, Some("o contrato"))
+        );
+        assert_eq!(sent[0].info.mime, "image/jpeg");
+        assert_eq!((sent[0].info.width, sent[0].info.height), (1600, 1067), "shrunk to what WhatsApp takes");
+        assert_eq!(sent[1].info.file_name.as_deref(), Some("contrato.pdf"));
+        assert!(sent.iter().all(|media| media.chat == jid(ANA) && media.file_len.is_some_and(|len| len > 0)));
+        assert!(fixture.servers[PESSOAL].sent_media().is_empty(), "nothing left the other number");
+
+        // And they are in the conversation, where the user can see them.
+        let rows = fixture.model.thread.as_ref().unwrap().rows();
+        let kinds: Vec<_> = rows.iter().rev().take(2).map(|row| row.message.kind).collect();
+        assert_eq!(kinds, [zapspace_model::MessageKind::Document, zapspace_model::MessageKind::Image]);
+        assert!(rows.last().unwrap().message.media.is_some());
+        assert!(fixture.model.notice.is_none(), "{:?}", fixture.model.notice);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_sent_is_left_in_the_sheet_and_says_why() {
+        let mut fixture = Fixture::new();
+        fixture.settle();
+        fixture.model.open_chat(EMPRESA, &jid(ANA));
+        let files = tempfile::tempdir().unwrap();
+        let empty = files.path().join("vazio.txt");
+        std::fs::write(&empty, "").unwrap();
+        let target = fixture.model.attach_target().unwrap();
+        fixture.model.attach_files(&target, vec![Source::File(empty)]);
+        work_through(&mut fixture.model);
+        let sheet = fixture.model.attach.sheet.as_ref().unwrap();
+        assert!(matches!(&sheet.items[0].load, crate::attach::Load::Failed(why) if why == "o arquivo está vazio"));
+        fixture.model.send_sheet(None);
+        assert_eq!(fixture.model.notice.as_deref(), Some("Nenhum arquivo está pronto para enviar."));
+        assert!(fixture.model.attach.sheet.is_some(), "the sheet is still there to fix it");
+        assert!(fixture.servers[EMPRESA].sent_media().is_empty());
+    }
+
+    #[test]
+    fn removing_the_number_closes_the_sheet_that_was_for_it() {
+        let mut fixture = Fixture::new();
+        fixture.settle();
+        fixture.model.open_chat(PESSOAL, &jid(ANA));
+        let target = fixture.model.attach_target().unwrap();
+        fixture.model.attach_files(&target, vec![Source::File(PathBuf::from("/nowhere/a.txt"))]);
+        assert!(fixture.model.attach.sheet.is_some());
+        let id = fixture.model.tabs[PESSOAL].handle.id();
+        fixture.runtime.block_on(fixture.workspace.remove_account(id, false)).unwrap();
+        fixture.settle();
+        assert!(fixture.model.attach.sheet.is_none());
+    }
+
+    #[test]
+    fn more_files_than_the_sheet_holds_are_said_to_be_left_out() {
+        let mut fixture = Fixture::new();
+        fixture.settle();
+        fixture.model.open_chat(EMPRESA, &jid(ANA));
+        let target = fixture.model.attach_target().unwrap();
+        let many = (0..13).map(|number| Source::File(PathBuf::from(format!("/nowhere/{number}.txt")))).collect();
+        fixture.model.attach_files(&target, many);
+        assert_eq!(fixture.model.attach.sheet.as_ref().unwrap().items.len(), MAX_ITEMS);
+        assert_eq!(fixture.model.notice.as_deref(), Some("Dá para enviar até 10 arquivos por vez: 3 ficaram de fora."));
+        assert_eq!(fixture.model.take_tasks().len(), MAX_ITEMS);
+    }
+
+    #[test]
+    fn a_message_is_answered_and_its_answer_leads_back_to_it() {
+        let mut fixture = Fixture::new();
+        let chat = jid("5511911110009@s.whatsapp.net");
+        let mut big = fake_history(&chat, "Muita Conversa", 400, 60);
+        big.sort_by_key(|message| message.timestamp);
+        for message in &mut big {
+            message.quote = None;
+        }
+        // An answer near the end to a message far back, beyond what is loaded.
+        big[5].from_me = false;
+        big[5].text = Some("qual é o prazo?".into());
+        big[395].quote = Some(Quote::of(&big[5]));
+        let (asked, answer, last) = (big[5].id.clone(), big[395].id.clone(), big[399].id.clone());
+        fixture.servers[EMPRESA].deliver(big);
+        fixture.settle();
+        fixture.model.open_chat(EMPRESA, &chat);
+        fixture.model.refresh();
+        let row = |model: &Model, id: &MessageId| {
+            model.thread.as_ref().unwrap().rows().iter().find(|row| row.message.id == *id).cloned()
+        };
+        assert!(row(&fixture.model, &asked).is_none(), "not loaded yet");
+        let shown = row(&fixture.model, &answer).unwrap();
+        assert_eq!(shown.quote_who.as_deref(), Some("Muita Conversa"));
+
+        fixture.model.show_message(&asked);
+        let found = row(&fixture.model, &asked).expect("the history was read back to it");
+        assert_eq!(fixture.model.find_goal, Some(found.seq));
+        assert_eq!(fixture.model.jumped.map(|(seq, _)| seq), Some(found.seq));
+
+        // The next text answers the message chosen, and only that one.
+        fixture.model.begin_reply(&last);
+        let replying = fixture.model.replying.clone().unwrap();
+        assert_eq!(replying.quote.id, last);
+        *fixture.model.draft_mut().unwrap() = "é sexta".into();
+        assert!(fixture.model.send_draft());
+        assert!(fixture.model.replying.is_none());
+        *fixture.model.draft_mut().unwrap() = "combinado".into();
+        assert!(fixture.model.send_draft());
+        fixture.settle();
+        let sent = fixture.servers[EMPRESA].sent();
+        let answers: Vec<_> = sent.iter().map(|sent| sent.answers.clone()).collect();
+        assert_eq!(answers, [Some(last), None]);
+
+        // Messages picked go on together, in the order of the conversation.
+        fixture.model.toggle_pick(&answer);
+        fixture.model.toggle_pick(&asked);
+        let picked: Vec<_> = fixture.model.picked_messages().into_iter().map(|message| message.id).collect();
+        assert_eq!(picked, [asked.clone(), answer.clone()]);
+        fixture.model.toggle_pick(&answer);
+        fixture.model.toggle_pick(&asked);
+        assert!(fixture.model.picked.is_none(), "letting go of the last one ends the picking");
+    }
+
+    #[test]
+    fn a_word_is_found_in_the_whole_history_of_the_open_chat() {
+        let mut fixture = Fixture::new();
+        let chat = jid("5511911110009@s.whatsapp.net");
+        let mut big = fake_history(&chat, "Muita Conversa", 400, 60);
+        // Oldest first: one far back, beyond what is loaded, and one near the end.
+        big.sort_by_key(|message| message.timestamp);
+        big[5].text = Some("o orçamento da Padaria ficou pronto".into());
+        big[390].text = Some("mande para a padaria amanhã".into());
+        let (old, new) = (big[5].id.clone(), big[390].id.clone());
+        fixture.servers[EMPRESA].deliver(big);
+        fixture.settle();
+        assert!(!fixture.model.open_find(), "no chat is open");
+        fixture.model.open_chat(EMPRESA, &chat);
+        fixture.model.refresh();
+        assert_eq!(fixture.model.thread.as_ref().unwrap().rows().len(), NEWEST_PAGE);
+
+        assert!(fixture.model.open_find());
+        fixture.model.find.as_mut().unwrap().query = "PADARIA".into();
+        fixture.model.find_changed();
+        let shown = |model: &Model| {
+            let seq = model.find.as_ref().unwrap().seq().unwrap();
+            assert_eq!(model.find_goal, Some(seq));
+            model.thread.as_ref().unwrap().rows().iter().find(|row| row.seq == seq).unwrap().message.id.clone()
+        };
+        let find = fixture.model.find.as_ref().unwrap();
+        assert_eq!((find.count(), find.place(), find.full()), (2, 1, false));
+        assert_eq!(shown(&fixture.model), new, "the newest first");
+        assert_eq!(fixture.model.thread.as_ref().unwrap().rows().len(), NEWEST_PAGE, "it was already loaded");
+
+        // The older one is far back: the history is read up to it.
+        fixture.model.find_step(1);
+        assert_eq!(fixture.model.find.as_ref().unwrap().place(), 2);
+        assert_eq!(shown(&fixture.model), old);
+        fixture.model.find_step(1);
+        assert_eq!(shown(&fixture.model), new, "around the end");
+        fixture.model.find_step(-1);
+        assert_eq!(shown(&fixture.model), old);
+
+        fixture.model.find.as_mut().unwrap().query = "zzz".into();
+        fixture.model.find_changed();
+        assert_eq!(fixture.model.find.as_ref().unwrap().count(), 0);
+        assert_eq!(fixture.model.find_goal, None);
+
+        fixture.model.close_chat();
+        assert!(fixture.model.find.is_none(), "a search belongs to its chat");
+    }
+
+    #[test]
+    fn the_settings_of_an_account_are_shown_and_changed() {
+        use zapspace_wa::{PrivacyKind, PrivacyRule};
+        let mut fixture = Fixture::new();
+        assert_eq!(fixture.model.tabs[EMPRESA].settings_state, SettingsState::Unasked);
+        fixture.model.ask_settings(EMPRESA);
+        assert_eq!(fixture.model.tabs[EMPRESA].settings_state, SettingsState::Asking);
+        fixture.settle();
+        assert_eq!(fixture.model.tabs[EMPRESA].settings_state, SettingsState::Known);
+        let chat = jid("5511911110001@s.whatsapp.net");
+        assert_eq!(fixture.model.blocked_as(EMPRESA, &chat), Some(None));
+        assert_eq!(fixture.model.blocked_as(EMPRESA + 1, &chat), None, "that account was not asked");
+
+        fixture.model.change_setting(EMPRESA, SettingChange::Privacy(PrivacyKind::ReadReceipts, PrivacyRule::Nobody));
+        fixture.model.change_setting(EMPRESA, SettingChange::Block(chat.clone()));
+        fixture.settle();
+        let settings = fixture.model.tabs[EMPRESA].settings.as_ref().unwrap();
+        assert!(settings.privacy.contains(&(PrivacyKind::ReadReceipts, PrivacyRule::Nobody)));
+        assert_eq!(fixture.model.blocked_as(EMPRESA, &chat), Some(Some(chat.clone())));
+        assert_eq!(fixture.model.blocked_people(EMPRESA).len(), 1);
+
+        // What the server refuses is said, and what was known stays.
+        fixture.servers[EMPRESA].fail_sends(true);
+        fixture.model.change_setting(EMPRESA, SettingChange::Unblock(chat.clone()));
+        fixture.settle();
+        assert!(fixture.model.notice.as_deref().is_some_and(|notice| notice.contains("não aceitou")));
+        assert_eq!(fixture.model.tabs[EMPRESA].settings_state, SettingsState::Known);
+        assert_eq!(fixture.model.blocked_people(EMPRESA).len(), 1);
+    }
+
+    #[test]
+    fn older_history_is_loaded_in_pages() {
+        let mut fixture = Fixture::new();
+        // Enough history in one chat for more than one page.
+        let big = fake_history(&jid("5511911110009@s.whatsapp.net"), "Muita Conversa", 400, 60);
+        fixture.servers[EMPRESA].deliver(big);
+        fixture.settle();
+        fixture.model.open_chat(EMPRESA, &jid("5511911110009@s.whatsapp.net"));
+        fixture.model.refresh();
+        assert_eq!(fixture.model.thread.as_ref().unwrap().rows().len(), NEWEST_PAGE);
+        assert!(fixture.model.thread.as_ref().unwrap().older().is_some());
+
+        assert_eq!(fixture.model.load_older(), OLDER_PAGE);
+        assert_eq!(fixture.model.thread.as_ref().unwrap().rows().len(), NEWEST_PAGE + OLDER_PAGE);
+        assert_eq!(fixture.model.load_older(), OLDER_PAGE);
+        assert_eq!(fixture.model.load_older(), 400 - NEWEST_PAGE - 2 * OLDER_PAGE, "what is left");
+        assert_eq!(fixture.model.load_older(), 0, "that was the start of the conversation");
+        let rows = fixture.model.thread.as_ref().unwrap().rows();
+        assert!(rows.windows(2).all(|pair| pair[0].key() < pair[1].key()), "oldest first, no repeats");
+    }
+
+    #[test]
+    fn a_link_change_reaches_the_account() {
+        let mut fixture = Fixture::new();
+        fixture.settle();
+        fixture.servers[PESSOAL].drop_connection();
+        // Wait until the engine says it is reconnecting, then until it is back.
+        let mut saw_reconnecting = false;
+        for _ in 0..40 {
+            fixture.settle();
+            saw_reconnecting |= matches!(fixture.model.tabs[PESSOAL].link, LinkState::Reconnecting { .. });
+            if saw_reconnecting && fixture.model.tabs[PESSOAL].link.is_online() {
+                break;
+            }
+        }
+        assert!(fixture.model.tabs[PESSOAL].link.is_online() || saw_reconnecting);
+        assert!(fixture.model.tabs[EMPRESA].link.is_online(), "the other account never noticed");
+    }
+
+    #[test]
+    fn removing_the_account_on_screen_goes_back_to_all_accounts() {
+        let mut fixture = Fixture::new();
+        fixture.settle();
+        fixture.model.set_scope(Scope::Account(EMPRESA));
+        fixture.model.open_chat(EMPRESA, &jid(ANA));
+        let id = fixture.model.tabs[EMPRESA].handle.id();
+        fixture.runtime.block_on(fixture.workspace.remove_account(id, false)).unwrap();
+        fixture.settle();
+        assert_eq!(fixture.model.tabs.len(), 1);
+        assert_eq!(fixture.model.scope, Scope::All);
+        assert_eq!(fixture.model.tabs[0].profile.label, "Pessoal");
+        assert!(fixture.model.thread.is_none(), "the open chat belonged to the removed account");
+        assert_eq!(fixture.lines().len(), 2, "what is left is the chats of the account that stayed");
+        assert!(fixture.model.list.iter().all(|entry| entry.tab == 0));
+    }
+
+    #[test]
+    fn removing_an_account_before_the_one_on_screen_keeps_the_screen_on_that_one() {
+        let mut fixture = Fixture::new();
+        fixture.settle();
+        fixture.model.set_scope(Scope::Account(PESSOAL));
+        fixture.model.open_chat(PESSOAL, &jid(BRUNO));
+        let id = fixture.model.tabs[EMPRESA].handle.id();
+        fixture.runtime.block_on(fixture.workspace.remove_account(id, false)).unwrap();
+        fixture.settle();
+        assert_eq!(fixture.model.scope, Scope::Account(0), "Pessoal moved one place down the rail");
+        assert_eq!(fixture.model.scope_tab().unwrap().profile.label, "Pessoal");
+        assert_eq!(fixture.model.thread.as_ref().unwrap().chat, jid(BRUNO), "and its chat stayed open");
+    }
+
+    #[test]
+    fn removing_the_account_of_the_chat_open_on_all_accounts_closes_it() {
+        let mut fixture = Fixture::new();
+        fixture.settle();
+        fixture.model.open_chat(PESSOAL, &jid(ANA));
+        let id = fixture.model.tabs[PESSOAL].handle.id();
+        fixture.runtime.block_on(fixture.workspace.remove_account(id, false)).unwrap();
+        fixture.settle();
+        assert_eq!(fixture.model.scope, Scope::All);
+        assert!(fixture.model.thread.is_none() && fixture.model.current_chat().is_none());
+    }
+
+    #[test]
+    fn a_new_name_and_colour_reach_the_account() {
+        let mut fixture = Fixture::new();
+        fixture.settle();
+        fixture.model.set_appearance(EMPRESA, "  Vendas ", Rgb(1, 2, 3));
+        fixture.settle();
+        assert_eq!(fixture.model.tabs[EMPRESA].profile.label, "Vendas");
+        assert_eq!(fixture.model.tabs[EMPRESA].profile.color, Rgb(1, 2, 3));
+        assert_eq!(fixture.model.tabs[PESSOAL].profile.label, "Pessoal");
+        fixture.model.set_appearance(9, "x", Rgb(0, 0, 0));
+        assert!(fixture.model.notice.is_none(), "an account that does not exist is ignored");
+    }
+
+    #[test]
+    fn lost_events_are_made_up_for_by_resyncing() {
+        let mut fixture = Fixture::new();
+        fixture.settle();
+        // The model never hears about this account being added.
+        let handle = fixture.runtime.block_on(fixture.workspace.add_account("Nova", Rgb(1, 2, 3), None)).unwrap();
+        while fixture.events.try_recv().is_ok() {}
+        fixture.model.apply(Msg::Resync);
+        fixture.model.refresh();
+        assert_eq!(fixture.model.tabs.len(), 3);
+        assert_eq!(fixture.model.tabs[2].handle.id(), handle.id());
+    }
+
+    #[test]
+    fn a_new_account_can_take_the_screen_when_it_appears() {
+        let mut fixture = Fixture::new();
+        fixture.settle();
+        fixture.model.follow_next_account();
+        fixture.runtime.block_on(fixture.workspace.add_account("Nova", Rgb(1, 2, 3), None)).unwrap();
+        fixture.settle();
+        assert_eq!(fixture.model.tabs.len(), 3);
+        assert_eq!(fixture.model.scope, Scope::Account(2));
+        assert!(fixture.model.tabs[2].link.needs_attention(), "waiting for the QR code to be read");
+        assert_eq!(fixture.model.needing_attention(), [2]);
+    }
+
+    #[test]
+    fn notices_are_kept_until_dismissed() {
+        let mut fixture = Fixture::new();
+        fixture.model.apply(Msg::Notice("algo deu errado".into()));
+        assert_eq!(fixture.model.notice.as_deref(), Some("algo deu errado"));
+    }
+}
