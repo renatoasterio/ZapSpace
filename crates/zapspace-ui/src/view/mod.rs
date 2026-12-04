@@ -311,6 +311,7 @@ impl ZapApp {
             || self.forward.is_open()
             // The key first leaves what is being done in the conversation.
             || self.model.picked.is_some()
+            || self.model.revoke_asked.is_some()
             || self.model.replying.is_some()
             || self.model.editing.is_some();
         if !typing && !covered && ctx.input(|input| input.key_pressed(Key::Escape)) {

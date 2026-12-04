@@ -275,7 +275,48 @@ pub fn show(ui: &mut Ui, model: &mut Model, view: &mut View) -> Option<Action> {
         Change::Updated | Change::Nothing => {}
     }
     messages(ui, model, view, &palette, &who);
+    revoke_question(ui.ctx(), model, &palette);
     action
+}
+
+/// "Are you sure?", before messages are taken back for everyone: it cannot be undone.
+fn revoke_question(ctx: &egui::Context, model: &mut Model, palette: &Palette) {
+    let Some(count) = model.revoke_asked.as_ref().map(Vec::len) else {
+        return;
+    };
+    let (mut go, mut leave) = (false, false);
+    let frame = egui::Frame::popup(&ctx.global_style()).inner_margin(22);
+    let shown = egui::Modal::new(egui::Id::unique("revoke-question")).frame(frame).show(ctx, |ui| {
+        ui.set_width(380.0);
+        let (title, detail) = if count == 1 {
+            (
+                "Apagar esta mensagem para todos?".to_owned(),
+                "Ela some desta conversa para você e para quem a recebeu. Não dá para desfazer.",
+            )
+        } else {
+            (
+                format!("Apagar {count} mensagens para todos?"),
+                "Elas somem desta conversa para você e para quem as recebeu. Não dá para desfazer.",
+            )
+        };
+        ui.label(egui::RichText::new(title).font(fonts::semibold(16.0)).color(palette.text));
+        ui.add_space(6.0);
+        ui.label(egui::RichText::new(detail).font(fonts::regular(13.5)).color(palette.weak));
+        ui.add_space(16.0);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let danger = Color32::from_rgb(214, 69, 65);
+            go = super::dialogs::primary(ui, "Apagar para todos", danger, true).clicked();
+            leave = super::dialogs::secondary(ui, "Cancelar").clicked();
+        });
+    });
+    if shown.should_close() {
+        leave = true;
+    }
+    if go {
+        model.confirm_revoke();
+    } else if leave {
+        model.revoke_asked = None;
+    }
 }
 
 /// What stands in the place of the box while messages are being picked: how many there
@@ -283,7 +324,9 @@ pub fn show(ui: &mut Ui, model: &mut Model, view: &mut View) -> Option<Action> {
 fn pick_bar(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, who: &Who) {
     let count = model.picked.as_ref().map_or(0, Vec::len);
     // Taken here, so that the same key does not go on to close the conversation.
-    let mut leave = ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape));
+    // While the question is up, the key answers the question.
+    let mut leave =
+        model.revoke_asked.is_none() && ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape));
     egui::Panel::bottom("pick_bar")
         .frame(egui::Frame::new().fill(palette.canvas).inner_margin(Margin {
             left: 20,
@@ -299,17 +342,44 @@ fn pick_bar(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, 
                     format!("{count} mensagens selecionadas")
                 };
                 ui.label(egui::RichText::new(said).font(fonts::semibold(14.0)).color(palette.text));
-                ui.label(
-                    egui::RichText::new("Clique nas mensagens para escolher mais.")
-                        .font(fonts::regular(12.5))
-                        .color(palette.weak),
-                );
+                // Only where it does not run under the buttons.
+                if ui.available_width() > 700.0 {
+                    ui.label(
+                        egui::RichText::new("Clique nas mensagens para escolher mais.")
+                            .font(fonts::regular(12.5))
+                            .color(palette.weak),
+                    );
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if super::dialogs::primary(ui, "Encaminhar…", who.color, count > 0).clicked() {
                         let messages = model.picked_messages();
                         if !messages.is_empty() {
                             view.asked = Some(Asked::Forward(messages));
                         }
+                    }
+                    // Only what is the account's own, and went out not long ago, can be taken back.
+                    let revocable = model.picked_revocable();
+                    let erase = ui
+                        .add_enabled(
+                            revocable.is_some(),
+                            egui::Button::new(
+                                egui::RichText::new("Apagar para todos…")
+                                    .font(fonts::medium(14.0))
+                                    .color(Color32::from_rgb(232, 96, 92)),
+                            )
+                            .corner_radius(18)
+                            .min_size(vec2(96.0, 36.0)),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_disabled_hover_text(if count > crate::state::REVOKE_MOST {
+                            "Dá para apagar até 50 mensagens de cada vez."
+                        } else {
+                            "Só dá para apagar para todos mensagens suas, já enviadas, de menos de dois dias."
+                        });
+                    if erase.clicked()
+                        && let Some(ids) = revocable
+                    {
+                        model.ask_revoke(ids);
                     }
                     if super::dialogs::secondary(ui, "Cancelar").clicked() {
                         leave = true;
@@ -1670,7 +1740,7 @@ fn messages(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, 
                 model.begin_edit(&id, &text);
                 view.focus_composer = true;
             }
-            RowAct::Revoke(id) => model.revoke_message(&id),
+            RowAct::Revoke(id) => model.ask_revoke(vec![id]),
             RowAct::Preview(id) => model.preview_sticker(&id),
             RowAct::React(id, emoji) => model.react(&id, emoji),
             RowAct::Ask(asked) => view.asked = Some(asked),
@@ -1875,8 +1945,6 @@ const REACTIONS_ROOM: f32 = 18.0;
 
 /// For how long after it was sent a text can be rewritten (WhatsApp allows 15 minutes).
 const CAN_EDIT_MS: i64 = 14 * 60 * 1000;
-/// For how long after it was sent a message can be taken back for everyone (WhatsApp allows about two days).
-const CAN_REVOKE_MS: i64 = 47 * 60 * 60 * 1000;
 
 #[allow(clippy::too_many_arguments)]
 fn draw_rows(
@@ -2223,11 +2291,8 @@ fn draw_rows(
                 }
             }
             // What went out can still be changed for a while: WhatsApp's own limits, kept a little short.
-            let went_out = message.from_me
-                && !matches!(message.status, DeliveryStatus::Pending | DeliveryStatus::Failed)
-                && message.kind != MessageKind::Revoked;
             let age = now.as_millis().saturating_sub(message.timestamp.as_millis());
-            if went_out && age < CAN_REVOKE_MS {
+            if crate::state::can_revoke(message, now) {
                 menu_rule(ui, palette);
                 if let (MessageKind::Text, Some(text), true) = (message.kind, &body_text, age < CAN_EDIT_MS)
                     && menu_item(ui, palette, Icon::Pencil, "Editar", false)
@@ -2235,18 +2300,10 @@ fn draw_rows(
                     acts.push(RowAct::Edit(message.id.clone(), text.clone()));
                     ui.close();
                 }
-                // Asked twice, in the same place: it cannot be undone.
-                let asked_id = ui.make_persistent_id(("revoke-asked", row.seq));
-                let asked = ui.data(|data| data.get_temp::<f64>(asked_id)).is_some_and(|at| clock - at < REVOKE_ASKED);
-                if asked {
-                    if menu_item(ui, palette, Icon::Trash, "Confirmar: apagar para todos", true) {
-                        ui.data_mut(|data| data.remove::<f64>(asked_id));
-                        acts.push(RowAct::Revoke(message.id.clone()));
-                        ui.close();
-                    }
-                    ui.ctx().request_repaint_after(Duration::from_secs_f64(REVOKE_ASKED));
-                } else if menu_item(ui, palette, Icon::Trash, "Apagar para todos", true) {
-                    ui.data_mut(|data| data.insert_temp(asked_id, clock));
+                // It cannot be undone: the user is asked before anything is sent.
+                if menu_item(ui, palette, Icon::Trash, "Apagar para todos…", true) {
+                    acts.push(RowAct::Revoke(message.id.clone()));
+                    ui.close();
                 }
             }
             menu_rule(ui, palette);
@@ -2368,9 +2425,6 @@ fn draw_rows(
     }
     first_seq
 }
-
-/// For how long "Apagar para todos" waits for its second click.
-const REVOKE_ASKED: f64 = 5.0;
 
 /// What the row of emojis of a message's menu was clicked for.
 enum Reacted {
