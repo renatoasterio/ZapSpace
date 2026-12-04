@@ -17,7 +17,14 @@ path = "src/main.rs"
 openh264 = "0.9"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-# A camera that only gives Motion JPEG is read with the decoder the photos already use.
+# A camera that only gives Motion JPEG is read with the decoder the photos already use
+# (on Windows too, below).
 image.workspace = true
 # The camera through Video4Linux2, in Rust (no C library, no bindings generated at build).
 linuxvideo = "0.3"
+
+[target.'cfg(windows)'.dependencies]
+image.workspace = true
+# The camera through Media Foundation, behind a safe API (no unsafe code of our own); its
+# own Motion JPEG decoder is left out, the one above does that.
+nokhwa = { version = "0.10", default-features = false, features = ["input-msmf"] }
