@@ -48,7 +48,7 @@ jobs:
         run: cargo test --workspace --locked --no-fail-fast
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked --keep-going -- -D warnings
 
       - name: Release build of the window
         run: cargo build --release --locked -p zapspace-ui -p zapspace-cli

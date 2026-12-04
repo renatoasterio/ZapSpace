@@ -380,6 +380,7 @@ fn banner_line(token: u64, alert: &Alert) -> String {
 }
 
 /// What the menu bar says: the name, and how many chats wait.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "the Windows tray will say the same"))]
 fn bar_title(chats: u32) -> String {
     match chats {
         0 => "ZapSpace".to_owned(),
@@ -388,6 +389,7 @@ fn bar_title(chats: u32) -> String {
 }
 
 /// The lines of the menu under the menu bar item.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "the Windows tray will say the same"))]
 fn menu_lines(counts: &Counts) -> Vec<String> {
     if counts.accounts.is_empty() {
         return vec!["Nenhuma conversa não lida".to_owned()];
