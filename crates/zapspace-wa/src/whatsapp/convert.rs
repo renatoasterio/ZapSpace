@@ -51,6 +51,31 @@ fn seconds(value: Option<u64>) -> Timestamp {
     Timestamp::from_secs(secs)
 }
 
+/// The digits of the first phone number in a contact card: the one WhatsApp knows the
+/// person by ("waid"), else what the line of the telephone says.
+fn card_phone(vcard: &str) -> Option<String> {
+    let digits = |text: &str| text.chars().filter(char::is_ascii_digit).collect::<String>();
+    let line = vcard.lines().find(|line| {
+        let field = line.split(':').next().unwrap_or_default().to_ascii_uppercase();
+        field.split(';').next().is_some_and(|name| name == "TEL" || name.ends_with(".TEL"))
+    })?;
+    let (field, value) = line.split_once(':')?;
+    let known = field.split(';').find_map(|part| {
+        let (key, value) = part.split_once('=')?;
+        key.eq_ignore_ascii_case("waid").then(|| digits(value))
+    });
+    known.or_else(|| Some(digits(value))).filter(|found| (5..=20).contains(&found.len()))
+}
+
+/// What a contact card is kept as (see `zapspace_model::card_text`).
+fn card(name: Option<String>, phone: Option<String>) -> Option<String> {
+    match (name, phone) {
+        (Some(name), Some(phone)) => Some(zapspace_model::card_text(&name, &phone)),
+        (None, Some(phone)) => Some(zapspace_model::card_text(&format!("+{phone}"), &phone)),
+        (name, None) => name,
+    }
+}
+
 fn non_empty(value: Option<&str>) -> Option<String> {
     value.map(str::trim).filter(|text| !text.is_empty()).map(str::to_owned)
 }
@@ -99,7 +124,9 @@ pub fn describe(message: &wa::Message) -> Option<(MessageKind, Option<String>)> 
         return Some((MessageKind::Location, non_empty(live.caption.as_deref())));
     }
     if let Some(contact) = base.contact_message.as_option() {
-        return Some((MessageKind::Contact, non_empty(contact.display_name.as_deref())));
+        let name = non_empty(contact.display_name.as_deref());
+        let phone = contact.vcard.as_deref().and_then(card_phone);
+        return Some((MessageKind::Contact, card(name, phone)));
     }
     if let Some(contacts) = base.contacts_array_message.as_option() {
         return Some((MessageKind::Contact, non_empty(contacts.display_name.as_deref())));
@@ -551,6 +578,27 @@ pub fn receipt(receipt: &Receipt) -> Option<(Jid, Vec<MessageId>, DeliveryStatus
     Some((jid(&receipt.source.chat), ids, status))
 }
 
+/// A receipt that says the account read a chat on another of its devices (the phone):
+/// the chat is not unread here either.
+/// Whose receipt it is, and when it was given. Nobody, when the receipt names only the chat
+/// of a group.
+pub fn receipt_by(receipt: &Receipt) -> (Option<Jid>, Timestamp) {
+    let by = jid(&receipt.source.sender);
+    ((!by.is_group() && !by.is_status()).then_some(by), timestamp(receipt.timestamp))
+}
+
+pub fn read_elsewhere(receipt: &Receipt) -> Option<ChatMeta> {
+    let ours = matches!(receipt.r#type, ReceiptType::ReadSelf)
+        || (receipt.source.is_from_me && matches!(receipt.r#type, ReceiptType::Read | ReceiptType::Played));
+    let chat = jid(&receipt.source.chat);
+    if !ours || chat.is_status() {
+        return None;
+    }
+    let mut meta = ChatMeta::new(chat);
+    meta.unread = Some(0);
+    Some(meta)
+}
+
 /// What a refused connection means for the account, or `None` for the two codes
 /// that are only the server being busy, which the library retries by itself.
 ///
@@ -797,6 +845,14 @@ mod tests {
         let mut message = wa::Message::default();
         message.contact_message = MessageField::some(card);
         assert_eq!(describe(&message), Some((MessageKind::Contact, Some("Maria".into()))));
+        // With a number in the card, it is kept under the name.
+        let sent = super::super::outgoing::contact("Maria; Souza", "+55 11 98888-7777");
+        assert_eq!(describe(&sent), Some((MessageKind::Contact, Some("Maria Souza\n+5511988887777".into()))));
+        assert_eq!(
+            card_phone("BEGIN:VCARD\nTEL;type=CELL:+55 11 3333-4444\nEND:VCARD").as_deref(),
+            Some("551133334444")
+        );
+        assert_eq!(card_phone("BEGIN:VCARD\nFN:Sem número\nEND:VCARD"), None);
 
         let mut poll = wa::message::PollCreationMessage::default();
         poll.name = Some("Almoço?".into());
@@ -1119,6 +1175,14 @@ mod tests {
     fn receipts_about_something_else_are_ignored() {
         assert!(receipt(&receipt_of(ReceiptType::Retry, &["X"], false)).is_none());
         assert!(receipt(&receipt_of(ReceiptType::ReadSelf, &["X"], false)).is_none());
+        // Read on the phone: the chat is read here too. Somebody else's reading is not that.
+        assert_eq!(
+            read_elsewhere(&receipt_of(ReceiptType::ReadSelf, &["X"], false)).and_then(|meta| meta.unread),
+            Some(0)
+        );
+        assert_eq!(read_elsewhere(&receipt_of(ReceiptType::Read, &["X"], true)).and_then(|meta| meta.unread), Some(0));
+        assert!(read_elsewhere(&receipt_of(ReceiptType::Read, &["X"], false)).is_none());
+        assert!(read_elsewhere(&receipt_of(ReceiptType::Delivered, &["X"], true)).is_none());
         assert!(receipt(&receipt_of(ReceiptType::Read, &["X"], true)).is_none(), "our own receipt");
         assert!(receipt(&receipt_of(ReceiptType::Read, &[], false)).is_none());
     }

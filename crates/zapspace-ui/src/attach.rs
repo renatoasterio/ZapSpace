@@ -196,6 +196,8 @@ pub struct Sheet {
     pub current: usize,
     /// The item whose editor is open.
     pub editing: Option<u64>,
+    /// The people chosen from the list while a caption was written, in a group.
+    pub pointed: Vec<crate::state::Person>,
 }
 
 impl Sheet {
@@ -291,6 +293,7 @@ impl Attach {
                 items: Vec::new(),
                 current: 0,
                 editing: None,
+                pointed: Vec::new(),
             });
             sheet.current = sheet.items.len();
             sheet.items.extend(items);
@@ -385,14 +388,16 @@ impl Attach {
             return Err("Não há nada para enviar.".to_owned());
         };
         let target = sheet.target;
+        let pointed = sheet.pointed;
         let mut jobs = Vec::new();
         for mut item in sheet.items {
             if !item.is_ready() {
                 item.cancel.cancel();
                 continue;
             }
-            let caption =
-                Some(item.caption.trim().to_owned()).filter(|text| !text.is_empty() && item.can_have_caption());
+            let caption = Some(item.caption.trim().to_owned())
+                .filter(|text| !text.is_empty() && item.can_have_caption())
+                .map(|text| crate::state::point_by_address(text, pointed.clone()));
             let editor = item.editor.take().filter(|editor| editor.is_edited());
             let what = if item.is_sticker() {
                 let picture = match (item.source, editor) {
@@ -1439,7 +1444,8 @@ mod tests {
         opened(&mut attach, staged.tasks);
         {
             let sheet = attach.sheet.as_mut().unwrap();
-            sheet.items[0].caption = "  olha só  ".into();
+            sheet.items[0].caption = "  olha só @Ana Paula  ".into();
+            sheet.pointed = vec![crate::state::Person { name: "Ana Paula".into(), digits: "5511999990001".into() }];
             sheet.items[0].as_document = true;
             sheet.items[1].caption = "contrato".into();
             sheet.items[2].caption = "isto some: áudio não tem legenda".into();
@@ -1451,7 +1457,7 @@ mod tests {
         assert_eq!(names, ["foto.png", "a.pdf", "b.m4a"]);
         assert_eq!(
             jobs.iter().map(|job| job.caption.as_deref()).collect::<Vec<_>>(),
-            [Some("olha só"), Some("contrato"), None]
+            [Some("olha só @5511999990001"), Some("contrato"), None]
         );
         assert!(matches!(&jobs[0].what, Work::File { intent: Intent::Document, .. }), "the photo went as a document");
         assert!(matches!(&jobs[1].what, Work::File { intent: Intent::Auto, .. }));

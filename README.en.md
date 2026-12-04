@@ -39,12 +39,12 @@ ZapSpace is a WhatsApp client for Mac made for people who answer on more than on
 | **Accounts** | Several accounts connected at once, linked by QR code or pairing code; a name and color per account; pause, reconnect, remove |
 | **Chats** | Unified list that **shrinks to faces only** (privacy while sharing your screen), All / Unread / Groups filters, unlimited pins, mute, a draft per chat, start a chat from a phone number |
 | **Search** | Search the chat list, and **search inside a chat (⌘F)** through its whole history, ignoring accents and case |
-| **Messages** | Text, **reply quoting a message** (double-click or drag it to the right), emoji reactions (full searchable list), edit, delete, forward one or **several at once**, **@** mentions in groups, clickable links |
+| **Messages** | Text, **reply quoting a message** (double-click or drag it to the right), emoji reactions (full searchable list), edit, forward or **delete for everyone, several at once**, **@** mentions in groups (in an attachment's caption too), **send a contact card**, see **who read** a message you sent, clickable links |
 | **Media** | Photos, videos, audio and documents, with drag-and-drop and paste; a viewer that **steps through a chat's media with the arrow keys**; a **photo editor** (crop, rotate, draw, arrows, text, blur); a media gallery per chat |
 | **Voice and video** | Voice notes recorded from the microphone, with a listen-before-sending step; audio and video play inside the window, and video has **pause and a timeline** to jump to any point |
 | **Stickers** | One library for all accounts, make a sticker from any picture, keep the ones you receive |
 | **Calls** | Voice and video calls through the Mac's webcam and microphone, one at a time, **group calls included** (up to eight videos side by side) |
-| **Status** | See your contacts' status, **reply to or like** a status, post a photo, video or text with a link preview, remove what you posted |
+| **Status** | See your contacts' status (what you have seen leaves the row), **reply to or like** a status, post a photo, video or text with a link preview, remove what you posted |
 | **Settings** | Account privacy (last seen, online, photo, about, groups, read receipts, calls), name, about and blocked contacts |
 | **macOS** | Unread badge on the Dock, menu bar item, system notifications that open the chat when clicked |
 | **Themes** | Light, dark, follow the system, and a **futuristic** one with animated neon lights |
@@ -140,6 +140,7 @@ The author uses the app with real accounts every day, but not everything has bee
 
 - **Voice calls** work with a real account. **Video** calls connect with a real account; the fix for the rotation of the received picture and sending at 30 frames per second have not been checked on a real call yet. **Group calls** were tested only against the simulation, never with a real account. There is no echo cancellation (use headphones).
 - **Quoted replies**, **replying to a status** and **clicking a notification** were tested only against the simulation. A quoted reply is text only: an attachment still goes out without the quote. Liking a status sends a 💚 reply in the chat with that person, not WhatsApp's own like, which the library does not offer yet.
+- **Sending a contact card**, **mentions in an attachment's caption**, **message info** (who read it), the **admins-only group** notice and clearing **unread when you answer from the phone** were tested only against the simulation.
 - The **account settings** (privacy, blocked contacts, name and about) were tested only against the simulation. Deleting a chat on WhatsApp works with a real account.
 - **Intel Macs** and older macOS versions are untested.
 - Search inside a chat matches whole words or the start of the last word, not text in the middle of a word.
