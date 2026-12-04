@@ -1,0 +1,23 @@
+[package]
+name = "zapspace-webcam"
+description = "The camera and the H.264 codec of a video call, for systems without the Mac's helper"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "zapspace-webcam"
+path = "src/main.rs"
+
+[dependencies]
+# H.264 (constrained baseline) both ways, compiled from Cisco's source: the encoder for
+# the camera, a decoder for each person on the other side.
+openh264 = "0.9"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# A camera that only gives Motion JPEG is read with the decoder the photos already use.
+image.workspace = true
+# The camera through Video4Linux2, in Rust (no C library, no bindings generated at build).
+linuxvideo = "0.3"

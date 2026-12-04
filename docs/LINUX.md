@@ -30,11 +30,12 @@ A chave fica no chaveiro do sistema, e não junto com as conversas. Sem o chavei
 - **Vídeos.** Vão como vídeo quando já são MP4 (H.264) e cabem no limite do WhatsApp. Os outros vão como documento. Um vídeo recebido abre no player do sistema.
 - **Áudios.** MP3, M4A e AAC vão como estão, e um WAV vira áudio do WhatsApp. Outros formatos vão como documento.
 - **Documentos recebidos.** O ZapSpace mostra o arquivo selecionado no gerenciador de arquivos, sem abrir. Abrir fica por sua conta.
-- **Chamadas.** Chamadas de voz funcionam. Uma chamada de vídeo acontece só com o áudio, porque a câmera ainda é exclusiva do Mac.
+- **Chamadas.** Chamadas de voz e de vídeo funcionam, com a webcam do computador (a embutida do notebook ou uma USB). O vídeo é codificado em H.264, como no Mac. Se a câmera não abrir, o ZapSpace avisa e a ligação segue com voz.
 - **Notificações.** Aparecem como as de qualquer aplicativo, e clicar numa delas abre a conversa. Na dock do Ubuntu, o ícone mostra quantas conversas têm mensagem não lida.
 - **Escolher arquivos.** A janela de escolha usa o `zenity`, que vem no Ubuntu (no KDE, o `kdialog`). Se ela não abrir, instale o zenity com `sudo apt install zenity`.
 
 ## Se algo não funcionar
 
+- **A câmera não abre numa chamada de vídeo:** feche outros programas que estejam usando a câmera (navegador, Zoom). Se o aviso disser que o sistema não deixou abrir a câmera, rode `sudo usermod -aG video $USER` e entre de novo na sessão.
 - **"Não consegui abrir o ZapSpace" com erro de chaveiro:** confira se o aplicativo "Senhas e chaves" (`seahorse`) mostra um chaveiro "Login" desbloqueado.
 - **A janela não abre:** rode `zapspace` no terminal para ver a mensagem. O arquivo de registro também ajuda: `~/.local/state/zapspace/zapspace.log`.

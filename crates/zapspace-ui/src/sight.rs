@@ -2,7 +2,8 @@
 //!
 //! The camera and the codec are the system's: a small helper (`helper/camera.swift`, built
 //! next to this binary as `zapspace-camera`) opens the camera, encodes what it sees as
-//! H.264 and decodes what the other side sends. Here its pipes are joined to the channels
+//! H.264 and decodes what the other side sends. Linux has its own helper, in Rust, that
+//! speaks the same (the `zapspace-webcam` crate: Video4Linux2 and OpenH264). Here its pipes are joined to the channels
 //! the engine carries the call's pictures by, and the newest picture of each side is kept
 //! for the view to draw. Nothing is stored: the helper goes away with the call, and the
 //! camera's light with it.
@@ -48,9 +49,13 @@ pub enum Trouble {
 impl Trouble {
     pub fn text(self) -> &'static str {
         match self {
-            Self::Denied => {
+            Self::Denied if cfg!(target_os = "macos") => {
                 "O macOS não deixou o ZapSpace usar a câmera. Libere em Ajustes do Sistema › Privacidade e \
                  Segurança › Câmera. A ligação segue com voz."
+            }
+            Self::Denied => {
+                "O sistema não deixou o ZapSpace abrir a câmera. Confira se o seu usuário está no grupo \
+                 \"video\" (sudo usermod -aG video $USER e entre de novo). A ligação segue com voz."
             }
             Self::NoCamera => "Nenhuma câmera foi encontrada neste computador. A ligação segue com voz.",
             Self::Encoder => "O vídeo da câmera não pôde ser preparado. A ligação segue com voz.",
@@ -74,11 +79,14 @@ enum Step {
     Other,
 }
 
+/// The helper's name: the Mac's in Swift, or the one in Rust elsewhere.
+const HELPER: &str = if cfg!(target_os = "macos") { "zapspace-camera" } else { "zapspace-webcam" };
+
 /// Where the helper is: beside this binary, unless `ZAPSPACE_CAMERA_HELPER` says otherwise.
 pub fn helper() -> Option<PathBuf> {
     let path = match std::env::var_os("ZAPSPACE_CAMERA_HELPER") {
         Some(path) => PathBuf::from(path),
-        None => std::env::current_exe().ok()?.parent()?.join("zapspace-camera"),
+        None => std::env::current_exe().ok()?.parent()?.join(HELPER),
     };
     path.is_file().then_some(path)
 }
