@@ -51,6 +51,9 @@ pub struct AccountProfile {
     pub push_name: Option<String>,
     /// Whether the number is a WhatsApp Business account.
     pub business: bool,
+    /// The sound a message to this number makes, by the word the window knows it by;
+    /// `None` for the window's usual one.
+    pub sound: Option<String>,
 }
 
 impl fmt::Debug for AccountProfile {

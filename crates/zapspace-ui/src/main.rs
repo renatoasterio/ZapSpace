@@ -11,6 +11,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod attach;
+mod chime;
 mod clean;
 mod desk;
 mod engine;

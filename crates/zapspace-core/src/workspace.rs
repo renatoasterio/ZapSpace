@@ -164,7 +164,7 @@ impl Workspace {
         color: Rgb,
         pair_phone: Option<String>,
     ) -> Result<AccountHandle, CoreError> {
-        let record = AccountRecord { id: AccountId::new(), label: label.trim().to_owned(), color };
+        let record = AccountRecord { id: AccountId::new(), label: label.trim().to_owned(), color, sound: None };
         lock(&self.inner.state).registry.add(record.clone())?;
 
         let (handle, actor) = match self.inner.build(&record, pair_phone) {
@@ -240,6 +240,16 @@ impl Workspace {
             profile.label = label.to_owned();
             profile.color = color;
         });
+        self.inner.emit(Event::ProfileChanged(profile));
+        Ok(())
+    }
+
+    /// Changes the sound a message to an account makes, by the window's word for it
+    /// (`None` for the usual one). It is kept with the label and the colour.
+    pub fn set_sound(&self, id: AccountId, sound: Option<&str>) -> Result<(), CoreError> {
+        let handle = self.account(id).ok_or(CoreError::NoSuchAccount)?;
+        lock(&self.inner.state).registry.set_sound(id, sound)?;
+        let profile = handle.shared.change_profile(|profile| profile.sound = sound.map(str::to_owned));
         self.inner.emit(Event::ProfileChanged(profile));
         Ok(())
     }
@@ -354,5 +364,6 @@ fn load_profile(record: &AccountRecord, archive: &Archive) -> AccountProfile {
         phone: meta("profile.phone"),
         push_name: meta("profile.push_name"),
         business: meta("profile.business").as_deref() == Some("1"),
+        sound: record.sound.clone(),
     }
 }

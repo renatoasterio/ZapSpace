@@ -217,6 +217,10 @@ pub(crate) enum Cmd {
     DeleteChat {
         chat: Jid,
     },
+    /// Leave a group, take everybody out first when the account may, and delete the chat.
+    EndGroup {
+        chat: Jid,
+    },
     /// Send a message that is kept here on to other chats.
     Forward {
         from: Jid,
@@ -541,6 +545,16 @@ impl AccountHandle {
         let _ = self.commands.send(Cmd::DeleteChat { chat: chat.clone() });
     }
 
+    /// Closes a group in one go, on WhatsApp and here: when the account is an admin of it
+    /// everybody else is taken out, so that it is over for them too; then the account
+    /// leaves it, and the chat is deleted like [`AccountHandle::delete_chat`] does.
+    /// [`Event::GroupEnded`] says how far it went; with the account away, or when the
+    /// server would not let the account out, nothing is deleted and
+    /// [`Event::GroupNotEnded`] says so.
+    pub fn end_group(&self, chat: &Jid) {
+        let _ = self.commands.send(Cmd::EndGroup { chat: chat.clone() });
+    }
+
     /// Refuses a call that is ringing ([`Event::Call`] told its id). The caller hears that
     /// it was declined; the account's other devices stop ringing.
     pub fn reject_call(&self, id: &str) {
@@ -748,6 +762,7 @@ impl Actor {
                 Some(Cmd::Cancel { chat, id }) => self.apply_status(&chat, vec![id], DeliveryStatus::Failed).await,
                 Some(Cmd::Forward { .. }) => self.refuse_forward(),
                 Some(Cmd::DeleteChat { chat }) => self.delete_chat(None, chat).await,
+                Some(Cmd::EndGroup { chat }) => self.end_group(None, chat).await,
                 Some(Cmd::Change { chat, id, .. }) => self.refuse_change(chat, id),
                 Some(Cmd::Avatar { jid }) => self.want_avatar(None, jid),
                 Some(Cmd::StatusReach) => self.status_reach(None),
@@ -802,6 +817,7 @@ impl Actor {
                     Some(Cmd::Change { chat, id, .. }) => self.refuse_change(chat, id),
                     Some(Cmd::Forward { .. }) => self.refuse_forward(),
                     Some(Cmd::DeleteChat { chat }) => self.delete_chat(None, chat).await,
+                    Some(Cmd::EndGroup { chat }) => self.end_group(None, chat).await,
                     Some(Cmd::Avatar { jid }) => self.want_avatar(None, jid),
                     Some(Cmd::StatusReach) => self.status_reach(None), Some(Cmd::FindNumber { phone }) => self.number_found(phone, Err(())),
                 Some(Cmd::GroupMembers { chat }) => self.group_members(None, chat),
@@ -947,6 +963,10 @@ impl Actor {
             }
             Cmd::DeleteChat { chat } => {
                 self.delete_chat(Some(live), chat).await;
+                None
+            }
+            Cmd::EndGroup { chat } => {
+                self.end_group(Some(live), chat).await;
                 None
             }
             Cmd::SendMedia { chat, id, media } => {
@@ -1102,6 +1122,48 @@ impl Actor {
             } else {
                 refuse(&shared, chat);
             }
+        });
+    }
+
+    /// Closes a group on WhatsApp and, once the account is out of it, deletes it here.
+    async fn end_group(&mut self, live: Option<&mut Live>, chat: Jid) {
+        let shared = self.shared.clone();
+        let refuse = |shared: &Shared, chat: Jid| shared.emit(Event::GroupNotEnded { account: shared.id, chat });
+        let Some(commands) = live.filter(|live| live.online && chat.is_group()).map(|live| live.commands.clone())
+        else {
+            refuse(&shared, chat);
+            return;
+        };
+        let target = chat.clone();
+        let result = self.blocking(move |archive| archive.page(&target, None, 1)).await;
+        let Some(page) = self.checked(result) else {
+            return;
+        };
+        let last = page.messages.first().map(|stored| zapspace_wa::LastMessage {
+            id: stored.message.id.clone(),
+            author: (!stored.message.from_me).then(|| stored.message.sender.clone()),
+            timestamp: stored.message.timestamp,
+        });
+        let (reply, answer) = oneshot::channel();
+        if commands.try_send(Command::EndGroup { chat: chat.clone(), last, reply }).is_err() {
+            refuse(&shared, chat);
+            return;
+        }
+        tokio::spawn(async move {
+            let end = answer.await.unwrap_or_default();
+            if !end.left {
+                refuse(&shared, chat);
+                return;
+            }
+            // Out of the group, nothing more arrives from it: it goes from here even when the
+            // other devices kept the chat.
+            delete_here(&shared, chat.clone()).await;
+            shared.emit(Event::GroupEnded {
+                account: shared.id,
+                chat,
+                closed: end.closed,
+                everywhere: end.deleted_everywhere,
+            });
         });
     }
 

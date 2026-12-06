@@ -20,6 +20,6 @@ pub mod whatsapp;
 
 pub use backend::{
     AccountContext, AccountSettings, Backend, Blocked, CALL_FRAME, CALL_RATE, CallAudio, CallNotice, CallPerson,
-    CallState, CallVideo, CameraUnit, Command, Committed, Event, FetchOf, GroupMember, LastMessage, PrivacyKind,
-    PrivacyRule, Profile, Reply, Session, SettingChange, StatusAudience, VideoUnit,
+    CallState, CallVideo, CameraUnit, Command, Committed, Event, FetchOf, GroupEnd, GroupMember, LastMessage,
+    PrivacyKind, PrivacyRule, Profile, Reply, Session, SettingChange, StatusAudience, VideoUnit,
 };

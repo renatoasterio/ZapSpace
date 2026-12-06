@@ -1649,6 +1649,42 @@ async fn a_chat_is_deleted_everywhere_or_nowhere() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_group_is_closed_in_one_go_or_kept() {
+    let mut h = harness().await;
+    let (account, server) = add_online(&mut h, "Empresa").await;
+    let group = Jid::new("120363000000000077@g.us");
+    let mut said = incoming(BOB, "Bob");
+    said.chat = group.clone();
+    server.deliver(vec![said]);
+    wait_for(&mut h.events, |event| matches!(event, Event::MessagesChanged { .. }).then_some(())).await;
+
+    // The server does not let the account out: nothing goes, here or there.
+    server.fail_sends(true);
+    account.end_group(&group);
+    wait_for(&mut h.events, |event| matches!(event, Event::GroupNotEnded { .. }).then_some(())).await;
+    assert!(account.archive().chat(&group).unwrap().is_some());
+    assert!(server.ended_groups().is_empty());
+
+    // An admin takes everybody out, leaves, and the chat goes from every device and from here.
+    server.fail_sends(false);
+    server.set_admin_of(&group);
+    account.end_group(&group);
+    let (closed, everywhere) = wait_for(&mut h.events, |event| match event {
+        Event::GroupEnded { closed, everywhere, .. } => Some((*closed, *everywhere)),
+        _ => None,
+    })
+    .await;
+    assert!(closed && everywhere);
+    assert!(account.archive().chat(&group).unwrap().is_none());
+    assert_eq!(server.ended_groups(), vec![(group.clone(), true)]);
+    assert_eq!(server.deleted_chats().len(), 1);
+
+    // A chat that is no group is no group to close.
+    account.end_group(&Jid::new(BOB));
+    wait_for(&mut h.events, |event| matches!(event, Event::GroupNotEnded { .. }).then_some(())).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn what_people_post_for_a_day_rings_no_bell_and_is_no_chat() {
     let mut h = harness().await;
     let (account, server) = add_online(&mut h, "Empresa").await;

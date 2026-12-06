@@ -83,6 +83,8 @@ pub enum Icon {
     Redo,
     /// A tick: chosen.
     Check,
+    /// A circle with an "i": what is known of something.
+    Info,
 }
 
 /// Draws `icon` centred on `center`, `size` points tall.
@@ -267,6 +269,11 @@ pub fn draw(painter: &Painter, center: Pos2, size: f32, icon: Icon, color: Color
             painter.circle_stroke(at(0.0, 0.0), size * 0.38, stroke);
             line(&[(0.0, -0.18), (0.0, 0.05)]);
             line(&[(0.0, 0.17), (0.0, 0.18)]);
+        }
+        Icon::Info => {
+            painter.circle_stroke(at(0.0, 0.0), size * 0.38, stroke);
+            line(&[(0.0, -0.04), (0.0, 0.18)]);
+            painter.circle_filled(at(0.0, -0.17), stroke.width * 0.75, color);
         }
         Icon::Photo => {
             line(&[(-0.38, -0.28), (0.38, -0.28), (0.38, 0.28), (-0.38, 0.28), (-0.38, -0.28)]);

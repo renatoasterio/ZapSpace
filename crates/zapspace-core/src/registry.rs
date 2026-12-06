@@ -19,6 +19,10 @@ pub struct AccountRecord {
     pub id: AccountId,
     pub label: String,
     pub color: Rgb,
+    /// The sound a message to this number makes, by the window's word for it; `None` for
+    /// the usual one. Lists written before there was a choice have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sound: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -83,6 +87,16 @@ impl Registry {
         Ok(true)
     }
 
+    /// Changes the sound a message to an account makes. `false` when there is no such account.
+    pub fn set_sound(&mut self, id: AccountId, sound: Option<&str>) -> Result<bool, CoreError> {
+        let Some(record) = self.accounts.iter_mut().find(|record| record.id == id) else {
+            return Ok(false);
+        };
+        record.sound = sound.map(str::to_owned);
+        self.save()?;
+        Ok(true)
+    }
+
     /// Writes a temporary file, flushes it, and renames it over the real one,
     /// so a crash leaves either the old list or the new one, never half.
     fn save(&self) -> Result<(), CoreError> {
@@ -119,7 +133,7 @@ mod tests {
     use super::*;
 
     fn record(n: u128, label: &str) -> AccountRecord {
-        AccountRecord { id: AccountId::from_u128(n), label: label.into(), color: Rgb(1, 2, 3) }
+        AccountRecord { id: AccountId::from_u128(n), label: label.into(), color: Rgb(1, 2, 3), sound: None }
     }
 
     #[test]
@@ -146,6 +160,24 @@ mod tests {
         assert_eq!(labels, ["Cliente X", "Pessoal"]);
         assert_eq!(reloaded.accounts()[0].color, Rgb(9, 9, 9));
         assert!(!dir.path().join("accounts.json.tmp").exists());
+    }
+
+    #[test]
+    fn the_sound_is_kept_and_an_older_list_has_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("accounts.json");
+        // With no sound chosen the list is written as it was before there was a choice,
+        // and such a list reads back with none.
+        let id = AccountId::from_u128(7);
+        let mut registry = Registry::load(&path).unwrap();
+        registry.add(record(7, "Empresa")).unwrap();
+        assert!(!fs::read_to_string(&path).unwrap().contains("sound"));
+        assert_eq!(Registry::load(&path).unwrap().accounts()[0].sound, None);
+        assert!(registry.set_sound(id, Some("sino")).unwrap());
+        assert_eq!(Registry::load(&path).unwrap().accounts()[0].sound.as_deref(), Some("sino"));
+        assert!(registry.set_sound(id, None).unwrap());
+        assert!(!fs::read_to_string(&path).unwrap().contains("sound"), "the usual sound is not written");
+        assert!(!registry.set_sound(AccountId::from_u128(8), Some("sino")).unwrap());
     }
 
     #[test]
