@@ -116,9 +116,10 @@ pub fn show(ui: &mut Ui, model: &mut Model, request: &mut Request) -> Option<Act
 /// colour of the account the status came to. Before them, the button that publishes one.
 /// Returns the account the user wants to publish a status of, and what of.
 fn stories(ui: &mut Ui, model: &mut Model, palette: &Palette) -> Option<(AccountId, Made)> {
-    let shown: Vec<usize> =
-        (0..model.stories.len()).filter(|index| model.story_in_scope(&model.stories[*index])).collect();
-    if model.tabs.is_empty() || !model.search.is_empty() {
+    let shown: Vec<usize> = (0..model.stories.len()).filter(|index| model.story_listed(*index)).collect();
+    // A search brings back the statuses of whoever it names, and nothing else of the row.
+    let searching = !model.search.trim().is_empty();
+    if model.tabs.is_empty() || (searching && shown.is_empty()) {
         return None;
     }
     let mut post = None;
@@ -128,7 +129,9 @@ fn stories(ui: &mut Ui, model: &mut Model, palette: &Palette) -> Option<(Account
     egui::ScrollArea::horizontal().id_salt("stories").auto_shrink([false, false]).show(&mut strip, |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
-            post = post_button(ui, model, palette);
+            if !searching {
+                post = post_button(ui, model, palette);
+            }
             for index in shown {
                 let story = &model.stories[index];
                 let Some(tab) = model.tabs.iter().find(|tab| tab.handle.id() == story.account) else {
@@ -144,7 +147,12 @@ fn stories(ui: &mut Ui, model: &mut Model, palette: &Palette) -> Option<(Account
                     painter.rect_filled(rect, 12.0, palette.hover);
                 }
                 let center = pos2(rect.center().x, rect.top() + 30.0);
-                painter.circle_stroke(center, 25.0, egui::Stroke::new(2.2, account_color(tab.profile.color)));
+                let ring = if story.items[0].message.from_me || model.story_fresh(story) {
+                    egui::Stroke::new(2.2, account_color(tab.profile.color))
+                } else {
+                    egui::Stroke::new(1.2, palette.weak)
+                };
+                painter.circle_stroke(center, 25.0, ring);
                 match model.faces.borrow_mut().get(ui.ctx(), &tab.handle, &story.sender) {
                     Some(texture) => paint::face(painter, center, 21.0, texture),
                     None => paint::avatar(painter, center, 21.0, story.tint, &story.initials),

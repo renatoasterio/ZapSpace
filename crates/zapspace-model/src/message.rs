@@ -183,9 +183,40 @@ impl fmt::Debug for Message {
     }
 }
 
+/// The text a contact card is kept as: the name, and under it "+" and the digits of the
+/// phone number.
+pub fn card_text(name: &str, phone: &str) -> String {
+    let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    let digits: String = phone.chars().filter(char::is_ascii_digit).collect();
+    if digits.is_empty() { name } else { format!("{name}\n+{digits}") }
+}
+
+/// The name and the digits of the phone number of a contact card kept as [`card_text`]
+/// writes it. A card that came without a number has only the name.
+pub fn card_parts(text: &str) -> (&str, Option<&str>) {
+    match text.rsplit_once('\n') {
+        Some((name, phone))
+            if phone.len() > 1 && phone.starts_with('+') && phone[1..].bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            (name.trim(), Some(&phone[1..]))
+        }
+        _ => (text.trim(), None),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_contact_card_is_kept_as_a_name_over_a_number() {
+        let kept = card_text("  Maria   Souza ", "+55 (11) 98888-7777");
+        assert_eq!(kept, "Maria Souza\n+5511988887777");
+        assert_eq!(card_parts(&kept), ("Maria Souza", Some("5511988887777")));
+        assert_eq!(card_parts("Maria"), ("Maria", None));
+        assert_eq!(card_parts("Maria\nSouza"), ("Maria\nSouza", None));
+        assert_eq!(card_text("Maria", ""), "Maria");
+    }
 
     #[test]
     fn codes_round_trip() {

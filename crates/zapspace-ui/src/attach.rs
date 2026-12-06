@@ -196,6 +196,8 @@ pub struct Sheet {
     pub current: usize,
     /// The item whose editor is open.
     pub editing: Option<u64>,
+    /// The people chosen from the list while a caption was written, in a group.
+    pub pointed: Vec<crate::state::Person>,
 }
 
 impl Sheet {
@@ -291,6 +293,7 @@ impl Attach {
                 items: Vec::new(),
                 current: 0,
                 editing: None,
+                pointed: Vec::new(),
             });
             sheet.current = sheet.items.len();
             sheet.items.extend(items);
@@ -385,14 +388,16 @@ impl Attach {
             return Err("Não há nada para enviar.".to_owned());
         };
         let target = sheet.target;
+        let pointed = sheet.pointed;
         let mut jobs = Vec::new();
         for mut item in sheet.items {
             if !item.is_ready() {
                 item.cancel.cancel();
                 continue;
             }
-            let caption =
-                Some(item.caption.trim().to_owned()).filter(|text| !text.is_empty() && item.can_have_caption());
+            let caption = Some(item.caption.trim().to_owned())
+                .filter(|text| !text.is_empty() && item.can_have_caption())
+                .map(|text| crate::state::point_by_address(text, pointed.clone()));
             let editor = item.editor.take().filter(|editor| editor.is_edited());
             let what = if item.is_sticker() {
                 let picture = match (item.source, editor) {
@@ -832,12 +837,12 @@ fn open_for_viewer(path: &Path) -> Option<Arc<ColorImage>> {
 }
 
 /// The longest voice note rewrapped for playing: far more than WhatsApp lets one be.
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 const PLAYABLE_LIMIT: u64 = 64 * 1024 * 1024;
 
-/// The file the player is given for the sound at `path`: on Windows the file itself, since
+/// The file the player is given for the sound at `path`: off the Mac the file itself, since
 /// [`crate::speaker`] decodes voice notes there.
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 fn playable_sound(path: &Path) -> Option<PathBuf> {
     path.is_file().then(|| path.to_owned())
 }
@@ -845,7 +850,7 @@ fn playable_sound(path: &Path) -> Option<PathBuf> {
 /// The file the system's player is given for the sound at `path`. A voice note travels as Opus in
 /// an Ogg file, which the system does not play: it is rewrapped, beside the original, in the
 /// account's private viewing folder. Anything else is played as it is.
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 fn playable_sound(path: &Path) -> Option<PathBuf> {
     use std::io::{Read as _, Write as _};
 
@@ -1117,6 +1122,15 @@ fn dispatch_job(dispatch: Dispatch) -> Result<(), String> {
 }
 
 /// What a failure of the media crate says, for the user.
+/// The system the program runs on, as a phrase begins with it ("no Windows ...").
+pub const HERE: &str = if cfg!(windows) {
+    "no Windows"
+} else if cfg!(target_os = "macos") {
+    "no macOS"
+} else {
+    "no Linux"
+};
+
 pub fn media_error_text(error: &MediaError) -> String {
     match error {
         MediaError::Io(_) => "não consegui ler o arquivo".to_owned(),
@@ -1135,13 +1149,13 @@ pub fn media_error_text(error: &MediaError) -> String {
             "uma nota de voz pode ter até 15 minutos".to_owned()
         }
         MediaError::Unsupported(what) if what.contains("cut into parts") => {
-            "no Windows não dá para dividir um vídeo longo; envie como documento".to_owned()
+            format!("{HERE} não dá para dividir um vídeo longo; envie como documento")
         }
-        MediaError::Unsupported(what) if what.contains("on Windows") && what.contains("video") => {
-            "no Windows só vídeos MP4 (H.264) vão como vídeo; envie como documento".to_owned()
+        MediaError::Unsupported(what) if what.contains("off the Mac") && what.contains("video") => {
+            format!("{HERE} só vídeos MP4 (H.264) vão como vídeo; envie como documento")
         }
-        MediaError::Unsupported(what) if what.contains("on Windows") => {
-            "no Windows este arquivo só pode ir como documento".to_owned()
+        MediaError::Unsupported(what) if what.contains("off the Mac") => {
+            format!("{HERE} este arquivo só pode ir como documento")
         }
         MediaError::Unsupported(_) => "este tipo de arquivo não pode ser enviado assim".to_owned(),
         MediaError::Picture(_) => "não consegui abrir a imagem".to_owned(),
@@ -1430,7 +1444,8 @@ mod tests {
         opened(&mut attach, staged.tasks);
         {
             let sheet = attach.sheet.as_mut().unwrap();
-            sheet.items[0].caption = "  olha só  ".into();
+            sheet.items[0].caption = "  olha só @Ana Paula  ".into();
+            sheet.pointed = vec![crate::state::Person { name: "Ana Paula".into(), digits: "5511999990001".into() }];
             sheet.items[0].as_document = true;
             sheet.items[1].caption = "contrato".into();
             sheet.items[2].caption = "isto some: áudio não tem legenda".into();
@@ -1442,7 +1457,7 @@ mod tests {
         assert_eq!(names, ["foto.png", "a.pdf", "b.m4a"]);
         assert_eq!(
             jobs.iter().map(|job| job.caption.as_deref()).collect::<Vec<_>>(),
-            [Some("olha só"), Some("contrato"), None]
+            [Some("olha só @5511999990001"), Some("contrato"), None]
         );
         assert!(matches!(&jobs[0].what, Work::File { intent: Intent::Document, .. }), "the photo went as a document");
         assert!(matches!(&jobs[1].what, Work::File { intent: Intent::Auto, .. }));
@@ -1668,16 +1683,16 @@ mod tests {
             "a gravação ficou curta demais"
         );
         assert_eq!(
-            media_error_text(&MediaError::Unsupported("on Windows a long video cannot be cut into parts")),
-            "no Windows não dá para dividir um vídeo longo; envie como documento"
+            media_error_text(&MediaError::Unsupported("off the Mac a long video cannot be cut into parts")),
+            format!("{HERE} não dá para dividir um vídeo longo; envie como documento")
         );
         assert_eq!(
-            media_error_text(&MediaError::Unsupported("on Windows only H.264 videos can be sent as video")),
-            "no Windows só vídeos MP4 (H.264) vão como vídeo; envie como documento"
+            media_error_text(&MediaError::Unsupported("off the Mac only H.264 videos can be sent as video")),
+            format!("{HERE} só vídeos MP4 (H.264) vão como vídeo; envie como documento")
         );
         assert_eq!(
-            media_error_text(&MediaError::Unsupported("on Windows this kind of audio can only go as a document")),
-            "no Windows este arquivo só pode ir como documento"
+            media_error_text(&MediaError::Unsupported("off the Mac this kind of audio can only go as a document")),
+            format!("{HERE} este arquivo só pode ir como documento")
         );
     }
 

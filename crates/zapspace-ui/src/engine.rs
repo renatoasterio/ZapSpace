@@ -174,7 +174,7 @@ async fn pump(workspace: Workspace, to_window: Sender<Msg>, wake: Wake) {
     }
 }
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 async fn open_real(data: Option<PathBuf>) -> Result<Workspace, Box<dyn Error>> {
     use zapspace_core::{SystemKeys, default_data_dir};
     use zapspace_wa::whatsapp::WhatsAppBackend;
@@ -185,9 +185,9 @@ async fn open_real(data: Option<PathBuf>) -> Result<Workspace, Box<dyn Error>> {
     Ok(workspace)
 }
 
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
 async fn open_real(_data: Option<PathBuf>) -> Result<Workspace, Box<dyn Error>> {
-    Err("o armazenamento de chaves do sistema só existe para macOS e Windows por enquanto".into())
+    Err("o armazenamento de chaves do sistema só existe para macOS, Windows e Linux por enquanto".into())
 }
 
 // ---------------------------------------------------------------------------
@@ -690,7 +690,11 @@ async fn open_demo(
         server.queue_history(group_history(&group, &members, history, 3));
         let in_group = members
             .iter()
-            .map(|(jid, _)| zapspace_wa::GroupMember { phone: Some(jid.user().to_owned()), jid: jid.clone() })
+            .map(|(jid, _)| zapspace_wa::GroupMember {
+                phone: Some(jid.user().to_owned()),
+                jid: jid.clone(),
+                hushed: false,
+            })
             .collect();
         server.set_group_members(&group, in_group);
         // Some have a picture and some do not, as in life.

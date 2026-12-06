@@ -187,6 +187,8 @@ pub(crate) enum Cmd {
         id: MessageId,
         text: String,
         quote: Option<Quote>,
+        /// The text is a contact card (see `zapspace_model::card_text`).
+        card: bool,
     },
     SendMedia {
         chat: Jid,
@@ -337,8 +339,27 @@ impl AccountHandle {
     /// network is involved, and it is sent when the account is online.
     pub fn send_text(&self, chat: &Jid, text: impl Into<String>) -> MessageId {
         let id = MessageId::generate();
-        let _ =
-            self.commands.send(Cmd::SendText { chat: chat.clone(), id: id.clone(), text: text.into(), quote: None });
+        let _ = self.commands.send(Cmd::SendText {
+            chat: chat.clone(),
+            id: id.clone(),
+            text: text.into(),
+            quote: None,
+            card: false,
+        });
+        id
+    }
+
+    /// Queues somebody's contact card for sending: a name and a phone number (digits,
+    /// with the country code). It waits in the outbox as a text does.
+    pub fn send_contact(&self, chat: &Jid, name: &str, phone: &str) -> MessageId {
+        let id = MessageId::generate();
+        let _ = self.commands.send(Cmd::SendText {
+            chat: chat.clone(),
+            id: id.clone(),
+            text: zapspace_model::card_text(name, phone),
+            quote: None,
+            card: true,
+        });
         id
     }
 
@@ -351,6 +372,7 @@ impl AccountHandle {
             id: id.clone(),
             text: text.into(),
             quote: Some(quote),
+            card: false,
         });
         id
     }
@@ -408,6 +430,7 @@ impl AccountHandle {
             id: id.clone(),
             text: text.into(),
             quote: None,
+            card: false,
         });
         id
     }
@@ -747,8 +770,8 @@ impl Actor {
                     let _ = done.send(());
                     return true;
                 }
-                Some(Cmd::SendText { chat, id, text, quote }) => {
-                    self.store_pending(chat, id, text, quote).await;
+                Some(Cmd::SendText { chat, id, text, quote, card }) => {
+                    self.store_pending(chat, id, text, quote, card).await;
                 }
                 Some(Cmd::SendMedia { chat, id, media }) => {
                     self.store_pending_media(chat, id, media).await;
@@ -799,8 +822,8 @@ impl Actor {
                         let _ = done.send(());
                         return Waited::Exit;
                     }
-                    Some(Cmd::SendText { chat, id, text, quote }) => {
-                        self.store_pending(chat, id, text, quote).await;
+                    Some(Cmd::SendText { chat, id, text, quote, card }) => {
+                        self.store_pending(chat, id, text, quote, card).await;
                     }
                     Some(Cmd::SendMedia { chat, id, media }) => {
                         self.store_pending_media(chat, id, media).await;
@@ -951,9 +974,9 @@ impl Actor {
 
     async fn on_command(&mut self, live: &mut Live, command: Cmd) -> Option<Ending> {
         match command {
-            Cmd::SendText { chat, id, text, quote } => {
-                if self.store_pending(chat.clone(), id.clone(), text.clone(), quote.clone()).await {
-                    self.dispatch(live, chat, id, text, quote).await;
+            Cmd::SendText { chat, id, text, quote, card } => {
+                if self.store_pending(chat.clone(), id.clone(), text.clone(), quote.clone(), card).await {
+                    self.dispatch(live, chat, id, text, quote, card).await;
                 }
                 None
             }
@@ -1242,7 +1265,14 @@ impl Actor {
 
     /// Stores a text as pending. It is the outbox: if it cannot be sent now it
     /// is sent when the account is next online.
-    async fn store_pending(&mut self, chat: Jid, id: MessageId, text: String, quote: Option<Quote>) -> bool {
+    async fn store_pending(
+        &mut self,
+        chat: Jid,
+        id: MessageId,
+        text: String,
+        quote: Option<Quote>,
+        card: bool,
+    ) -> bool {
         let sender = match self.shared.profile().phone {
             Some(phone) => Jid::new(format!("{phone}@s.whatsapp.net")),
             None => chat.clone(),
@@ -1254,7 +1284,7 @@ impl Actor {
             sender_name: None,
             from_me: true,
             timestamp: Timestamp::now(),
-            kind: MessageKind::Text,
+            kind: if card { MessageKind::Contact } else { MessageKind::Text },
             text: Some(text),
             status: DeliveryStatus::Pending,
             edited: false,
@@ -1272,11 +1302,34 @@ impl Actor {
     }
 
     /// Hands a stored text to the backend if the account is online.
-    async fn dispatch(&mut self, live: &mut Live, chat: Jid, id: MessageId, text: String, quote: Option<Quote>) {
+    async fn dispatch(
+        &mut self,
+        live: &mut Live,
+        chat: Jid,
+        id: MessageId,
+        text: String,
+        quote: Option<Quote>,
+        card: bool,
+    ) {
         if !live.online || live.in_flight.contains(&id) {
             return;
         }
         live.in_flight.insert(id.clone());
+        if card {
+            let (name, phone) = zapspace_model::card_parts(&text);
+            let command = Command::SendContact {
+                chat,
+                id: id.clone(),
+                name: name.to_owned(),
+                phone: phone.unwrap_or_default().to_owned(),
+            };
+            let sent =
+                timeout(self.timing.stop_grace, live.commands.send(command)).await.is_ok_and(|result| result.is_ok());
+            if !sent {
+                live.in_flight.remove(&id);
+            }
+            return;
+        }
         if chat.is_status() {
             // As with a photo: who it is for is worked out on the side.
             let card = self.shared.status_cards.lock().unwrap_or_else(PoisonError::into_inner).get(&id).cloned();
@@ -1449,7 +1502,7 @@ impl Actor {
                 continue;
             }
             match job {
-                Pending::Text(text) => self.dispatch(live, text.chat, text.id, text.text, text.quote).await,
+                Pending::Text(text) => self.dispatch(live, text.chat, text.id, text.text, text.quote, text.card).await,
                 Pending::Media(media) => self.dispatch_media(live, media.chat, media.id, media.media).await,
             }
         }
@@ -1508,7 +1561,15 @@ impl Actor {
             }
             WaEvent::Contacts(contacts) => self.on_contacts(contacts).await,
             WaEvent::AvatarChanged(jid) => self.on_avatar_changed(jid).await,
-            WaEvent::Receipt { chat, ids, status } => self.apply_status(&chat, ids, status).await,
+            WaEvent::Receipt { chat, ids, status, by, at } => {
+                if let Some(by) = by {
+                    let (target, noted) = (chat.clone(), ids.clone());
+                    let result =
+                        self.blocking(move |archive| archive.note_receipts(&target, &noted, &by, status, at)).await;
+                    self.checked(result);
+                }
+                self.apply_status(&chat, ids, status).await
+            }
             WaEvent::Changes { changes, committed } => self.on_changes(changes, committed).await,
             WaEvent::ChangeRefused { chat, id } => self.refuse_change(chat, id),
             WaEvent::Accepted { chat, id, raw, .. } => {

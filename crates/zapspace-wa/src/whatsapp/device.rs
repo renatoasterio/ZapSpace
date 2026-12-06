@@ -172,7 +172,8 @@ mod tests {
             "a wrong key is reported at once, not after the pool gives up"
         );
         // And a failed attempt does not damage it.
-        assert!(open(&path, &key(1)).await.is_ok());
+        let reopened = open(&path, &key(1)).await;
+        assert!(reopened.is_ok(), "{}", reopened.err().map(|error| error.to_string()).unwrap_or_default());
     }
 
     #[tokio::test]

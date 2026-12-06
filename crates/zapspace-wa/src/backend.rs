@@ -157,6 +157,9 @@ pub struct GroupMember {
     pub jid: Jid,
     /// Their phone number, digits only, when the group tells it.
     pub phone: Option<String>,
+    /// Set on this account's own entry when the group lets only who runs it write, and
+    /// this account does not run it.
+    pub hushed: bool,
 }
 
 /// The message a text answers, as it goes out with the answer.
@@ -180,6 +183,14 @@ pub enum Command {
         text: String,
         /// The message it answers.
         reply: Option<Reply>,
+    },
+    /// Send somebody's contact card: a name and a phone number (digits, with the
+    /// country code).
+    SendContact {
+        chat: Jid,
+        id: MessageId,
+        name: String,
+        phone: String,
     },
     /// Upload a prepared attachment and send it under an id the caller already
     /// chose. The backend only reads the file; deleting it is the engine's job,
@@ -527,7 +538,8 @@ pub enum Event {
     /// The account itself is not in the list.
     CallPeople { id: String, people: Vec<CallPerson> },
     /// Delivery or read receipts for messages we sent.
-    Receipt { chat: Jid, ids: Vec<MessageId>, status: DeliveryStatus },
+    /// `by` is whose device or eyes they reached, when that is told, and `at` when.
+    Receipt { chat: Jid, ids: Vec<MessageId>, status: DeliveryStatus, by: Option<Jid>, at: Timestamp },
     /// The server accepted an outgoing message. `raw` is the backend's own
     /// record of what it sent, when that is worth keeping (for an attachment,
     /// the keys to download it again): it is stored as [`Message::raw`] is.

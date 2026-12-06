@@ -42,7 +42,9 @@ pub use event::{Event, Focus, Problem};
 pub use keys::CredentialManagerKeys;
 #[cfg(target_os = "macos")]
 pub use keys::KeychainKeys;
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(target_os = "linux")]
+pub use keys::SecretServiceKeys;
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 pub use keys::SystemKeys;
 pub use keys::{KeyError, KeyProvider, Purpose, StaticKeys, derive as derive_key};
 pub use registry::AccountRecord;

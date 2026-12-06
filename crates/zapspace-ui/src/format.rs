@@ -288,9 +288,28 @@ pub fn pointing_word(text: &str, cursor: usize) -> Option<(usize, &str)> {
     (starts && fits).then_some((at, word))
 }
 
+/// The name on a contact card, from the text it is kept as, also after the list has put
+/// its lines in one: the number is the last word, "+" and digits.
+pub fn card_name(text: &str) -> &str {
+    let text = text.trim();
+    match text.rsplit_once(char::is_whitespace) {
+        Some((name, phone))
+            if phone.len() > 1 && phone.starts_with('+') && phone[1..].bytes().all(|byte| byte.is_ascii_digit()) =>
+        {
+            name.trim()
+        }
+        _ => text,
+    }
+}
+
 /// The one line under a chat's name: "Você: …" for what the user wrote last.
 pub fn chat_preview(chat: &Chat) -> String {
-    let body = match (chat.last_kind, chat.last_text.as_deref().map(str::trim).filter(|text| !text.is_empty())) {
+    let last = chat.last_text.as_deref().map(|text| match chat.last_kind {
+        // Of a contact card, the name: the number is under it.
+        MessageKind::Contact => card_name(text),
+        _ => text,
+    });
+    let body = match (chat.last_kind, last.map(str::trim).filter(|text| !text.is_empty())) {
         (MessageKind::Text, Some(text)) => text.to_owned(),
         (MessageKind::Text | MessageKind::System, None) => String::new(),
         (kind, Some(text)) => format!("{}: {text}", kind_label(kind)),

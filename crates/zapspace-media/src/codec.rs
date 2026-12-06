@@ -1,4 +1,4 @@
-//! Opus with libopus itself, for a system with no `afconvert` (Windows).
+//! Opus with libopus itself, for a system with no `afconvert` (Windows, Linux).
 //!
 //! It is the libopus that voice calls already build (through the `opus` crate, the
 //! same version whatsapp-rust uses), so nothing new is compiled. On the Mac voice

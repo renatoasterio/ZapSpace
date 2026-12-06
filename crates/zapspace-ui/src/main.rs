@@ -30,6 +30,8 @@ mod talk;
 mod theme;
 mod thread;
 mod view;
+#[cfg(unix)]
+mod xdg;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -217,7 +219,7 @@ fn parse_args() -> Result<Option<Args>, String> {
 
 /// Logs go to stderr and, when the window runs on real accounts, to a file as well
 /// (`~/Library/Logs/ZapSpace/zapspace.log` on macOS, `%LOCALAPPDATA%\ZapSpace\Logs\zapspace.log`
-/// on Windows): started from the Finder or the Start menu there is no stderr to
+/// on Windows, `~/.local/state/zapspace/zapspace.log` on Linux): started from the Finder or the Start menu there is no stderr to
 /// read, and "it gave an error" has to be answerable. Our own crates log warnings and
 /// everything else too, so a dependency does not get to print identifiers unless the user
 /// asks for `--verbose`. No log line carries what a message says.
@@ -245,8 +247,16 @@ fn init_logging(verbose: bool, to_file: bool) {
 fn log_file() -> Option<std::fs::File> {
     let folder = if cfg!(windows) {
         PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("ZapSpace").join("Logs")
-    } else {
+    } else if cfg!(target_os = "macos") {
         PathBuf::from(std::env::var_os("HOME")?).join("Library/Logs/ZapSpace")
+    } else {
+        // `$XDG_STATE_HOME`, where logs belong, when it is set to a real path.
+        let state = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).filter(|path| path.is_absolute());
+        let state = match state {
+            Some(state) => state,
+            None => PathBuf::from(std::env::var_os("HOME")?).join(".local/state"),
+        };
+        state.join("zapspace")
     };
     std::fs::create_dir_all(&folder).ok()?;
     let path = folder.join("zapspace.log");
@@ -288,17 +298,38 @@ fn only_copy(data: &std::path::Path) -> Result<Option<std::fs::File>, ()> {
     }
 }
 
+/// Linux starts as many copies as it is asked to, as Windows does. The first copy holds a
+/// lock on a file in the data folder for as long as it runs (the system lets it go when
+/// the copy ends, however it ends): a second one cannot take it, and leaves.
+#[cfg(target_os = "linux")]
+fn only_copy(data: &std::path::Path) -> Result<Option<std::fs::File>, ()> {
+    if std::fs::create_dir_all(data).is_err() {
+        return Ok(None);
+    }
+    let Ok(file) =
+        std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(data.join("zapspace.lock"))
+    else {
+        return Ok(None);
+    };
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Err(()),
+        Err(std::fs::TryLockError::Error(_)) => Ok(None),
+    }
+}
+
 /// No icon is set on the Mac: the Dock shows the one of the app bundle. The one eframe
 /// sets otherwise is its own, and it costs some 7 MiB (decoded, drawn at 1024 pixels and
 /// colour matched), for as long as the app runs.
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 fn window_icon() -> egui::IconData {
     egui::IconData::default()
 }
 
 /// Windows takes the taskbar button's and the title bar's icon from the window: a small
-/// one, already decoded (64 by 64, red-green-blue-alpha), weighs 16 KiB.
-#[cfg(windows)]
+/// one, already decoded (64 by 64, red-green-blue-alpha), weighs 16 KiB. So does Linux
+/// under X11; under Wayland the desktop takes it from the `.desktop` file instead.
+#[cfg(not(target_os = "macos"))]
 fn window_icon() -> egui::IconData {
     egui::IconData { rgba: include_bytes!("../assets/icon-64.rgba").to_vec(), width: 64, height: 64 }
 }
@@ -318,7 +349,7 @@ fn main() -> ExitCode {
     init_logging(args.verbose, !args.demo);
 
     // Real accounts are opened by one copy at a time (see `only_copy`).
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     let _only = if args.demo {
         None
     } else {
@@ -366,6 +397,9 @@ fn main() -> ExitCode {
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("ZapSpace")
+        // On Linux, the name the desktop matches with `zapspace.desktop` (its icon, its
+        // place in the dock); elsewhere it is not used.
+        .with_app_id("zapspace")
         .with_icon(window_icon())
         .with_inner_size(args.size.unwrap_or([1180.0, 760.0]))
         .with_min_inner_size([760.0, 480.0]);
