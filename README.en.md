@@ -138,7 +138,7 @@ To report a security problem, see [SECURITY.md](SECURITY.md).
 
 The author uses the app with real accounts every day, but not everything has been through that test:
 
-- **Voice calls** work with a real account. **Video** calls connect with a real account; the fix for the rotation of the received picture and sending at 30 frames per second have not been checked on a real call yet. **Group calls** were tested only against the simulation, never with a real account. There is no echo cancellation (use headphones).
+- **Voice calls** work with a real account. **Video** calls connect with a real account; the fix for the rotation of the received picture and sending at 30 frames per second have not been checked on a real call yet. **Group calls** were tested only against the simulation, never with a real account. The microphone's sound goes through echo cancellation, noise suppression and level control (WebRTC's voice processing, in Rust); how well it works on a real call over loudspeakers still has to be checked.
 - **Quoted replies**, **replying to a status** and **clicking a notification** were tested only against the simulation. A quoted reply is text only: an attachment still goes out without the quote. Liking a status sends a 💚 reply in the chat with that person, not WhatsApp's own like, which the library does not offer yet.
 - The **account settings** (privacy, blocked contacts, name and about) were tested only against the simulation. Deleting a chat on WhatsApp works with a real account.
 - **Intel Macs** and older macOS versions are untested.

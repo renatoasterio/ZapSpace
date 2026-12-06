@@ -140,7 +140,7 @@ Para avisar de uma falha de segurança, veja [SECURITY.md](SECURITY.md).
 
 O autor usa o aplicativo com contas reais no dia a dia, mas nem tudo passou por esse teste:
 
-- **Ligações de voz** funcionam com conta real. As de **vídeo** conectam com conta real; a correção do giro da imagem recebida e o envio a 30 quadros por segundo ainda não foram conferidos numa ligação de verdade. As **ligações em grupo** foram testadas só contra o simulado, nunca com conta real. Não há cancelamento de eco (use fone de ouvido).
+- **Ligações de voz** funcionam com conta real. As de **vídeo** conectam com conta real; a correção do giro da imagem recebida e o envio a 30 quadros por segundo ainda não foram conferidos numa ligação de verdade. As **ligações em grupo** foram testadas só contra o simulado, nunca com conta real. O som do microfone passa por cancelamento de eco, redução de ruído e controle de volume (o processamento de voz do WebRTC, em Rust); a eficácia numa ligação real com caixas de som ainda precisa ser conferida.
 - **Responder citando**, **responder a um status** e o **clique na notificação** foram testados só contra o simulado. A resposta citada vale para texto: um anexo ainda sai sem a citação. A curtida num status é uma resposta com 💚 na conversa da pessoa, não a curtida própria do WhatsApp, que a biblioteca ainda não oferece.
 - As **configurações da conta** (privacidade, bloqueados, nome e recado) foram testadas só contra o simulado. Apagar conversa no WhatsApp funciona com conta real.
 - **Macs Intel** e versões antigas do macOS não foram testados.
