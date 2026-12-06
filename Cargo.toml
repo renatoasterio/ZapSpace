@@ -91,6 +91,11 @@ opus = "0.4"
 cpal = "0.16"
 # The channels a call's sound goes through: the same ones whatsapp-rust takes.
 async-channel = "2"
+# What a call's microphone hears is cleaned before it goes: the echo of the speakers taken
+# out, the noise lowered, the level evened and limited. WebRTC's audio processing (AEC3,
+# noise suppression, AGC2), ported to Rust: nothing to compile but Rust, the same on the Mac
+# and on Windows.
+sonora = "0.3"
 
 # The picture editor draws with these, on the CPU, offline: strokes and shapes
 # (tiny-skia) and the outlines of the letters (ab_glyph).

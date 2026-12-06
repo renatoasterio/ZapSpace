@@ -28,6 +28,7 @@ fontique.workspace = true
 jiff.workspace = true
 cpal.workspace = true
 async-channel.workspace = true
+sonora.workspace = true
 
 # The Dock count and the menu bar item. The same AppKit bindings eframe already builds;
 # only safe functions of them are called.

@@ -5,8 +5,10 @@
 //! devices speak whatever they like, so both ways go through a small change of rate: good
 //! enough for a voice, and nothing to compile but a few lines.
 //!
-//! Nothing here cancels echo. With loudspeakers the other side hears itself back; with
-//! headphones it does not.
+//! What the microphone hears is cleaned before it goes ([`crate::clean`]): the echo of
+//! what the speakers play is taken out, so that the other side does not hear itself back,
+//! and a loud voice is bent under the top of the scale instead of cut. What the speakers
+//! play is faded in and out where the other side's sound breaks, instead of jumping.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,11 +17,18 @@ use async_channel::{Receiver, Sender};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use zapspace_wa::{CALL_FRAME, CALL_RATE, CallAudio};
 
+use crate::clean::{BLOCK, Block, Cleaner, Played};
+
 /// Frames of the microphone that may wait for the call to take them.
 const MIC_WAITING: usize = 4;
 /// Frames of the other side that may wait to be played. More than this is sound that is
 /// already late: the oldest go.
 const SPEAKER_WAITING: usize = 3;
+/// Samples of the call over which the other side's sound comes back in after a break: 3 ms.
+const FADE_IN: u32 = 48;
+/// How much of the last sample stays, sample after sample, while nothing comes: it falls
+/// to nothing in some 20 ms instead of at once.
+const FADE_OUT: f32 = 0.97;
 
 /// Why the sound of a call could not be opened.
 #[derive(Debug, PartialEq, Eq)]
@@ -76,19 +85,26 @@ impl Thinner {
     }
 }
 
-/// The microphone's side: channels averaged, the rate changed, frames filled and handed over.
+/// The microphone's side: channels averaged, the rate changed, blocks cleaned, frames
+/// filled and handed over.
 struct Framer {
     channels: usize,
     thinner: Thinner,
+    cleaner: Cleaner,
+    block: Block,
+    filled: usize,
     frame: Vec<i16>,
     out: Sender<Vec<i16>>,
 }
 
 impl Framer {
-    fn new(channels: u16, rate: u32, out: Sender<Vec<i16>>) -> Self {
+    fn new(channels: u16, rate: u32, cleaner: Cleaner, out: Sender<Vec<i16>>) -> Self {
         Self {
             channels: usize::from(channels.max(1)),
             thinner: Thinner::new(rate),
+            cleaner,
+            block: [0.0; BLOCK],
+            filled: 0,
             frame: Vec::with_capacity(CALL_FRAME),
             out,
         }
@@ -97,7 +113,8 @@ impl Framer {
     /// `samples` go from -1 to 1, the channels one after the other; a callback always
     /// brings whole frames.
     fn feed(&mut self, samples: impl Iterator<Item = f32>) {
-        let (frame, out) = (&mut self.frame, &self.out);
+        let (block, filled) = (&mut self.block, &mut self.filled);
+        let (cleaner, frame, out) = (&mut self.cleaner, &mut self.frame, &self.out);
         let mut mixed = 0.0;
         for (index, sample) in samples.enumerate() {
             mixed += sample;
@@ -107,7 +124,14 @@ impl Framer {
             let mono = mixed / self.channels as f32;
             mixed = 0.0;
             self.thinner.feed(mono, |value| {
-                frame.push((value.clamp(-1.0, 1.0) * 32_767.0) as i16);
+                block[*filled] = value;
+                *filled += 1;
+                if *filled < BLOCK {
+                    return;
+                }
+                *filled = 0;
+                cleaner.clean(block);
+                frame.extend(block.iter().map(|&value| crate::clean::to_i16(value)));
                 if frame.len() == CALL_FRAME {
                     // A call that is not taking frames loses this one: late sound is no use.
                     let _ = out.try_send(std::mem::replace(frame, Vec::with_capacity(CALL_FRAME)));
@@ -118,11 +142,18 @@ impl Framer {
 }
 
 /// The speakers' side: the frames of the call stretched to the rate of the device, a
-/// straight line between one sample and the next.
+/// straight line between one sample and the next. Every sample of the call it plays is
+/// told to the microphone's side, for the echo to be found.
 struct Player {
     frames: Receiver<Vec<i16>>,
+    played: Played,
     frame: Vec<i16>,
     at: usize,
+    /// The last sample of the call played: where a fade starts from.
+    last: f32,
+    /// Samples into the fade from `last` into a frame that does not follow the one before;
+    /// `FADE_IN` and more when there is none.
+    fading: u32,
     before: f32,
     after: f32,
     /// How far between `before` and `after` the next sample of the device falls.
@@ -131,28 +162,65 @@ struct Player {
 }
 
 impl Player {
-    fn new(rate: u32, frames: Receiver<Vec<i16>>) -> Self {
+    fn new(rate: u32, frames: Receiver<Vec<i16>>, played: Played) -> Self {
         let step = f64::from(CALL_RATE) / f64::from(rate.max(1));
-        Self { frames, frame: Vec::new(), at: 0, before: 0.0, after: 0.0, between: 0.0, step }
+        Self {
+            frames,
+            played,
+            frame: Vec::new(),
+            at: 0,
+            last: 0.0,
+            fading: 0,
+            before: 0.0,
+            after: 0.0,
+            between: 0.0,
+            step,
+        }
     }
 
-    /// The next sample of the call; silence while nothing came.
+    /// The next sample of the call, as played and as told to the microphone's side.
     fn pull(&mut self) -> f32 {
+        let sample = self.take();
+        self.last = sample;
+        self.played.push(sample);
+        sample
+    }
+
+    /// The next sample of the call. While nothing comes the last one fades to silence;
+    /// a frame that does not follow the one played before fades in from where it was, so
+    /// that neither a break nor a jump is heard as a click.
+    fn take(&mut self) -> f32 {
         if self.at >= self.frame.len() {
+            let mut skipped = false;
             while self.frames.len() > SPEAKER_WAITING {
-                let _ = self.frames.try_recv();
+                skipped |= self.frames.try_recv().is_ok();
             }
             match self.frames.try_recv() {
                 Ok(frame) => {
+                    // After a break or over dropped frames the new sound does not go on from the
+                    // last; after a frame played to its end, it does.
+                    if skipped || self.frame.is_empty() {
+                        self.fading = 0;
+                    }
                     self.frame = frame;
                     self.at = 0;
                 }
-                Err(_) => return 0.0,
+                Err(_) => {
+                    self.frame.clear();
+                    self.at = 0;
+                    let faded = self.last * FADE_OUT;
+                    return if faded.abs() < 1e-4 { 0.0 } else { faded };
+                }
             }
         }
-        let sample = self.frame.get(self.at).copied().unwrap_or(0);
+        let fresh = f32::from(self.frame.get(self.at).copied().unwrap_or(0)) / 32_768.0;
         self.at += 1;
-        f32::from(sample) / 32_768.0
+        if self.fading >= FADE_IN {
+            return fresh;
+        }
+        self.fading += 1;
+        let weight = self.fading as f32 / FADE_IN as f32;
+        fresh * weight + self.last * (1.0 - weight)
     }
 
     /// The next sample for the device, from -1 to 1.
@@ -197,6 +265,7 @@ impl Rig {
         let speakers = host.default_output_device().ok_or(TalkError::NoSpeaker)?;
         let (mic_in, mic) = async_channel::bounded(MIC_WAITING);
         let (speaker, speaker_out) = async_channel::bounded(SPEAKER_WAITING * 2);
+        let (played, cleaner) = crate::clean::pair(crate::clean::raw_from_env());
         let broken = Arc::new(AtomicBool::new(false));
         let on_error = |broken: &Arc<AtomicBool>| {
             let broken = broken.clone();
@@ -206,7 +275,7 @@ impl Rig {
         let supported = microphone.default_input_config().map_err(|_| TalkError::Failed)?;
         let format = supported.sample_format();
         let config: cpal::StreamConfig = supported.into();
-        let mut framer = Framer::new(config.channels, config.sample_rate.0, mic_in);
+        let mut framer = Framer::new(config.channels, config.sample_rate.0, cleaner, mic_in);
         let input = match format {
             cpal::SampleFormat::F32 => microphone.build_input_stream(
                 &config,
@@ -238,18 +307,20 @@ impl Rig {
         let format = supported.sample_format();
         let config: cpal::StreamConfig = supported.into();
         let channels = usize::from(config.channels);
-        let mut player = Player::new(config.sample_rate.0, speaker_out);
+        let mut player = Player::new(config.sample_rate.0, speaker_out, played);
         let output = match format {
             cpal::SampleFormat::F32 => speakers.build_output_stream(
                 &config,
-                move |data: &mut [f32], _: &cpal::OutputCallbackInfo| player.fill(data, channels, |value| value),
+                move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
+                    player.fill(data, channels, crate::clean::soft_limit)
+                },
                 on_error(&broken),
                 None,
             ),
             cpal::SampleFormat::I16 => speakers.build_output_stream(
                 &config,
                 move |data: &mut [i16], _: &cpal::OutputCallbackInfo| {
-                    player.fill(data, channels, |value| (value.clamp(-1.0, 1.0) * 32_767.0) as i16);
+                    player.fill(data, channels, crate::clean::to_i16);
                 },
                 on_error(&broken),
                 None,
@@ -257,7 +328,7 @@ impl Rig {
             cpal::SampleFormat::U16 => speakers.build_output_stream(
                 &config,
                 move |data: &mut [u16], _: &cpal::OutputCallbackInfo| {
-                    player.fill(data, channels, |value| ((value.clamp(-1.0, 1.0) + 1.0) * 32_767.5) as u16);
+                    player.fill(data, channels, |value| ((crate::clean::soft_limit(value) + 1.0) * 32_767.5) as u16);
                 },
                 on_error(&broken),
                 None,
@@ -296,11 +367,21 @@ impl Rig {
 mod tests {
     use super::*;
 
+    /// The cleaning of the microphone, off: these tests look at the frames, not at it.
+    fn raw() -> Cleaner {
+        crate::clean::pair(true).1
+    }
+
+    /// A player whose played sound goes nowhere.
+    fn player(rate: u32, frames: Receiver<Vec<i16>>) -> Player {
+        Player::new(rate, frames, crate::clean::pair(true).0)
+    }
+
     #[test]
     fn the_microphone_is_mixed_thinned_and_cut_into_frames_of_the_call() {
         let (out, frames) = async_channel::bounded(MIC_WAITING);
         // Stereo at 48 kHz: left 0.5 and right -0.1 make 0.2; three frames become one sample.
-        let mut framer = Framer::new(2, 48_000, out);
+        let mut framer = Framer::new(2, 48_000, raw(), out);
         framer.feed([0.5f32, -0.1].into_iter().cycle().take(2 * 3 * CALL_FRAME));
         let frame = frames.try_recv().expect("a whole frame");
         assert_eq!(frame.len(), CALL_FRAME);
@@ -309,22 +390,23 @@ mod tests {
 
         // 44.1 kHz does not divide: the frames still come at the call's pace.
         let (out, frames) = async_channel::bounded(64);
-        let mut framer = Framer::new(1, 44_100, out);
+        let mut framer = Framer::new(1, 44_100, raw(), out);
         framer.feed(std::iter::repeat_n(0.25f32, 44_100));
         assert_eq!(frames.len(), 16_000 / CALL_FRAME, "a second of sound is a second of frames");
 
         // A slow microphone has its samples repeated.
         let (out, frames) = async_channel::bounded(64);
-        let mut framer = Framer::new(1, 8_000, out);
+        let mut framer = Framer::new(1, 8_000, raw(), out);
         framer.feed(std::iter::repeat_n(3.0f32, 8_000));
         assert_eq!(frames.len(), 16_000 / CALL_FRAME);
-        assert!(frames.try_recv().unwrap().iter().all(|&sample| sample == 32_767), "too loud is clipped");
+        let loud = frames.try_recv().unwrap();
+        assert!(loud.iter().all(|&sample| sample > 32_000), "too loud is held under the top: {:?}", &loud[..4]);
     }
 
     #[test]
     fn a_call_that_takes_no_frames_loses_them_instead_of_holding_the_microphone() {
         let (out, frames) = async_channel::bounded(MIC_WAITING);
-        let mut framer = Framer::new(1, 16_000, out);
+        let mut framer = Framer::new(1, 16_000, raw(), out);
         framer.feed(std::iter::repeat_n(0.1f32, CALL_FRAME * 20));
         assert_eq!(frames.len(), MIC_WAITING);
     }
@@ -332,29 +414,49 @@ mod tests {
     #[test]
     fn the_other_side_is_stretched_to_the_device_and_silence_fills_what_did_not_come() {
         let (speaker, frames) = async_channel::bounded(SPEAKER_WAITING * 2);
-        let mut player = Player::new(48_000, frames);
+        let mut player = player(48_000, frames);
         speaker.try_send(vec![16_384i16; CALL_FRAME]).unwrap();
         let mut data = vec![0.0f32; 2 * 3 * CALL_FRAME];
         player.fill(&mut data, 2, |value| value);
-        // After the first few samples climb from silence, every one is the half scale sent.
-        assert!(data[12..].iter().all(|&value| (value - 0.5).abs() < 0.001), "{:?}", &data[..16]);
+        // It climbs from silence over the fade, then every sample is the half scale sent.
+        let faded = 2 * 3 * (FADE_IN as usize + 1);
+        assert!(data[..faded].windows(2).all(|pair| pair[0] <= pair[1]), "a climb, no jump: {:?}", &data[..16]);
+        assert!(data[2] < 0.05, "it starts from silence: {:?}", &data[..16]);
+        assert!(data[faded..].iter().all(|&value| (value - 0.5).abs() < 0.001), "{:?}", &data[faded..faded + 8]);
         assert!(data.chunks(2).all(|frame| frame[0] == frame[1]), "both channels say the same");
-        // Nothing more came: the sound falls to silence and stays there.
-        let mut data = vec![1.0f32; 64];
+        // Nothing more came: the sound falls to silence, without a click, and stays there.
+        let mut data = vec![1.0f32; 2 * 3 * 400];
         player.fill(&mut data, 2, |value| value);
-        assert!(data[..10].windows(2).all(|pair| pair[0] >= pair[1]), "no click on the way down: {data:?}");
-        assert!(data[10..].iter().all(|&value| value == 0.0), "{data:?}");
+        assert!(data[0] > 0.4, "no jump to silence: {:?}", &data[..8]);
+        assert!(data.windows(2).all(|pair| pair[0] >= pair[1]), "always down");
+        assert!(data[data.len() - 200..].iter().all(|&value| value == 0.0), "{:?}", &data[data.len() - 8..]);
+    }
+
+    #[test]
+    fn sound_that_goes_on_is_played_as_it_came_and_told_to_the_microphones_side() {
+        let (speaker, frames) = async_channel::bounded(SPEAKER_WAITING * 2);
+        let (played, cleaner) = crate::clean::pair(true);
+        let mut player = Player::new(16_000, frames, played);
+        speaker.try_send(vec![8_192i16; CALL_FRAME]).unwrap();
+        speaker.try_send(vec![-8_192i16; CALL_FRAME]).unwrap();
+        let heard: Vec<f32> = (0..2 * CALL_FRAME).map(|_| player.next()).collect();
+        // The second frame follows the first: no fade, the jump is the sound itself.
+        assert_eq!(heard[CALL_FRAME - 1], 0.25);
+        assert_eq!(heard[CALL_FRAME + 1], -0.25);
+        drop(cleaner);
     }
 
     #[test]
     fn sound_that_is_late_is_dropped_so_the_talk_does_not_lag() {
         let (speaker, frames) = async_channel::bounded(SPEAKER_WAITING * 2);
-        let mut player = Player::new(16_000, frames);
+        let mut player = player(16_000, frames);
         for mark in 1..=6i16 {
             speaker.try_send(vec![mark * 1000; CALL_FRAME]).unwrap();
         }
-        // Six wait and three may: the first three go, the fourth is what plays.
-        let heard = player.pull();
+        // Six wait and three may: the first three go, the fourth is what plays, faded in.
+        let first = player.pull();
+        assert!(first > 0.0 && first < 4000.0 / 32_768.0, "{first}");
+        let heard = (1..FADE_IN).map(|_| player.pull()).last().unwrap();
         assert!((heard - 4000.0 / 32_768.0).abs() < 1e-6, "{heard}");
         assert_eq!(speaker.len(), 2);
     }
