@@ -2,6 +2,8 @@
 
 Este documento registra como os anexos funcionam, o que cada escolha custa e **o que ainda não foi validado com um WhatsApp de verdade**. Ele é independente de `ARQUITETURA.md` de propósito: descreve o motor, as ferramentas de mídia e o que a janela faz com anexos (seção 8).
 
+As ferramentas citadas aqui (`avconvert`, `afconvert`, `sips`, `afplay`, Visualização Rápida) são as do **macOS**. No Windows e no Linux a mídia segue caminhos em Rust (libopus para notas de voz e áudio, `cpal` para tocar) e é mais restrita: um vídeo só vai como vídeo quando já é MP4 em H.264 dentro do limite, e vídeos e documentos recebidos abrem fora da janela. A tabela completa está na seção 12 de [ARQUITETURA.md](ARQUITETURA.md), e o resumo para quem usa, em [WINDOWS.md](WINDOWS.md) e [LINUX.md](LINUX.md).
+
 ## 1. Situação
 
 | Parte | Estado |

@@ -10,7 +10,13 @@ Obrigado pelo interesse. Este guia diz o que o projeto aceita e como deixar uma 
 
 ## Preparar o ambiente
 
-Você precisa do macOS com as ferramentas de linha de comando do Xcode, Rust 1.95 ou mais novo e CMake (`brew install cmake`).
+Dá para desenvolver nos três sistemas. Em todos: Rust 1.95 ou mais novo e CMake.
+
+- **macOS:** as ferramentas de linha de comando do Xcode e `brew install cmake`.
+- **Windows:** as ferramentas de compilação do Visual Studio (MSVC) e Perl.
+- **Linux (Ubuntu, Debian):** os pacotes listados em [README](README.md#linux).
+
+O GitHub Actions compila, testa e roda o `clippy` com avisos como erro no Windows e no Ubuntu a cada mudança na `main`. Uma mudança em código de um sistema só (atrás de `cfg`) precisa passar nos três: o que você não conseguir rodar na sua máquina, diga no pull request.
 
 ```bash
 cargo test --workspace

@@ -2,6 +2,8 @@
 
 Tudo o que a janela faz, tela por tela. Para instalar e vincular um número, veja o [README](../README.md).
 
+Este guia foi escrito no Mac. No **Windows** e no **Linux** a janela é a mesma: use **Ctrl** onde o guia diz **⌘**, e leia "o sistema" onde ele diz "o macOS". O que é diferente em cada um (vídeos, documentos recebidos, notificações, permissões de câmera e microfone) está em [WINDOWS.md](WINDOWS.md) e [LINUX.md](LINUX.md).
+
 ![A busca dentro de uma conversa](img/zapspace-busca-na-conversa.png)
 
 A janela tem três partes, da esquerda para a direita:
