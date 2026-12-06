@@ -126,6 +126,21 @@ pub enum Event {
         account: AccountId,
         chat: Jid,
     },
+    /// A group was closed as asked: the account left it and the chat is gone from here.
+    /// `closed` says whether everybody else was taken out first (only an admin may);
+    /// `everywhere`, whether the chat went from the account's other devices too.
+    GroupEnded {
+        account: AccountId,
+        chat: Jid,
+        closed: bool,
+        everywhere: bool,
+    },
+    /// A group could not be left: the account is offline, or the server did not take
+    /// it. The chat was kept here.
+    GroupNotEnded {
+        account: AccountId,
+        chat: Jid,
+    },
     ContactsChanged {
         account: AccountId,
     },

@@ -12,7 +12,7 @@ use super::paint;
 use super::rail;
 use crate::fonts;
 use crate::format;
-use zapspace_model::AccountId;
+use zapspace_model::{AccountId, Jid, Timestamp};
 
 use crate::state::{AccountTab, ChatRow, Model, Scope, Show};
 use crate::theme::{BROKEN, BUSY, ONLINE, Palette, account_color, mix, on_color};
@@ -44,7 +44,28 @@ pub enum Action {
     PostStatus(AccountId),
     /// Write a status of words for this account.
     WriteStatus(AccountId),
+    /// Show who a chat of the list is with: the account's position in the tabs, and the chat.
+    Details(usize, Jid),
+    /// Ask before deleting a chat of the list.
+    DeleteChat(usize, Jid),
+    /// Ask before leaving, closing and deleting a group of the list.
+    EndGroup(usize, Jid),
 }
+
+/// What the menu of a row asked for.
+enum RowAct {
+    Pin(bool),
+    /// Keep quiet for so many milliseconds; `None` for good.
+    Mute(Option<i64>),
+    Ring,
+    Read,
+    Details,
+    Delete,
+    EndGroup,
+}
+
+/// An hour, in milliseconds.
+const HOUR: i64 = 60 * 60 * 1000;
 
 /// What a status is made of.
 #[derive(Clone, Copy)]
@@ -69,8 +90,7 @@ pub fn show(ui: &mut Ui, model: &mut Model, request: &mut Request) -> Option<Act
             request.narrow = false;
             crate::theme::keep_narrow_list(false);
         }
-        rows(ui, model, &palette, true);
-        return None;
+        return rows(ui, model, &palette, true);
     }
     let (action, shrink) = header(ui, model, &palette);
     if shrink {
@@ -81,8 +101,8 @@ pub fn show(ui: &mut Ui, model: &mut Model, request: &mut Request) -> Option<Act
     search(ui, model, request, &palette);
     filters(ui, model, &palette, accent);
     let post = stories(ui, model, &palette);
-    rows(ui, model, &palette, false);
-    action.or(post.map(|(account, made)| match made {
+    let asked = rows(ui, model, &palette, false);
+    action.or(asked).or(post.map(|(account, made)| match made {
         Made::Files => Action::PostStatus(account),
         Made::Words => Action::WriteStatus(account),
     }))
@@ -486,16 +506,17 @@ fn filters(ui: &mut Ui, model: &mut Model, palette: &Palette, accent: Color32) {
 // Rows
 // ---------------------------------------------------------------------------
 
-fn rows(ui: &mut Ui, model: &mut Model, palette: &Palette, narrow: bool) {
+fn rows(ui: &mut Ui, model: &mut Model, palette: &Palette, narrow: bool) -> Option<Action> {
     if model.list.is_empty() {
         if !narrow {
             empty(ui, model, palette);
         }
-        return;
+        return None;
     }
     let mixed = model.scope == Scope::All && model.tabs.len() > 1;
     let mut open = None;
-    let mut pin = None;
+    let mut asked = None;
+    let now = Timestamp::now();
     ui.spacing_mut().item_spacing.y = 0.0;
     egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(
         ui,
@@ -518,10 +539,9 @@ fn rows(ui: &mut Ui, model: &mut Model, palette: &Palette, narrow: bool) {
                 if response.clicked() {
                     open = Some((entry.tab, row.chat.jid.clone()));
                 }
-                response.context_menu(|ui| {
-                    let label = if row.chat.pinned { "Desafixar" } else { "Fixar no topo" };
-                    if ui.button(label).clicked() {
-                        pin = Some((entry.tab, row.chat.jid.clone(), !row.chat.pinned));
+                egui::Popup::context_menu(&response).frame(menu_frame(palette)).gap(4.0).show(|ui| {
+                    if let Some(act) = row_menu(ui, tab, row, face, now, palette) {
+                        asked = Some((entry.tab, row.chat.jid.clone(), act));
                         ui.close();
                     }
                 });
@@ -531,9 +551,174 @@ fn rows(ui: &mut Ui, model: &mut Model, palette: &Palette, narrow: bool) {
     if let Some((tab, jid)) = open {
         model.open_chat(tab, &jid);
     }
-    if let Some((tab, jid, pinned)) = pin {
-        model.pin_chat(tab, &jid, pinned);
+    let (tab, jid, act) = asked?;
+    match act {
+        RowAct::Pin(pinned) => model.pin_chat(tab, &jid, pinned),
+        RowAct::Mute(millis) => model.mute_chat(tab, &jid, millis),
+        RowAct::Ring => model.unmute_chat(tab, &jid),
+        RowAct::Read => model.mark_chat_read(tab, &jid),
+        RowAct::Details => return Some(Action::Details(tab, jid)),
+        RowAct::Delete => return Some(Action::DeleteChat(tab, jid)),
+        RowAct::EndGroup => return Some(Action::EndGroup(tab, jid)),
     }
+    None
+}
+
+/// How wide the menu of a chat is, and how tall each of its lines.
+const MENU_WIDTH: f32 = 264.0;
+const MENU_LINE: f32 = 36.0;
+
+/// The colour of that card: lifted from the list in the dark, white in the light.
+fn menu_fill(palette: &Palette) -> Color32 {
+    if palette.dark { palette.raised } else { palette.panel }
+}
+
+/// The card the menu of a chat sits on: raised over the list, with a soft shadow.
+fn menu_frame(palette: &Palette) -> egui::Frame {
+    let shadow = if palette.dark { 150 } else { 40 };
+    egui::Frame::new()
+        .fill(menu_fill(palette))
+        .stroke(egui::Stroke::new(1.0, palette.line))
+        .corner_radius(14)
+        .inner_margin(egui::Margin::same(6))
+        .shadow(egui::Shadow { offset: [0, 10], blur: 28, spread: 0, color: Color32::from_black_alpha(shadow) })
+}
+
+/// The menu of a chat in the list, on a right click: who it is, then what can be done to it
+/// without opening it. Muting is one line of three choices, not three lines.
+fn row_menu(
+    ui: &mut Ui,
+    tab: &AccountTab,
+    row: &ChatRow,
+    face: Option<egui::TextureId>,
+    now: Timestamp,
+    palette: &Palette,
+) -> Option<RowAct> {
+    ui.set_width(MENU_WIDTH);
+    ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+    let chat = &row.chat;
+    let group = chat.is_group;
+    let mut act = None;
+
+    menu_head(ui, tab, row, face, palette);
+    menu_rule(ui, palette);
+    if chat.unread > 0 && menu_line(ui, palette, Icon::Check, "Marcar como lida", false) {
+        act = Some(RowAct::Read);
+    }
+    let (pin_label, pinned) = if chat.pinned { ("Desafixar", false) } else { ("Fixar no topo", true) };
+    if menu_line(ui, palette, Icon::Pin, pin_label, false) {
+        act = Some(RowAct::Pin(pinned));
+    }
+    let details = if group { "Dados do grupo" } else { "Dados do contato" };
+    if menu_line(ui, palette, Icon::Info, details, false) {
+        act = Some(RowAct::Details);
+    }
+    menu_rule(ui, palette);
+    if chat.is_muted(now) {
+        if menu_line(ui, palette, Icon::Bell, "Reativar som", false) {
+            act = Some(RowAct::Ring);
+        }
+    } else if let Some(millis) = mute_choices(ui, palette) {
+        act = Some(RowAct::Mute(millis));
+    }
+    menu_rule(ui, palette);
+    // It cannot be undone: the window asks first, and says what goes with it.
+    if menu_line(ui, palette, Icon::Trash, "Apagar conversa…", true) {
+        act = Some(RowAct::Delete);
+    }
+    // Leaving, closing and deleting a group, in one go: asked first too.
+    if group && menu_line(ui, palette, Icon::Close, "Sair e excluir grupo…", true) {
+        act = Some(RowAct::EndGroup);
+    }
+    act
+}
+
+/// The top of the menu: the face, the name, and whose chat it is.
+fn menu_head(ui: &mut Ui, tab: &AccountTab, row: &ChatRow, face: Option<egui::TextureId>, palette: &Palette) {
+    const RADIUS: f32 = 17.0;
+    let (rect, _) = ui.allocate_exact_size(vec2(MENU_WIDTH, 52.0), Sense::hover());
+    let painter = ui.painter();
+    let center = pos2(rect.left() + 10.0 + RADIUS, rect.center().y);
+    match face {
+        Some(texture) => paint::face(painter, center, RADIUS, texture),
+        None => paint::avatar(painter, center, RADIUS, row.tint, &row.initials),
+    }
+    let left = rect.left() + 10.0 + 2.0 * RADIUS + 11.0;
+    let room = rect.right() - left - 8.0;
+    let name = paint::ellipsis_galley(painter, &row.title, fonts::semibold(14.5), palette.text, room);
+    painter.galley(pos2(left, rect.center().y - 18.0), name, palette.text);
+    let kind = if row.chat.is_group { "Grupo" } else { "Conversa" };
+    let account = account_color(tab.profile.color);
+    let under = format!("{kind} · {}", tab.profile.label);
+    painter.circle_filled(pos2(left + 4.0, rect.center().y + 9.0), 4.0, account);
+    let line = paint::ellipsis_galley(painter, &under, fonts::regular(12.0), palette.weak, room - 14.0);
+    painter.galley(pos2(left + 13.0, rect.center().y + 1.5), line, palette.weak);
+}
+
+/// One thing the menu does: an icon and its words, lit up under the pointer.
+fn menu_line(ui: &mut Ui, palette: &Palette, icon: Icon, label: &str, destroys: bool) -> bool {
+    let (rect, response) = ui.allocate_exact_size(vec2(MENU_WIDTH, MENU_LINE), Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
+    let ink = if destroys { palette.alert } else { palette.text };
+    let painter = ui.painter();
+    if response.hovered() {
+        let fill = if destroys { palette.alert.gamma_multiply(0.14) } else { palette.hover };
+        painter.rect_filled(rect, 9.0, fill);
+    }
+    let icon_ink = if destroys { palette.alert } else { mix(palette.weak, palette.text, 0.3) };
+    icons::draw(painter, pos2(rect.left() + 21.0, rect.center().y), 17.0, icon, icon_ink);
+    painter.text(
+        pos2(rect.left() + 44.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        fonts::regular(14.0),
+        ink,
+    );
+    response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}
+
+/// A thin line between the parts of the menu.
+fn menu_rule(ui: &mut Ui, palette: &Palette) {
+    let (rect, _) = ui.allocate_exact_size(vec2(MENU_WIDTH, 9.0), Sense::hover());
+    // The panel's own line is lost on the raised card: a shade of the words is used instead.
+    let ink = mix(menu_fill(palette), palette.text, 0.12);
+    ui.painter().hline(rect.x_range().shrink(10.0), rect.center().y, egui::Stroke::new(1.0, ink));
+}
+
+/// "Silenciar", and beside it for how long, as three small buttons on one line.
+/// Returns the choice: so many milliseconds, or `None` for good.
+fn mute_choices(ui: &mut Ui, palette: &Palette) -> Option<Option<i64>> {
+    let (rect, _) = ui.allocate_exact_size(vec2(MENU_WIDTH, 30.0), Sense::hover());
+    let painter = ui.painter();
+    let icon_ink = mix(palette.weak, palette.text, 0.3);
+    icons::draw(painter, pos2(rect.left() + 21.0, rect.center().y), 17.0, Icon::Muted, icon_ink);
+    painter.text(
+        pos2(rect.left() + 44.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        "Silenciar",
+        fonts::regular(14.0),
+        palette.text,
+    );
+    let choices = [("8 horas", Some(8 * HOUR)), ("1 semana", Some(7 * 24 * HOUR)), ("Sempre", None)];
+    let (gap, side) = (6.0, 10.0);
+    let width = (MENU_WIDTH - 2.0 * side - 2.0 * gap) / 3.0;
+    let (row, _) = ui.allocate_exact_size(vec2(MENU_WIDTH, 32.0), Sense::hover());
+    let mut chosen = None;
+    for (index, (label, millis)) in choices.into_iter().enumerate() {
+        let left = row.left() + side + index as f32 * (width + gap);
+        let chip = Rect::from_min_size(pos2(left, row.top() + 2.0), vec2(width, 28.0));
+        let response = ui.interact(chip, ui.scope_id().with(("mute", index)), Sense::click());
+        response.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Silenciar: {label}")));
+        let painter = ui.painter();
+        let fill = if response.hovered() { palette.selected } else { palette.hover };
+        painter.rect_filled(chip, 8.0, fill);
+        painter.text(chip.center(), egui::Align2::CENTER_CENTER, label, fonts::regular(12.5), palette.text);
+        if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            chosen = Some(millis);
+        }
+    }
+    ui.add_space(4.0);
+    chosen
 }
 
 fn empty(ui: &mut Ui, model: &Model, palette: &Palette) {

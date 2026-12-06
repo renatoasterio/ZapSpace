@@ -120,6 +120,7 @@ impl ZapApp {
         // A script makes no sound and opens no window of the system.
         model.opened.quiet = options.play.is_some();
         model.pretend_sound |= options.play.is_some();
+        model.chimes.quiet = options.play.is_some();
         Self {
             model,
             inbox,
@@ -311,6 +312,7 @@ impl ZapApp {
             || self.forward.is_open()
             // The key first leaves what is being done in the conversation.
             || self.model.picked.is_some()
+            || self.model.revoke_asked.is_some()
             || self.model.replying.is_some()
             || self.model.editing.is_some();
         if !typing && !covered && ctx.input(|input| input.key_pressed(Key::Escape)) {
@@ -364,6 +366,9 @@ impl eframe::App for ZapApp {
         self.desk.show(&self.model.unread_counts());
         let alerts = self.model.take_alerts();
         if !alerts.is_empty() {
+            // One sound for what arrived together: the number of the first message's.
+            let chime = self.model.chime_of(alerts[0].target.0);
+            self.model.chimes.ring(chime);
             self.desk.alert(&alerts);
         }
         // A banner was clicked: the window comes to the front, on the chat it was about.
@@ -444,6 +449,19 @@ impl eframe::App for ZapApp {
                 Some(chats::Action::Manage) => self.dialogs.manage(),
                 Some(chats::Action::NewChat) => self.dialogs.new_chat(&self.model),
                 Some(chats::Action::WriteStatus(account)) => self.model.write_status(account),
+                // Both windows are about the chat on screen: it is opened first.
+                Some(chats::Action::Details(tab, jid)) => {
+                    self.model.open_chat(tab, &jid);
+                    self.dialogs.contact(&mut self.model);
+                }
+                Some(chats::Action::DeleteChat(tab, jid)) => {
+                    self.model.open_chat(tab, &jid);
+                    self.dialogs.ask_delete_chat(&mut self.model);
+                }
+                Some(chats::Action::EndGroup(tab, jid)) => {
+                    self.model.open_chat(tab, &jid);
+                    self.dialogs.ask_end_group(&mut self.model);
+                }
                 Some(chats::Action::PostStatus(account)) => {
                     let target = Model::status_target(account);
                     // A script cannot use the system's window: in a demonstration the

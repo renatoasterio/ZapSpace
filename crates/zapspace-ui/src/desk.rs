@@ -529,7 +529,7 @@ mod toast {
         ));
         for alert in alerts {
             let body = format!(
-                "<toast><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text><text>Nova mensagem</text></binding></visual></toast>",
+                "<toast><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text><text>Nova mensagem</text></binding></visual><audio silent=\"true\"/></toast>",
                 xml(&part(&alert.chat)),
                 xml(&part(&format!("ZapSpace · {}", alert.account))),
             );
@@ -591,6 +591,8 @@ mod toast {
             assert!(one.contains("<text>Ana&apos;s &lt;b&gt;&quot;grupo&quot;&lt;/b&gt; &amp; cia</text>"), "{one}");
             assert!(one.contains("<text>ZapSpace · Empresa$(rm)</text>"), "the line break is gone: {one}");
             assert_eq!(one.matches("$notifier.Show(").count(), 1);
+            // The window plays the number's own sound: the system's would be a second one.
+            assert!(one.contains("<audio silent=\"true\"/>"), "{one}");
             let two = script(&[&alert("A", "X"), &alert("B", "Y")], APP_ID);
             assert_eq!(two.matches("$notifier.Show(").count(), 2, "one call, two notifications");
         }

@@ -392,6 +392,21 @@ pub struct GroupCallAsked {
     pub video: bool,
 }
 
+/// What went out can still be taken back for everyone for a while: WhatsApp's own limit,
+/// kept a little short.
+pub const CAN_REVOKE_MS: i64 = 47 * 60 * 60 * 1000;
+/// The most messages taken back in one go: each is its own message to the server.
+pub const REVOKE_MOST: usize = 50;
+
+/// Whether `message` can be taken back for everyone: one of the account's own, that went
+/// out not too long ago and is still there.
+pub fn can_revoke(message: &Message, now: Timestamp) -> bool {
+    message.from_me
+        && !matches!(message.status, DeliveryStatus::Pending | DeliveryStatus::Failed)
+        && !matches!(message.kind, zapspace_model::MessageKind::Revoked | zapspace_model::MessageKind::System)
+        && now.as_millis().saturating_sub(message.timestamp.as_millis()) < CAN_REVOKE_MS
+}
+
 /// The call answered or placed here: one at a time.
 pub struct Talk {
     pub account: AccountId,
@@ -480,6 +495,9 @@ pub struct Model {
     pub replying: Option<Replying>,
     /// The messages of the open chat picked to be sent on together; `Some` while picking.
     pub picked: Option<Vec<MessageId>>,
+    /// Messages of the chat on screen the user asked to take back for everyone, until
+    /// the answer to "are you sure?": it cannot be undone.
+    pub revoke_asked: Option<Vec<MessageId>>,
     /// What changed in the thread since the view last looked.
     change: Change,
     /// What the engine was last told the user is looking at.
@@ -517,6 +535,8 @@ pub struct Model {
     pub group_call_asked: Option<GroupCallAsked>,
     /// Calls open no microphone and no speaker (the demo, a script at the controls).
     pub pretend_sound: bool,
+    /// The sounds of arriving messages, and the one being chosen for a number.
+    pub chimes: crate::chime::Player,
     /// The profile pictures on screen. Whatever draws a chat borrows it for a moment.
     pub faces: std::cell::RefCell<Faces>,
     /// What people posted as their status in the last day, the newest poster first.
@@ -560,6 +580,7 @@ impl Model {
             jumped: None,
             replying: None,
             picked: None,
+            revoke_asked: None,
             list_stale: true,
             all_selected: None,
             thread: None,
@@ -582,6 +603,7 @@ impl Model {
             talk: None,
             group_call_asked: None,
             pretend_sound: false,
+            chimes: crate::chime::Player::default(),
             faces: std::cell::RefCell::default(),
             stories: Vec::new(),
             stories_stale: true,
@@ -656,6 +678,25 @@ impl Model {
     /// The messages that deserve a banner since the last call.
     pub fn take_alerts(&mut self) -> Vec<Alert> {
         std::mem::take(&mut self.alerts)
+    }
+
+    /// The sound a message to this number makes.
+    pub fn chime_of(&self, account: AccountId) -> crate::chime::Chime {
+        let tab = self.tabs.iter().find(|tab| tab.handle.id() == account);
+        crate::chime::Chime::from_word(tab.and_then(|tab| tab.profile.sound.as_deref()))
+    }
+
+    /// Changes the sound a message to the account at `tab` makes, now and for the next runs.
+    pub fn set_chime(&mut self, tab: usize, chime: crate::chime::Chime) {
+        let Some(tab) = self.tabs.get(tab) else {
+            return;
+        };
+        if crate::chime::Chime::from_word(tab.profile.sound.as_deref()) == chime {
+            return;
+        }
+        if let Err(error) = self.workspace.set_sound(tab.handle.id(), chime.word()) {
+            self.notice = Some(format!("Não foi possível salvar o som: {error}"));
+        }
     }
 
     /// How much is unread, for the Dock and the menu bar.
@@ -983,6 +1024,25 @@ impl Model {
                     "Não foi possível apagar a conversa no WhatsApp; nada foi apagado. A conta precisa estar conectada."
                         .to_owned(),
                 );
+            }
+            Event::GroupNotEnded { .. } => {
+                self.notice = Some(
+                    "Não foi possível sair do grupo no WhatsApp; nada foi apagado. A conta precisa estar conectada."
+                        .to_owned(),
+                );
+            }
+            Event::GroupEnded { closed, everywhere, .. } => {
+                let what = if closed {
+                    "Grupo excluído: todos foram removidos e você saiu."
+                } else {
+                    "Você saiu do grupo. Ele continua para os outros: só um admin pode excluí-lo."
+                };
+                let rest = if everywhere {
+                    " A conversa e os arquivos foram apagados."
+                } else {
+                    " A conversa foi apagada neste Mac; nos outros aparelhos ela pode continuar."
+                };
+                self.notice = Some(format!("{what}{rest}"));
             }
             Event::ChatRefused { .. } => {
                 self.notice = Some("Não foi possível mudar a conversa. A conta precisa estar conectada.".to_owned());
@@ -1338,6 +1398,7 @@ impl Model {
         self.jumped = None;
         self.replying = None;
         self.picked = None;
+        self.revoke_asked = None;
         self.thread = wanted.map(|(account, chat)| Thread::new(account, chat, self.clock.clone()));
         self.thread_stale = self.thread.is_some();
         self.change = Change::Nothing;
@@ -1503,6 +1564,40 @@ impl Model {
         }
         if let Some((tab, chat)) = self.current_chat() {
             self.tabs[tab].handle.revoke_message(chat, id);
+        }
+    }
+
+    /// The picked messages, when every one of them can be taken back for everyone and
+    /// they are not too many for one go.
+    pub fn picked_revocable(&self) -> Option<Vec<MessageId>> {
+        let picked = self.picked_messages();
+        let now = Timestamp::now();
+        let fine = !picked.is_empty()
+            && picked.len() <= REVOKE_MOST
+            && picked.len() == self.picked.as_ref().map_or(0, Vec::len)
+            && picked.iter().all(|message| can_revoke(message, now));
+        fine.then(|| picked.into_iter().map(|message| message.id).collect())
+    }
+
+    /// Asks the user whether these messages of the chat on screen are to be taken back
+    /// for everyone. Nothing is sent before [`Model::confirm_revoke`].
+    pub fn ask_revoke(&mut self, ids: Vec<MessageId>) {
+        if !ids.is_empty() && self.current_chat().is_some() {
+            self.revoke_asked = Some(ids);
+        }
+    }
+
+    /// Takes back, for everyone, the messages the user was asked about.
+    pub fn confirm_revoke(&mut self) {
+        let Some(ids) = self.revoke_asked.take() else {
+            return;
+        };
+        for id in &ids {
+            self.revoke_message(id);
+        }
+        // What was picked for this is done with.
+        if self.picked.as_ref().is_some_and(|picked| picked.iter().all(|id| ids.contains(id))) {
+            self.picked = None;
         }
     }
 
@@ -2122,6 +2217,25 @@ impl Model {
         self.tabs[tab].handle.delete_chat(&jid);
     }
 
+    /// Leaves the group on screen in one go, on WhatsApp and here: everybody else is taken
+    /// out first when the account is an admin, then the account leaves, and the chat goes
+    /// with everything it holds. It goes from the list once the account is out.
+    pub fn end_current_group(&mut self) {
+        let Some((tab, jid)) = self.current_chat().map(|(tab, jid)| (tab, jid.clone())) else {
+            return;
+        };
+        if !jid.is_group() {
+            return;
+        }
+        if self.editing.as_ref().is_some_and(|editing| editing.chat == jid) {
+            self.cancel_edit();
+        }
+        self.opened.hush();
+        self.close_chat();
+        self.tabs[tab].drafts.remove(&jid);
+        self.tabs[tab].handle.end_group(&jid);
+    }
+
     /// What is known of who the chat on screen is with.
     pub fn contact_card(&self) -> Option<ContactCard> {
         let (tab, jid) = self.current_chat()?;
@@ -2413,6 +2527,29 @@ impl Model {
     pub fn pin_chat(&mut self, tab: usize, chat: &Jid, pinned: bool) {
         if let Some(account) = self.tabs.get(tab) {
             account.handle.pin_chat(chat, pinned);
+        }
+    }
+
+    /// Mutes a chat of the list for `millis` from now (`None` for good), on every device.
+    pub fn mute_chat(&mut self, tab: usize, chat: &Jid, millis: Option<i64>) {
+        if let Some(account) = self.tabs.get(tab) {
+            let until =
+                millis.map_or(Timestamp::MAX, |millis| Timestamp::from_millis(Timestamp::now().as_millis() + millis));
+            account.handle.mute_chat(chat, Some(until));
+        }
+    }
+
+    /// Lets a chat of the list ring again.
+    pub fn unmute_chat(&mut self, tab: usize, chat: &Jid) {
+        if let Some(account) = self.tabs.get(tab) {
+            account.handle.mute_chat(chat, None);
+        }
+    }
+
+    /// Clears the unread count of a chat of the list without opening it, and tells the senders.
+    pub fn mark_chat_read(&mut self, tab: usize, chat: &Jid) {
+        if let Some(account) = self.tabs.get(tab) {
+            account.handle.mark_read(chat);
         }
     }
 
@@ -3429,6 +3566,66 @@ mod tests {
         fixture.model.set_scope(Scope::All);
         fixture.model.open_chat(EMPRESA, &jid(ANA));
         assert_eq!(fixture.model.draft_mut().unwrap().as_str(), "rascunho da empresa");
+    }
+
+    #[test]
+    fn messages_are_taken_back_for_everyone_only_after_the_user_says_so_one_or_many_at_once() {
+        let mut fixture = Fixture::new();
+        fixture.settle();
+        fixture.model.sync_focus(true);
+        fixture.model.open_chat(EMPRESA, &jid(ANA));
+        fixture.model.refresh();
+        for text in ["um", "dois", "três"] {
+            *fixture.model.draft_mut().unwrap() = text.into();
+            assert!(fixture.model.send_draft());
+            fixture.settle();
+        }
+        fixture.model.refresh();
+        let own = |model: &Model| -> Vec<(MessageId, zapspace_model::MessageKind)> {
+            let rows = model.thread.as_ref().unwrap().rows();
+            rows.iter()
+                .filter(|row| row.message.from_me)
+                .map(|row| (row.message.id.clone(), row.message.kind))
+                .collect()
+        };
+        // The history has others of ours from before: these are the three just sent.
+        let own = move |model: &Model| {
+            let all = own(model);
+            all[all.len() - 3..].to_vec()
+        };
+        let sent = own(&fixture.model);
+        let theirs = {
+            let rows = fixture.model.thread.as_ref().unwrap().rows();
+            rows.iter().find(|row| !row.message.from_me).map(|row| row.message.id.clone()).expect("one of Ana's")
+        };
+
+        // One: asked first, and giving up sends nothing.
+        fixture.model.ask_revoke(vec![sent[0].0.clone()]);
+        assert_eq!(fixture.model.revoke_asked.as_ref().map(Vec::len), Some(1));
+        fixture.model.revoke_asked = None;
+        fixture.model.confirm_revoke();
+        fixture.settle();
+        fixture.model.refresh();
+        assert!(own(&fixture.model).iter().all(|(_, kind)| *kind == zapspace_model::MessageKind::Text));
+
+        // Several picked: with somebody else's among them it is not offered.
+        fixture.model.toggle_pick(&sent[1].0);
+        fixture.model.toggle_pick(&theirs);
+        assert!(fixture.model.picked_revocable().is_none(), "what is not ours cannot be taken back");
+        fixture.model.toggle_pick(&theirs);
+        fixture.model.toggle_pick(&sent[2].0);
+        let ids = fixture.model.picked_revocable().expect("two of our own");
+        assert_eq!(ids.len(), 2);
+        fixture.model.ask_revoke(ids);
+        fixture.model.confirm_revoke();
+        assert!(fixture.model.picked.is_none() && fixture.model.revoke_asked.is_none());
+        fixture.settle();
+        fixture.settle();
+        fixture.model.refresh();
+        let kinds: Vec<_> = own(&fixture.model).into_iter().map(|(_, kind)| kind).collect();
+        use zapspace_model::MessageKind::{Revoked, Text};
+        assert_eq!(kinds, [Text, Revoked, Revoked], "both went, the one not picked stayed");
+        assert!(fixture.model.picked_revocable().is_none());
     }
 
     #[test]

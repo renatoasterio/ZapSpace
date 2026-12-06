@@ -10,6 +10,7 @@ use super::icons::{self, Icon};
 use super::media::Thumbs;
 use super::paint;
 use super::rail;
+use crate::chime::Chime;
 use crate::engine::{ACCOUNT_COLORS, Control};
 use crate::fonts;
 use crate::format;
@@ -63,6 +64,8 @@ enum Page {
     Shelf(MediaShelf),
     /// The question before the chat is deleted.
     Delete,
+    /// The question before the group is left, closed and deleted.
+    EndGroup,
 }
 
 /// The attachments read so far for the page that lists them.
@@ -93,6 +96,8 @@ pub struct Dialogs {
     label: String,
     phone: String,
     color: Rgb,
+    /// The sound of arriving messages being chosen for the account edited.
+    chime: Chime,
     /// Also take this device off the phone's linked devices when removing.
     unlink: bool,
     /// The name field takes the cursor the first time the window is drawn.
@@ -123,10 +128,14 @@ enum Outcome {
     Media(Box<Message>, MediaPart, Want),
     /// Delete the chat on screen from this computer.
     DeleteChat,
+    /// Leave the group on screen, close it when the account may, and delete it.
+    EndGroup,
     /// Change a setting of the account at this position, on WhatsApp.
     Setting(usize, SettingChange),
     /// Ask again what the account at this position is set to.
     AskSettings(usize),
+    /// Play a sound, to hear it while choosing.
+    Hear(Chime),
 }
 
 /// For how long a chat is to keep quiet.
@@ -151,6 +160,7 @@ impl Default for Dialogs {
             label: String::new(),
             phone: String::new(),
             color: ACCOUNT_COLORS[0],
+            chime: Chime::default(),
             unlink: false,
             focus_name: false,
             own_name: String::new(),
@@ -196,6 +206,7 @@ impl Dialogs {
         self.open = Open::Edit(tab);
         self.label = account.profile.label.clone();
         self.color = account.profile.color;
+        self.chime = Chime::from_word(account.profile.sound.as_deref());
         self.focus_name = true;
     }
 
@@ -251,6 +262,23 @@ impl Dialogs {
         (self.page, self.shelf) = (Page::Card, Shelf::default());
         if self.card.is_some() {
             self.open = Open::Contact;
+        }
+    }
+
+    /// Opens the question before the chat on screen is deleted, the way the window that says
+    /// who it is with asks it.
+    pub fn ask_delete_chat(&mut self, model: &mut Model) {
+        self.contact(model);
+        if self.open == Open::Contact {
+            self.page = Page::Delete;
+        }
+    }
+
+    /// Opens the question before the group on screen is left, closed and deleted.
+    pub fn ask_end_group(&mut self, model: &mut Model) {
+        self.contact(model);
+        if self.open == Open::Contact {
+            self.page = Page::EndGroup;
         }
     }
 
@@ -324,6 +352,10 @@ impl Dialogs {
                 model.delete_current_chat();
                 self.open = Open::Nothing;
             }
+            Outcome::EndGroup => {
+                model.end_current_group();
+                self.open = Open::Nothing;
+            }
             Outcome::Mute(Quiet::Ring) => model.unmute_current(),
             Outcome::Mute(Quiet::Always) => model.mute_current(None),
             Outcome::Mute(Quiet::For(millis)) => model.mute_current(Some(millis)),
@@ -336,8 +368,12 @@ impl Dialogs {
                 control.add_account(self.label.trim().to_owned(), self.color, self.phone_digits());
                 self.open = Open::Nothing;
             }
+            Outcome::Hear(chime) => {
+                model.chimes.play(chime);
+            }
             Outcome::Save(tab) => {
                 model.set_appearance(tab, self.label.trim(), self.color);
+                model.set_chime(tab, self.chime);
                 self.open = Open::Nothing;
             }
             Outcome::Remove(tab) => {
@@ -467,6 +503,7 @@ impl Dialogs {
             Page::Card => {}
             Page::Shelf(which) => return self.shelf_form(ui, model, palette, which),
             Page::Delete => return self.delete_form(ui, model, palette),
+            Page::EndGroup => return self.end_group_form(ui, model, palette),
         }
         let Some(card) = &self.card else {
             return Outcome::Close;
@@ -639,6 +676,20 @@ impl Dialogs {
                 };
                 if row(ui, palette, &line, Some(Icon::ChevronRight)).clicked() {
                     outcome = Outcome::Page(Page::Delete);
+                }
+                if card.group {
+                    divider(ui, palette);
+                    let line = Line {
+                        icon: Some(Icon::Trash),
+                        title: "Sair e excluir grupo",
+                        under: Some(
+                            "Sai do grupo, encerra o grupo se você for admin e apaga a conversa e os arquivos.",
+                        ),
+                        ..Line::default()
+                    };
+                    if row(ui, palette, &line, Some(Icon::ChevronRight)).clicked() {
+                        outcome = Outcome::Page(Page::EndGroup);
+                    }
                 }
                 if !card.group {
                     divider(ui, palette);
@@ -907,6 +958,58 @@ impl Dialogs {
         outcome
     }
 
+    /// The question before the group on screen is left, closed and deleted, in one go.
+    fn end_group_form(&mut self, ui: &mut Ui, model: &Model, palette: &Palette) -> Outcome {
+        let Some((card, tab)) = self.card_on_screen(model) else {
+            return Outcome::Close;
+        };
+        if !card.group {
+            return Outcome::Page(Page::Card);
+        }
+        let online = tab.link.is_online();
+        heading(ui, palette, &format!("Sair e excluir o grupo \"{}\"?", card.title));
+        ui.add_space(4.0);
+        let counts = card.counts;
+        let files = counts.pictures + counts.sounds + counts.documents;
+        let gone = match files {
+            0 => "A conversa é apagada".to_owned(),
+            1 => "A conversa e o arquivo dela são apagados".to_owned(),
+            many => format!("A conversa e os {many} arquivos dela são apagados"),
+        };
+        let steps = [
+            "Se você for admin, todos os participantes são removidos e o grupo deixa de existir para eles.".to_owned(),
+            "Você sai do grupo e não recebe mais nada dele.".to_owned(),
+            format!("{gone} no WhatsApp, em todos os seus aparelhos, e neste Mac."),
+        ];
+        for (index, step) in steps.iter().enumerate() {
+            ui.label(RichText::new(format!("{}. {step}", index + 1)).font(fonts::regular(13.5)).color(palette.text));
+        }
+        ui.add_space(4.0);
+        ui.label(RichText::new("Não dá para desfazer.").font(fonts::semibold(13.5)).color(palette.text));
+        ui.add_space(8.0);
+        hint(
+            ui,
+            palette,
+            if online {
+                "Quem não é admin só pode sair: o grupo continua para os outros. O que você salvou em Downloads \
+                 fica onde está."
+            } else {
+                "Esta conta está desconectada: conecte-a para sair do grupo."
+            },
+        );
+        ui.add_space(14.0);
+        let mut outcome = Outcome::Stay;
+        ui.horizontal(|ui| {
+            if primary(ui, "Sair e excluir", palette.alert, online).clicked() {
+                outcome = Outcome::EndGroup;
+            }
+            if secondary(ui, "Cancelar").clicked() {
+                outcome = Outcome::Page(Page::Card);
+            }
+        });
+        outcome
+    }
+
     /// The question before the chat on screen is deleted from this computer.
     fn delete_form(&mut self, ui: &mut Ui, model: &Model, palette: &Palette) -> Outcome {
         let Some((card, tab)) = self.card_on_screen(model) else {
@@ -1092,10 +1195,11 @@ impl Dialogs {
             return Outcome::Close;
         }
         heading(ui, palette, "Editar conta");
-        hint(ui, palette, "O nome e a cor só existem aqui, no ZapSpace. O WhatsApp não é avisado.");
+        hint(ui, palette, "O nome, a cor e o som só existem aqui, no ZapSpace. O WhatsApp não é avisado.");
         ui.add_space(10.0);
         let name = self.name_field(ui, palette);
         self.color_field(ui, palette);
+        let heard = self.chime_field(ui, palette);
         ui.add_space(8.0);
         let ready = !self.label.trim().is_empty();
         let enter = ui.input(|input| input.key_pressed(Key::Enter)) && name.lost_focus();
@@ -1109,6 +1213,9 @@ impl Dialogs {
                 outcome = Outcome::Close;
             }
         });
+        if let (Outcome::Stay, Some(chime)) = (&outcome, heard) {
+            outcome = Outcome::Hear(chime);
+        }
         outcome
     }
 
@@ -1186,6 +1293,64 @@ impl Dialogs {
         });
         ui.add_space(6.0);
     }
+}
+
+impl Dialogs {
+    /// The sound of arriving messages: one choice for each, two rows of them. A click
+    /// chooses it and plays it. Returns the sound to play, when one was clicked.
+    fn chime_field(&mut self, ui: &mut Ui, palette: &Palette) -> Option<Chime> {
+        ui.label(RichText::new("Som das notificações").font(fonts::medium(12.5)).color(palette.weak));
+        let accent = account_color(self.color);
+        let mut heard = None;
+        let (gap, across) = (6.0, 4.0);
+        let width = (ui.available_width() - gap * (across - 1.0)) / across;
+        for row in Chime::ALL.chunks(across as usize) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for &chime in row {
+                    let (rect, response) = ui.allocate_exact_size(vec2(width, 34.0), Sense::click());
+                    response.widget_info(|| {
+                        egui::WidgetInfo::selected(egui::Role::RadioButton, true, chime == self.chime, chime.name())
+                    });
+                    let chosen = chime == self.chime;
+                    let fill = if chosen {
+                        accent.gamma_multiply(0.18)
+                    } else if response.hovered() {
+                        palette.hover
+                    } else {
+                        palette.raised
+                    };
+                    ui.painter().rect_filled(rect, 10.0, fill);
+                    if chosen {
+                        ui.painter().rect_stroke(rect, 10.0, Stroke::new(1.5, accent), egui::StrokeKind::Inside);
+                    }
+                    let icon = if chime == Chime::Silent { Icon::Muted } else { Icon::Bell };
+                    let ink = if chosen { palette.text } else { palette.weak };
+                    icons::draw(ui.painter(), pos2(rect.left() + 17.0, rect.center().y), 14.0, icon, ink);
+                    ui.painter().text(
+                        pos2(rect.left() + 31.0, rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        chime.name(),
+                        fonts::regular(13.0),
+                        if chosen { palette.text } else { mix_text(palette) },
+                    );
+                    if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        self.chime = chime;
+                        heard = Some(chime);
+                    }
+                }
+            });
+            ui.add_space(gap);
+        }
+        hint(ui, palette, "Toca quando chega mensagem para este número. Clique num som para ouvir.");
+        ui.add_space(4.0);
+        heard
+    }
+}
+
+/// The words of a choice that is not the one chosen: a little softer than the rest.
+fn mix_text(palette: &Palette) -> Color32 {
+    crate::theme::mix(palette.weak, palette.text, 0.6)
 }
 
 /// A check mark inside a swatch.

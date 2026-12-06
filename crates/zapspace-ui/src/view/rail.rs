@@ -225,7 +225,7 @@ fn account(ui: &mut Ui, model: &Model, index: usize, palette: &Palette) -> (Resp
             chosen = Some(Action::Settings(index));
             ui.close();
         }
-        if ui.button("Editar nome e cor…").clicked() {
+        if ui.button("Editar nome, cor e som…").clicked() {
             chosen = Some(Action::Edit(index));
             ui.close();
         }

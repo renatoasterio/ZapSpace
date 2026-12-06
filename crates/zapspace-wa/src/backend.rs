@@ -56,6 +56,18 @@ pub struct LastMessage {
     pub timestamp: Timestamp,
 }
 
+/// What became of a group the user asked to leave and close.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GroupEnd {
+    /// The account is out of the group. Without this nothing else was done.
+    pub left: bool,
+    /// Everybody else was taken out first, so the group is over for them too. Only an
+    /// admin may do that; for anybody else the group goes on without the account.
+    pub closed: bool,
+    /// The chat was deleted on the account's other devices too, the phone included.
+    pub deleted_everywhere: bool,
+}
+
 /// One thing an account lets other people see of it, or do to it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PrivacyKind {
@@ -291,6 +303,15 @@ pub enum Command {
         chat: Jid,
         last: Option<LastMessage>,
         reply: oneshot::Sender<bool>,
+    },
+    /// Close a group, in one go: when the account is an admin everybody else is taken
+    /// out, then the account leaves, and the chat is deleted on every device as
+    /// [`Command::DeleteChat`] does. A step that fails stops the ones after it; `reply`
+    /// hears how far it went.
+    EndGroup {
+        chat: Jid,
+        last: Option<LastMessage>,
+        reply: oneshot::Sender<GroupEnd>,
     },
     /// Ask what the account is set to on WhatsApp. `Err` when the server could not be asked.
     Settings {

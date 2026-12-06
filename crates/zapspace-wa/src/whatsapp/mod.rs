@@ -1155,6 +1155,12 @@ async fn session(context: AccountContext, mut commands: mpsc::Receiver<Command>,
                         let _ = reply.send(delete_chat(&client, &chat, last.as_ref()).await);
                     });
                 }
+                Some(Command::EndGroup { chat, last, reply }) => {
+                    let client = client.clone();
+                    tokio::spawn(async move {
+                        let _ = reply.send(end_group(&client, &chat, last.as_ref()).await);
+                    });
+                }
                 Some(Command::Settings { reply }) => {
                     let client = client.clone();
                     tokio::spawn(async move {
@@ -1907,6 +1913,72 @@ async fn delete_chat(client: &Client, chat: &Jid, last: Option<&crate::LastMessa
             false
         }
     }
+}
+
+/// How many people are taken out of a group in one request.
+const REMOVE_AT_ONCE: usize = 50;
+
+/// Closes a group in one go: an admin takes everybody else out first, so that the group is
+/// over for them too; then the account leaves, and the chat is deleted on every device.
+/// Each step waits for the one before it to be taken: nothing is left half done on this
+/// side, and what the server refused is said in what comes back.
+async fn end_group(client: &Client, chat: &Jid, last: Option<&crate::LastMessage>) -> crate::GroupEnd {
+    let mut end = crate::GroupEnd::default();
+    let Some(group) = convert::wa_jid(chat).filter(|_| chat.is_group()) else {
+        return end;
+    };
+    let metadata = match timeout(NUMBER_WAIT, client.groups().fetch_metadata(&group)).await {
+        Ok(Ok(metadata)) => metadata,
+        Ok(Err(error)) => {
+            debug!(%error, "a group to close could not be read");
+            return end;
+        }
+        Err(_) => {
+            debug!("reading a group to close took too long");
+            return end;
+        }
+    };
+    // The account is in the group under its number or under its hidden address.
+    let own: Vec<String> = own_addresses(client).iter().map(|jid| jid.user.to_string()).collect();
+    let is_own = |member: &whatsapp_rust::GroupParticipant| {
+        [Some(&member.jid), member.phone_number.as_ref(), member.lid.as_ref()]
+            .into_iter()
+            .flatten()
+            .any(|jid| own.iter().any(|user| *user == jid.user.as_str()))
+    };
+    let admin = metadata.participants.iter().any(|member| is_own(member) && member.participant_type.is_admin());
+    let others: Vec<whatsapp_rust::Jid> =
+        metadata.participants.iter().filter(|member| !is_own(member)).map(|member| member.jid.clone()).collect();
+    let mut everybody_out = admin;
+    if admin {
+        for batch in others.chunks(REMOVE_AT_ONCE) {
+            match timeout(NUMBER_WAIT, client.groups().remove_participants(group.clone(), batch)).await {
+                Ok(Ok(answers)) => everybody_out &= answers.iter().all(|answer| answer.is_ok()),
+                Ok(Err(error)) => {
+                    debug!(%error, "the members of a group could not be taken out");
+                    return end;
+                }
+                Err(_) => {
+                    debug!("taking the members of a group out took too long");
+                    return end;
+                }
+            }
+        }
+    }
+    match timeout(NUMBER_WAIT, client.groups().leave(group.clone())).await {
+        Ok(Ok(())) => end.left = true,
+        Ok(Err(error)) => {
+            debug!(%error, "a group could not be left");
+            return end;
+        }
+        Err(_) => {
+            debug!("leaving a group took too long");
+            return end;
+        }
+    }
+    end.closed = everybody_out;
+    end.deleted_everywhere = delete_chat(client, chat, last).await;
+    end
 }
 
 /// What the server calls a kind of privacy.

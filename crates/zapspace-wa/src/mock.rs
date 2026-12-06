@@ -114,6 +114,10 @@ struct Inner {
     no_such_numbers: std::collections::HashSet<String>,
     /// The calls answered or placed with pictures, and the camera switched in them.
     deleted_chats: Vec<(Jid, Option<crate::LastMessage>)>,
+    /// The groups the account left, and whether everybody else was taken out first.
+    ended_groups: Vec<(Jid, bool)>,
+    /// The groups in which the account is an admin.
+    admin_of: std::collections::HashSet<Jid>,
     video_calls: Vec<String>,
     camera_switches: Vec<(String, bool)>,
     members: HashMap<Jid, Vec<crate::GroupMember>>,
@@ -175,6 +179,8 @@ impl Default for Inner {
             latency: Duration::from_millis(5),
             no_such_numbers: std::collections::HashSet::new(),
             deleted_chats: Vec::new(),
+            ended_groups: Vec::new(),
+            admin_of: std::collections::HashSet::new(),
             video_calls: Vec::new(),
             camera_switches: Vec::new(),
             members: HashMap::new(),
@@ -441,6 +447,16 @@ impl MockServer {
     /// The chats the app asked to delete everywhere, with the newest message it knew.
     pub fn deleted_chats(&self) -> Vec<(Jid, Option<crate::LastMessage>)> {
         self.lock().deleted_chats.clone()
+    }
+
+    /// The groups the account left, and whether it took everybody else out first.
+    pub fn ended_groups(&self) -> Vec<(Jid, bool)> {
+        self.lock().ended_groups.clone()
+    }
+
+    /// Makes the account an admin of a group, who may take the others out.
+    pub fn set_admin_of(&self, group: &Jid) {
+        self.lock().admin_of.insert(group.clone());
     }
 
     /// What the account is set to, as the phone would show it.
@@ -1066,6 +1082,23 @@ async fn on_command(
                 !inner.fail_sends
             };
             let _ = reply.send(taken);
+        }
+        Command::EndGroup { chat, last, reply } => {
+            let end = {
+                let mut inner = server.lock();
+                if inner.fail_sends {
+                    crate::GroupEnd::default()
+                } else {
+                    let closed = inner.admin_of.contains(&chat);
+                    if closed {
+                        inner.members.remove(&chat);
+                    }
+                    inner.ended_groups.push((chat.clone(), closed));
+                    inner.deleted_chats.push((chat, last));
+                    crate::GroupEnd { left: true, closed, deleted_everywhere: true }
+                }
+            };
+            let _ = reply.send(end);
         }
         Command::Settings { reply } => {
             let inner = server.lock();
