@@ -4,7 +4,7 @@ O ZapSpace roda no Windows 10 e no Windows 11, em computadores Intel ou AMD de 6
 
 ## Instalar
 
-1. Baixe o arquivo `ZapSpace-<versão>-setup.exe`.
+1. Baixe o arquivo `ZapSpace-<versão>-setup.exe`. Ainda não há uma versão publicada em Releases: o instalador sai do fluxo **Windows** do GitHub Actions do repositório, no artefato `zapspace-windows-setup` de cada mudança na `main` (fica guardado por 14 dias e pede uma conta do GitHub). Para compilar você mesmo, veja o [README](../README.md#windows).
 2. Dê dois cliques nele e siga o instalador. Ele instala só para o seu usuário e não pede senha de administrador.
 3. Abra o **ZapSpace** pelo menu Iniciar.
 
@@ -21,9 +21,11 @@ Para remover, use **Configurações › Aplicativos**. As contas continuam guard
 
 ## Diferenças em relação ao Mac
 
-- **Chamadas.** Chamadas de voz e de vídeo funcionam, com a webcam do computador (a embutida do notebook ou uma USB). O vídeo é codificado em H.264, como no Mac. Se a câmera não abrir, o ZapSpace avisa e a ligação segue com voz.
-- **Vídeos.** Vão como vídeo quando já são MP4 (H.264) e cabem no limite do WhatsApp. Os outros vão como documento.
-- **Notificações.** Aparecem como as de qualquer aplicativo do Windows. Quando chega mensagem com a janela em segundo plano, o botão do ZapSpace pisca na barra de tarefas.
+- **Chamadas.** Chamadas de voz e de vídeo funcionam, com a webcam do computador (a embutida do notebook ou uma USB). O vídeo é codificado em H.264, como no Mac. Se a câmera não abrir, o ZapSpace avisa e a ligação segue com voz. O microfone passa pelo mesmo cancelamento de eco, redução de ruído e controle de volume do Mac.
+- **Atalhos.** Use **Ctrl** onde o [guia de uso](GUIA.md) diz **⌘**.
+- **Vídeos.** Vão como vídeo quando já são MP4 (H.264) e cabem no limite do WhatsApp. Os outros vão como documento. Um vídeo recebido abre no player do Windows.
+- **Documentos recebidos.** O ZapSpace mostra o arquivo selecionado no Explorer, sem abrir. Abrir fica por sua conta.
+- **Notificações.** Aparecem como as de qualquer aplicativo do Windows. Quando chega mensagem com a janela em segundo plano, o botão do ZapSpace pisca na barra de tarefas. Cada número pode ter o seu som de mensagem; o som do aviso do Windows fica desligado para não tocar dois.
 
 ## Se algo não funcionar
 

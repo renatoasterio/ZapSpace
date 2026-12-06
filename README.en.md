@@ -4,7 +4,7 @@
 
 # ZapSpace
 
-**Multiple WhatsApp accounts in one native macOS app.**
+**Multiple WhatsApp accounts in one native app for macOS, Windows and Linux.**
 
 Your business number, a client's number and your personal one in the same window, in one list or one at a time.
 Written in Rust, with no Electron and no browser: it opens fast and uses little memory.
@@ -12,9 +12,11 @@ Written in Rust, with no Electron and no browser: it opens fast and uses little 
 [Português](README.md) · [English](README.en.md)
 
 ![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon-000000?logo=apple&logoColor=white)
+![Windows](https://img.shields.io/badge/Windows-10%20and%2011%20(x64)-0078D4)
+![Linux](https://img.shields.io/badge/Linux-Ubuntu%20·%20Debian%20·%20Mint%20(x86__64)-E95420?logo=linux&logoColor=white)
 ![Rust](https://img.shields.io/badge/Rust-1.95%2B-B7410E?logo=rust&logoColor=white)
 ![UI](https://img.shields.io/badge/UI-egui-2E7D6B)
-![Tests](https://img.shields.io/badge/tests-470%20offline-2E7D32)
+![Tests](https://img.shields.io/badge/tests-530%20offline-2E7D32)
 ![License](https://img.shields.io/badge/license-MIT-3B82F6)
 
 </div>
@@ -25,28 +27,29 @@ Written in Rust, with no Electron and no browser: it opens fast and uses little 
 
 ## What it is
 
-ZapSpace is a WhatsApp client for Mac made for people who answer on more than one number. Instead of one browser per account, or switching profiles all day, every number stays connected at the same time in a single app:
+ZapSpace is a desktop WhatsApp client (macOS, Windows and Linux) made for people who answer on more than one number. Instead of one browser per account, or switching profiles all day, every number stays connected at the same time in a single app:
 
 - **All accounts in one list.** Chats from every number appear together, each tagged with its account's name and color. One click narrows the list to a single number.
 - **You cannot answer from the wrong number without noticing.** The header says which account you are writing from, the text box repeats it, and your bubbles take the account's color.
 - **Native and light.** One Rust process. In demo mode, with three accounts and a chat open, the window uses about 68 MiB of memory and no CPU while idle.
-- **Your data stays on your Mac, encrypted.** Messages and keys go into a SQLCipher archive; the master key lives in the macOS Keychain.
+- **Your data stays on your computer, encrypted.** Messages and keys go into a SQLCipher archive; the master key lives in the system's keyring (macOS Keychain, Windows Credential Manager, the session keyring on Linux).
+- **The same app on all three systems.** The window and the engine are the same; only what belongs to the system changes (notifications, keyring, camera, installer). The differences are in [Platforms](#platforms).
 
 ## Features
 
 | | |
 | --- | --- |
-| **Accounts** | Several accounts connected at once, linked by QR code or pairing code; a name and color per account; pause, reconnect, remove |
-| **Chats** | Unified list that **shrinks to faces only** (privacy while sharing your screen), All / Unread / Groups filters, unlimited pins, mute, a draft per chat, start a chat from a phone number |
+| **Accounts** | Several accounts connected at once, linked by QR code or pairing code; a name, a color and a **message sound** per account; pause, reconnect, remove |
+| **Chats** | Unified list that **shrinks to faces only** (privacy while sharing your screen), All / Unread / Groups filters, unlimited pins, mute, a draft per chat, start a chat from a phone number; a **right-click menu** on the list (mark as read, pin, mute, info, delete) and, on a group, **leave and delete the group** |
 | **Search** | Search the chat list, and **search inside a chat (⌘F)** through its whole history, ignoring accents and case |
 | **Messages** | Text, **reply quoting a message** (double-click or drag it to the right), emoji reactions (full searchable list), edit, forward or **delete for everyone, several at once**, **@** mentions in groups (in an attachment's caption too), **send a contact card**, see **who read** a message you sent, clickable links |
 | **Media** | Photos, videos, audio and documents, with drag-and-drop and paste; a viewer that **steps through a chat's media with the arrow keys**; a **photo editor** (crop, rotate, draw, arrows, text, blur); a media gallery per chat |
 | **Voice and video** | Voice notes recorded from the microphone, with a listen-before-sending step; audio and video play inside the window, and video has **pause and a timeline** to jump to any point |
 | **Stickers** | One library for all accounts, make a sticker from any picture, keep the ones you receive |
-| **Calls** | Voice and video calls through the Mac's webcam and microphone, one at a time, **group calls included** (up to eight videos side by side) |
+| **Calls** | Voice and video calls through the computer's webcam and microphone, one at a time, **group calls included** (up to eight videos side by side); **echo cancellation**, noise suppression and level control on the microphone |
 | **Status** | See your contacts' status (what you have seen leaves the row), **reply to or like** a status, post a photo, video or text with a link preview, remove what you posted |
 | **Settings** | Account privacy (last seen, online, photo, about, groups, read receipts, calls), name, about and blocked contacts |
-| **macOS** | Unread badge on the Dock, menu bar item, system notifications that open the chat when clicked |
+| **In the system** | System notifications on all three; on macOS, an unread badge on the Dock and a menu bar item; on Windows, the taskbar button flashes; on Linux, an unread count on the Ubuntu dock |
 | **Themes** | Light, dark, follow the system, and a **futuristic** one with animated neon lights |
 
 <table>
@@ -63,6 +66,26 @@ ZapSpace is a WhatsApp client for Mac made for people who answer on more than on
 ![ZapSpace in the futuristic theme](docs/img/zapspace-tema-futurista.png)
 
 <sub>Futuristic theme, with lights drifting behind the messages</sub>
+
+## Platforms
+
+| System | Where it runs | How to install | Details |
+| --- | --- | --- | --- |
+| **macOS** | Apple Silicon (Intel is untested) | Built on your Mac with `scripts/package-macos.sh` | [Install](#install) |
+| **Windows** | Windows 10 and 11, 64-bit Intel or AMD | Installer `ZapSpace-<version>-setup.exe`, for your user only, no administrator password | [docs/WINDOWS.md](docs/WINDOWS.md) (in Portuguese) |
+| **Linux** | Ubuntu 22.04+, Debian 12, Linux Mint 21+, x86_64, GNOME or KDE, Wayland or X11 | Package `zapspace_<version>_amd64.deb` | [docs/LINUX.md](docs/LINUX.md) (in Portuguese) |
+
+The Mac is where the app started and is the most complete. What changes on the others:
+
+| | macOS | Windows | Linux |
+| --- | --- | --- | --- |
+| **Key of the accounts** | Keychain | Credential Manager | Session keyring (GNOME "Passwords and Keys", KWallet) |
+| **Voice and video calls** | Yes | Yes | Yes |
+| **Camera and H.264 of calls** | AVFoundation and VideoToolbox | `zapspace-webcam` helper (Media Foundation and OpenH264) | `zapspace-webcam` helper (Video4Linux2 and OpenH264) |
+| **Sending a video** | Converted to WhatsApp's format | Goes as a video when it is already MP4 (H.264) and fits the limit; otherwise as a document | Same as Windows |
+| **A video received** | Plays inside the window | Opens in the system's player | Opens in the system's player |
+| **Notifications** | ZapSpace's own; a click opens the chat | Windows'; the taskbar button flashes | The system's; a click opens the chat |
+| **Shortcuts** | **⌘** | **Ctrl** in place of **⌘** | **Ctrl** in place of **⌘** |
 
 ## Read this before linking a number
 
@@ -86,7 +109,11 @@ The first build takes a few minutes.
 
 ## Install
 
-There is no prebuilt installer yet: the app is built on your Mac. It was developed and used on Apple Silicon Macs; Intel Macs are untested.
+There is no published release to download yet. On the Mac the app is built on your machine; on Windows and Linux the installer is made by continuous integration on every change to `main`, and you can also build it.
+
+### macOS
+
+It was developed and used on Apple Silicon Macs; Intel Macs are untested.
 
 You need:
 
@@ -106,13 +133,57 @@ scripts/package-macos.sh --install
 
 The first command downloads the dependencies; the second builds, assembles `ZapSpace.app` and copies it to `/Applications` (it never overwrites an app that is already there). The bundle is signed only for the Mac that built it.
 
+### Windows
+
+The installer `ZapSpace-<version>-setup.exe` comes out of the **Windows** workflow on GitHub Actions, as the artifact `zapspace-windows-setup` (kept for 14 days; downloading it needs a GitHub account). Double-click it and open ZapSpace from the Start menu. The steps, the folders and what to do when something fails are in [docs/WINDOWS.md](docs/WINDOWS.md) (in Portuguese).
+
+To build it: Rust 1.95 or newer with the Visual Studio build tools (MSVC), CMake and Perl.
+
+```bash
+cargo build --release --locked -p zapspace-ui -p zapspace-webcam
+```
+
+The installer is put together by Inno Setup from `packaging/windows/ZapSpace.iss`, the way `.github/workflows/windows.yml` does it.
+
+### Linux
+
+The package `zapspace_<version>_amd64.deb` comes out of the **Linux** workflow on GitHub Actions, as the artifact `zapspace-linux-deb` (also for 14 days).
+
+```bash
+sudo apt install ./zapspace_*_amd64.deb
+```
+
+The steps, the folders and what to do when something fails are in [docs/LINUX.md](docs/LINUX.md) (in Portuguese).
+
+To build it on Ubuntu or Debian, install Rust 1.95 or newer, CMake and these packages:
+
+```bash
+sudo apt install pkg-config libdbus-1-dev libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev nasm
+```
+
+```bash
+cargo build --release --locked -p zapspace-ui -p zapspace-webcam
+```
+
+```bash
+packaging/linux/build-deb.sh 0.1.0 target/release target/installer
+```
+
 ### Link a number
 
 Open ZapSpace, click **Adicionar**, give the account a name and a color, and scan the QR code with your phone: WhatsApp > Settings > Linked devices > Link a device. You can also type a pairing code on the phone instead.
 
-The first time, macOS creates a **"ZapSpace"** item in the Keychain and may ask for permission. Data is kept in `~/Library/Application Support/ZapSpace`.
+The first time, macOS creates a **"ZapSpace"** item in the Keychain and may ask for permission. Data is kept in:
+
+| System | Accounts and chats (encrypted) | Log |
+| --- | --- | --- |
+| macOS | `~/Library/Application Support/ZapSpace` | `~/Library/Logs/ZapSpace/zapspace.log` |
+| Windows | `%APPDATA%\ZapSpace` | `%LOCALAPPDATA%\ZapSpace\Logs\zapspace.log` |
+| Linux | `~/.local/share/zapspace` | `~/.local/state/zapspace/zapspace.log` |
 
 ## Shortcuts
+
+On Windows and Linux, use **Ctrl** where the table says **⌘**.
 
 | Shortcut | What it does |
 | --- | --- |
@@ -127,19 +198,21 @@ The first time, macOS creates a **"ZapSpace"** item in the Keychain and may ask 
 
 ## Privacy and security
 
-- Everything written to disk is encrypted with SQLCipher: messages, contacts, profile pictures and the linked device's keys. The master key is kept in the macOS Keychain, and each account uses a derived key.
+- Everything written to disk is encrypted with SQLCipher: messages, contacts, profile pictures and the linked device's keys. The master key is kept in the system's keyring (macOS Keychain, Windows Credential Manager, the session keyring on Linux), and each account uses a derived key.
 - The app **refuses to write** if the SQLite it was built with is not SQLCipher, rather than silently storing plain text.
-- Logs never contain message text. They live in `~/Library/Logs/ZapSpace/zapspace.log`, readable only by your user.
+- Logs never contain message text. On the Mac they live in `~/Library/Logs/ZapSpace/zapspace.log`, readable only by your user; the Windows and Linux paths are in the table under [Link a number](#link-a-number).
 - No telemetry and no project server: the app talks to WhatsApp and, when you ask for a link preview, to the linked site.
 
 To report a security problem, see [SECURITY.md](SECURITY.md).
 
 ## What has not been verified yet
 
-The author uses the app with real accounts every day, but not everything has been through that test:
+The author uses the app with real accounts every day, on the Mac, but not everything has been through that test:
 
-- **Voice calls** work with a real account. **Video** calls connect with a real account; the fix for the rotation of the received picture and sending at 30 frames per second have not been checked on a real call yet. **Group calls** were tested only against the simulation, never with a real account. The microphone's sound goes through echo cancellation, noise suppression and level control (WebRTC's voice processing, in Rust); how well it works on a real call over loudspeakers still has to be checked.
+- **Windows and Linux.** What is checked is what continuous integration runs on every change: the build, every test, `clippy` with no warnings, the installer installed on a clean machine and the camera helper with made-up pictures (on Linux, also with the kernel's test camera and a real keyring). Use with a real account on those systems is not on record here the way the Mac's is.
+- **Voice calls** work with a real account. **Video** calls connect with a real account; the fix for the rotation of the received picture and sending at 30 frames per second have not been checked on a real call yet. **Group calls** were tested only against the simulation, never with a real account. The microphone's sound goes through echo cancellation, noise suppression and level control (WebRTC's voice processing, in Rust), checked on a real call on the Mac; on Windows and Linux the same code has not been heard on a call yet.
 - **Quoted replies**, **replying to a status** and **clicking a notification** were tested only against the simulation. A quoted reply is text only: an attachment still goes out without the quote. Liking a status sends a 💚 reply in the chat with that person, not WhatsApp's own like, which the library does not offer yet.
+- The **right-click menu** of the list, **leave and delete a group** and the **sound per number** were checked on the Mac with a real account.
 - **Sending a contact card**, **mentions in an attachment's caption**, **message info** (who read it), the **admins-only group** notice and clearing **unread when you answer from the phone** were tested only against the simulation.
 - The **account settings** (privacy, blocked contacts, name and about) were tested only against the simulation. Deleting a chat on WhatsApp works with a real account.
 - **Intel Macs** and older macOS versions are untested.
@@ -147,7 +220,7 @@ The author uses the app with real accounts every day, but not everything has bee
 
 ## How it is built
 
-A Cargo workspace of eight crates. The engine does not depend on the interface, and everything is tested against an in-memory fake WhatsApp, with no network.
+A Cargo workspace of nine crates. The engine does not depend on the interface, and everything is tested against an in-memory fake WhatsApp, with no network. The same code builds on all three systems; what belongs to each one sits behind `cfg`.
 
 | Crate | Role |
 | --- | --- |
@@ -159,6 +232,7 @@ A Cargo workspace of eight crates. The engine does not depend on the interface, 
 | `zapspace-editor` | The photo editor, without an interface |
 | `zapspace-cli` | The `zapspace` command line tool (demo, link, run) |
 | `zapspace-ui` | The window, drawn with egui |
+| `zapspace-webcam` | Helper for video calls on Windows and Linux: opens the webcam and encodes and decodes H.264 |
 
 The in-depth documents are in Portuguese: [architecture](docs/ARQUITETURA.md), [media](docs/MIDIA.md) and the [user guide](docs/GUIA.md).
 
@@ -172,7 +246,7 @@ cargo test --workspace
 cargo clippy --workspace --all-targets
 ```
 
-About 470 tests, all without network and without a window. `cargo build` without `-p zapspace-ui` leaves the window out and builds just the engine in seconds. The development `target/` directory takes several GB.
+About 530 tests, all without network and without a window. On every change to `main`, GitHub Actions builds, tests, runs `clippy` with warnings as errors and makes the installer on Windows (`.github/workflows/windows.yml`) and on Ubuntu 22.04 (`.github/workflows/linux.yml`). `cargo build` without `-p zapspace-ui` leaves the window out and builds just the engine in seconds. The development `target/` directory takes several GB.
 
 Want to contribute? Read [CONTRIBUTING.md](CONTRIBUTING.md).
 
