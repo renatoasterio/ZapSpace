@@ -6,7 +6,7 @@ name: Windows
 
 on:
   push:
-    branches: [main, feature/windows-support]
+    branches: [main, feature/windows-support, feature/windows-webcam]
   pull_request:
   workflow_dispatch:
 
@@ -51,8 +51,8 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked --keep-going -- -D warnings
 
-      - name: Release build of the window
-        run: cargo build --release --locked -p zapspace-ui -p zapspace-cli
+      - name: Release build of the window and its camera helper
+        run: cargo build --release --locked -p zapspace-ui -p zapspace-cli -p zapspace-webcam
 
       - uses: actions/upload-artifact@v4
         with:
@@ -74,6 +74,19 @@ jobs:
           $version = (cargo metadata --no-deps --format-version 1 --locked | ConvertFrom-Json).packages |
             Where-Object name -eq 'zapspace-ui' | Select-Object -ExpandProperty version
           & $iscc /Qp "/DAppVersion=$version" "/DSource=$PWD\target\release" packaging\windows\ZapSpace.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # The installed copy, as a user gets it: installed silently for this user, then its
+      # camera helper is run with made-up pictures (the runner has no camera) and must give
+      # encoded pictures and the user's own small one, the way a call reads them.
+      - name: Install and check the camera helper
+        run: |
+          $setup = Get-ChildItem target\installer\*.exe | Select-Object -First 1
+          Start-Process -FilePath $setup.FullName -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER' -Wait
+          $app = "$env:LOCALAPPDATA\Programs\ZapSpace"
+          if (-not (Test-Path "$app\ZapSpace.exe")) { throw "ZapSpace.exe was not installed" }
+          if (-not (Test-Path "$app\zapspace-webcam.exe")) { throw "zapspace-webcam.exe was not installed" }
+          python scripts/check-webcam.py "$app\zapspace-webcam.exe" --pretend
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - uses: actions/upload-artifact@v4

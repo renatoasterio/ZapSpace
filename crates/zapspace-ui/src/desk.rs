@@ -15,6 +15,10 @@
 //!   banner is asked of the system through `osascript` instead, where it shows as coming
 //!   from the script runner. Either way the text goes through a pipe, never on the
 //!   command line, where any process of the machine could read it.
+//! * On Linux the banner is the desktop's own notification, asked over D-Bus (the
+//!   `org.freedesktop.Notifications` service every desktop has), and a click on it comes
+//!   back the same way. The count goes to the Ubuntu Dock (and the docks that read the
+//!   same `LauncherEntry` signal) beside the icon, and the window asks for attention.
 //! * A banner says who wrote and to which number, never what was written: it
 //!   appears on a locked screen too.
 
@@ -62,7 +66,7 @@ pub struct Desk {
     #[cfg(target_os = "macos")]
     item: Option<objc2::rc::Retained<objc2_app_kit::NSStatusItem>>,
     /// The window, to make its taskbar button flash when a message arrives.
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     window: OnceLock<eframe::egui::Context>,
 }
 
@@ -76,7 +80,7 @@ impl Desk {
             next_token: 1,
             #[cfg(target_os = "macos")]
             item: None,
-            #[cfg(windows)]
+            #[cfg(not(target_os = "macos"))]
             window: OnceLock::new(),
         }
     }
@@ -89,6 +93,10 @@ impl Desk {
         self.shown = Some(counts.clone());
         #[cfg(target_os = "macos")]
         self.show_mac(counts);
+        #[cfg(target_os = "linux")]
+        if let Some(notifier) = &self.notifier {
+            notifier.count(counts.chats);
+        }
     }
 
     /// Asks the system for a banner for each message, a few at most.
@@ -117,10 +125,15 @@ impl Desk {
         if !elsewhere.is_empty() {
             self.banners_elsewhere(&elsewhere);
         }
+        // Linux: the window's button in the dock or the panel asks to be looked at too.
+        #[cfg(target_os = "linux")]
+        if !alerts.is_empty() {
+            self.ask_attention();
+        }
     }
 
     /// The Mac's other way: a banner of `osascript`, which shows as coming from the Script Editor.
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     fn banners_elsewhere(&self, alerts: &[&Alert]) {
         for alert in alerts {
             banner(&banner_script(alert));
@@ -132,6 +145,17 @@ impl Desk {
     #[cfg(windows)]
     fn banners_elsewhere(&self, alerts: &[&Alert]) {
         toast::show(alerts);
+        self.ask_attention();
+    }
+
+    /// Linux with no notification service: only the window asks for attention, which
+    /// [`Self::alert`] does anyway.
+    #[cfg(target_os = "linux")]
+    fn banners_elsewhere(&self, _alerts: &[&Alert]) {}
+
+    /// The window's taskbar or dock button flashes until the window is looked at.
+    #[cfg(not(target_os = "macos"))]
+    fn ask_attention(&self) {
         if let Some(window) = self.window.get() {
             window.send_viewport_cmd(eframe::egui::ViewportCommand::RequestUserAttention(
                 eframe::egui::UserAttentionType::Informational,
@@ -144,7 +168,7 @@ impl Desk {
         if let Some(notifier) = &self.notifier {
             let _ = notifier.shared.wake.set(ctx.clone());
         }
-        #[cfg(windows)]
+        #[cfg(not(target_os = "macos"))]
         let _ = self.window.set(ctx.clone());
     }
 
@@ -236,10 +260,21 @@ struct Orders {
 /// How many banners wait for the helper to come up.
 const HELD_MOST: usize = 16;
 
-/// The helper and the two ends it is talked to by.
+/// The helper and the two ends it is talked to by (on Linux, the thread that talks to the
+/// desktop's notification service).
 struct Notifier {
-    orders: Arc<Mutex<Orders>>,
+    way: Way,
     shared: Arc<NotifierShared>,
+}
+
+/// How banners reach whoever shows them.
+enum Way {
+    /// The Mac's helper, through its pipe.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "the Mac's helper"))]
+    Pipe(Arc<Mutex<Orders>>),
+    /// The thread that holds the D-Bus connection.
+    #[cfg(target_os = "linux")]
+    Bus(std::sync::mpsc::Sender<bus::Order>),
 }
 
 impl Notifier {
@@ -249,8 +284,24 @@ impl Notifier {
         path.join("Contents/MacOS/zapspace-notify").is_file().then_some(path)
     }
 
+    /// Linux: the thread that talks to the desktop's notification service.
+    #[cfg(target_os = "linux")]
+    fn start_bus() -> Option<Self> {
+        let shared = Arc::new(NotifierShared::default());
+        let orders = bus::start(shared.clone())?;
+        Some(Self { way: Way::Bus(orders), shared })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn start_bus() -> Option<Self> {
+        None
+    }
+
     fn start() -> Option<Self> {
-        // The helper, its pipes and `open` are macOS's; elsewhere banners are not there yet.
+        if cfg!(target_os = "linux") {
+            return Self::start_bus();
+        }
+        // The helper, its pipes and `open` are macOS's; Windows shows its toasts another way.
         if !cfg!(target_os = "macos") {
             return None;
         }
@@ -315,9 +366,21 @@ impl Notifier {
                 Err(_) => orders.gone = true,
             }
         });
-        Some(Self { orders, shared })
+        Some(Self { way: Way::Pipe(orders), shared })
     }
 
+    /// Tells the dock how many chats wait.
+    #[cfg(target_os = "linux")]
+    fn count(&self, chats: u32) {
+        if let Way::Bus(orders) = &self.way {
+            let _ = orders.send(bus::Order::Count(chats));
+        }
+    }
+
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(clippy::infallible_destructuring_match, reason = "only Linux has a second way")
+    )]
     fn post(&self, token: u64, alert: &Alert) -> Posted {
         {
             let state = lock(&self.shared.state);
@@ -328,8 +391,19 @@ impl Notifier {
                 return Posted::Refused;
             }
         }
+        let orders = match &self.way {
+            Way::Pipe(orders) => orders,
+            #[cfg(target_os = "linux")]
+            Way::Bus(orders) => {
+                return if orders.send(bus::Order::Banner(token, alert.clone())).is_ok() {
+                    Posted::Sent
+                } else {
+                    Posted::Unavailable
+                };
+            }
+        };
         let line = banner_line(token, alert);
-        let mut guard = lock(&self.orders);
+        let mut guard = lock(orders);
         let orders = &mut *guard;
         if orders.gone {
             return Posted::Unavailable;
@@ -351,11 +425,15 @@ impl Notifier {
 }
 
 impl Drop for Notifier {
+    #[cfg_attr(not(target_os = "linux"), allow(irrefutable_let_patterns, reason = "only Linux has a second way"))]
     fn drop(&mut self) {
-        // Closing its input is how the helper is told to go.
-        let mut orders = lock(&self.orders);
-        orders.pipe = None;
-        orders.gone = true;
+        // Closing its input is how the helper is told to go. The D-Bus thread goes once
+        // the last sender of its orders is dropped.
+        if let Way::Pipe(orders) = &self.way {
+            let mut orders = lock(orders);
+            orders.pipe = None;
+            orders.gone = true;
+        }
     }
 }
 
@@ -412,7 +490,7 @@ fn banner_line(token: u64, alert: &Alert) -> String {
 }
 
 /// What the menu bar says: the name, and how many chats wait.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "the Windows tray will say the same"))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "a tray icon would say the same"))]
 fn bar_title(chats: u32) -> String {
     match chats {
         0 => "ZapSpace".to_owned(),
@@ -421,7 +499,7 @@ fn bar_title(chats: u32) -> String {
 }
 
 /// The lines of the menu under the menu bar item.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "the Windows tray will say the same"))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "a tray icon would say the same"))]
 fn menu_lines(counts: &Counts) -> Vec<String> {
     if counts.accounts.is_empty() {
         return vec!["Nenhuma conversa não lida".to_owned()];
@@ -438,7 +516,7 @@ fn menu_lines(counts: &Counts) -> Vec<String> {
 
 /// A string as AppleScript wants it written. What could end the string or
 /// start a new line is taken out, so that a contact's name is only ever text.
-#[cfg_attr(windows, allow(dead_code, reason = "the Mac's banners; tested everywhere"))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "the Mac's banners; tested everywhere"))]
 fn quoted(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 2);
     out.push('"');
@@ -452,7 +530,7 @@ fn quoted(text: &str) -> String {
     out
 }
 
-#[cfg_attr(windows, allow(dead_code, reason = "the Mac's banners; tested everywhere"))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "the Mac's banners; tested everywhere"))]
 fn banner_script(alert: &Alert) -> String {
     format!(
         "display notification {} with title {} subtitle {}\n",
@@ -463,11 +541,8 @@ fn banner_script(alert: &Alert) -> String {
 }
 
 /// Hands the script to the system's runner and does not wait for it.
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 fn banner(script: &str) {
-    if !cfg!(target_os = "macos") {
-        return;
-    }
     let spawned = Command::new("/usr/bin/osascript")
         .arg("-")
         .stdin(Stdio::piped())
@@ -484,6 +559,170 @@ fn banner(script: &str) {
     std::thread::spawn(move || {
         let _ = child.wait();
     });
+}
+
+/// Linux notifications, over the session's D-Bus: one thread holds the connection, posts
+/// what the window asks for and hears which notification was clicked.
+#[cfg(target_os = "linux")]
+mod bus {
+    use std::collections::VecDeque;
+    use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use dbus::Message;
+    use dbus::arg::{PropMap, RefArg, Variant};
+    use dbus::blocking::Connection;
+    use dbus::channel::Sender as _;
+    use dbus::message::MatchRule;
+
+    use super::{Alert, NotifierShared, TARGETS_KEPT, hear, lock};
+
+    /// The name of the `.desktop` file the package installs, which gives the
+    /// notifications and the dock their icon and name.
+    pub const DESKTOP_ID: &str = "zapspace";
+
+    const SERVICE: &str = "org.freedesktop.Notifications";
+    const PATH: &str = "/org/freedesktop/Notifications";
+
+    pub enum Order {
+        Banner(u64, Alert),
+        Count(u32),
+    }
+
+    pub fn start(shared: Arc<NotifierShared>) -> Option<Sender<Order>> {
+        let (orders, taken) = channel();
+        std::thread::Builder::new().name("zapspace-avisos".into()).spawn(move || run(&taken, &shared)).ok()?;
+        Some(orders)
+    }
+
+    fn run(orders: &Receiver<Order>, shared: &NotifierShared) {
+        let Ok(bus) = Connection::new_session() else {
+            hear(shared, "U");
+            return;
+        };
+        let clicked: Arc<Mutex<Vec<u32>>> = Arc::default();
+        let heard = clicked.clone();
+        let rule = MatchRule::new_signal(SERVICE, "ActionInvoked");
+        // Without it clicks are not heard, and banners are still shown.
+        let _ = bus.add_match(rule, move |(id, action): (u32, String), _: &Connection, _: &Message| {
+            if action == "default" {
+                lock(&heard).push(id);
+            }
+            true
+        });
+        // The notifications posted, by the server's number for each, with the token of each.
+        let mut posted: VecDeque<(u32, u64)> = VecDeque::new();
+        loop {
+            // Nothing can be clicked before anything is posted: until then, only wait for orders.
+            let order = if posted.is_empty() {
+                orders.recv().map_err(|_| RecvTimeoutError::Disconnected)
+            } else {
+                orders.recv_timeout(Duration::from_millis(500))
+            };
+            match order {
+                Ok(Order::Banner(token, alert)) => match notify(&bus, &alert) {
+                    Ok(id) => {
+                        posted.push_back((id, token));
+                        while posted.len() > TARGETS_KEPT {
+                            posted.pop_front();
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!("the desktop showed no notification: {error}");
+                        hear(shared, "U");
+                    }
+                },
+                Ok(Order::Count(chats)) => {
+                    if let Some(signal) = launcher(chats) {
+                        let _ = bus.send(signal);
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+            let _ = bus.process(Duration::ZERO);
+            let ids = std::mem::take(&mut *lock(&clicked));
+            for id in ids {
+                if let Some((_, token)) = posted.iter().find(|(known, _)| *known == id) {
+                    hear(shared, &format!("C {token}"));
+                }
+            }
+        }
+    }
+
+    fn variant<T: RefArg + 'static>(value: T) -> Variant<Box<dyn RefArg>> {
+        Variant(Box::new(value))
+    }
+
+    /// Posts one notification: the chat as its title, and that a message came to which
+    /// number. A click on it ("default") brings the chat up.
+    fn notify(bus: &Connection, alert: &Alert) -> Result<u32, dbus::Error> {
+        let mut hints = PropMap::new();
+        hints.insert("desktop-entry".into(), variant(DESKTOP_ID.to_owned()));
+        hints.insert("category".into(), variant("im.received".to_owned()));
+        let proxy = bus.with_proxy(SERVICE, PATH, Duration::from_secs(5));
+        let (id,): (u32,) = proxy.method_call(
+            SERVICE,
+            "Notify",
+            ("ZapSpace", 0_u32, DESKTOP_ID, summary(alert), body(alert), vec!["default", "Abrir"], hints, -1_i32),
+        )?;
+        Ok(id)
+    }
+
+    /// The signal the Ubuntu Dock reads the count beside the icon from.
+    fn launcher(chats: u32) -> Option<Message> {
+        let mut props = PropMap::new();
+        props.insert("count".into(), variant(i64::from(chats)));
+        props.insert("count-visible".into(), variant(chats > 0));
+        let signal =
+            Message::new_signal("/org/zapspace/ZapSpace", "com.canonical.Unity.LauncherEntry", "Update").ok()?;
+        Some(signal.append2(format!("application://{DESKTOP_ID}.desktop"), props))
+    }
+
+    pub use super::linux_text::{body, summary};
+}
+
+/// What a Linux notification says. A notification server may read the body as markup,
+/// so what could start a tag or an entity is written as one.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "Linux only; tested everywhere"))]
+mod linux_text {
+    use super::{Alert, part};
+
+    pub fn summary(alert: &Alert) -> String {
+        part(&alert.chat)
+    }
+
+    pub fn body(alert: &Alert) -> String {
+        let mut out = String::new();
+        for ch in format!("Nova mensagem · {}", part(&alert.account)).chars() {
+            match ch {
+                '&' => out.push_str("&amp;"),
+                '<' => out.push_str("&lt;"),
+                '>' => out.push_str("&gt;"),
+                other => out.push(other),
+            }
+        }
+        out
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use zapspace_model::{AccountId, Jid};
+
+        use super::*;
+
+        #[test]
+        fn a_name_is_only_ever_text_in_the_notification() {
+            let alert = Alert {
+                chat: "Ana <b>\nx".into(),
+                account: "Empresa & <i>Cia</i>\n".into(),
+                target: (AccountId::new(), Jid::new("5511911110001@s.whatsapp.net")),
+            };
+            assert_eq!(summary(&alert), "Ana <b>x");
+            assert_eq!(body(&alert), "Nova mensagem · Empresa &amp; &lt;i&gt;Cia&lt;/i&gt;");
+        }
+    }
 }
 
 /// Windows notifications ("toasts"), asked of the system's notification API through

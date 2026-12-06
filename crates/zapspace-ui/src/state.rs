@@ -190,6 +190,8 @@ pub struct AccountTab {
     members: HashMap<Jid, Vec<Person>>,
     /// When each of those groups was last asked about.
     members_asked: HashMap<Jid, Instant>,
+    /// The groups where only who runs them may write, and this account does not.
+    hushed: std::collections::HashSet<Jid>,
     /// The people chosen from the list while writing, per chat: what is sent is "@" and
     /// the digits of their address, not the name on screen.
     pointing: HashMap<Jid, Vec<Person>>,
@@ -219,8 +221,33 @@ pub struct Person {
     pub digits: String,
 }
 
+/// Who a message sent from here reached, as the sheet about it shows.
+pub struct ReachedInfo {
+    pub group: bool,
+    /// When it was sent, in full.
+    pub sent: String,
+    pub people: Vec<ReachedLine>,
+}
+
+/// One person a message reached: the best name known, and when, in full.
+pub struct ReachedLine {
+    pub name: String,
+    pub delivered: Option<String>,
+    pub read: Option<String>,
+    pub played: Option<String>,
+}
+
+/// Somebody whose contact card can be sent: a name and the digits of a phone number.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Card {
+    pub name: String,
+    pub phone: String,
+}
+
 /// A group whose members could not be told is asked about again after this long.
 const MEMBERS_AGAIN: Duration = Duration::from_secs(30);
+/// Who is in a group, and who may write in it, is asked about again after this long.
+const MEMBERS_STALE: Duration = Duration::from_secs(600);
 
 impl AccountTab {
     fn new(handle: AccountHandle) -> Self {
@@ -238,6 +265,7 @@ impl AccountTab {
             drafts: HashMap::new(),
             members: HashMap::new(),
             members_asked: HashMap::new(),
+            hushed: std::collections::HashSet::new(),
             pointing: HashMap::new(),
             settings: None,
             settings_state: SettingsState::Unasked,
@@ -498,6 +526,8 @@ pub struct Model {
     /// Messages of the chat on screen the user asked to take back for everyone, until
     /// the answer to "are you sure?": it cannot be undone.
     pub revoke_asked: Option<Vec<MessageId>>,
+    /// Who a message of the chat on screen reached, while the user is looking at that.
+    pub reached: Option<ReachedInfo>,
     /// What changed in the thread since the view last looked.
     change: Change,
     /// What the engine was last told the user is looking at.
@@ -545,6 +575,8 @@ pub struct Model {
     pub watching: Option<Watching>,
     /// The statuses whose picture was asked for, to be shown sharp.
     story_wanted: std::collections::HashSet<(AccountId, MessageId)>,
+    /// The statuses already looked at: they leave the row, and come back only by search.
+    stories_seen: std::collections::HashSet<(AccountId, MessageId)>,
     /// The last few of those pictures, until the view takes them.
     pub story_pictures: Vec<StoryPicture>,
     /// The number a conversation is being started with: the chat opens when it is found.
@@ -581,6 +613,7 @@ impl Model {
             replying: None,
             picked: None,
             revoke_asked: None,
+            reached: None,
             list_stale: true,
             all_selected: None,
             thread: None,
@@ -609,6 +642,7 @@ impl Model {
             stories_stale: true,
             watching: None,
             story_wanted: std::collections::HashSet::new(),
+            stories_seen: std::collections::HashSet::new(),
             story_pictures: Vec::new(),
             finding: None,
             status_reach: HashMap::new(),
@@ -856,6 +890,11 @@ impl Model {
                 let Some(members) = members else {
                     return;
                 };
+                if members.iter().any(|member| member.hushed) {
+                    tab.hushed.insert(chat.clone());
+                } else {
+                    tab.hushed.remove(&chat);
+                }
                 let (archive, own) = (tab.handle.archive(), tab.profile.phone.as_deref());
                 let mut people: Vec<Person> = members
                     .iter()
@@ -1457,6 +1496,9 @@ impl Model {
             return false;
         };
         let tab = &mut self.tabs[index];
+        if tab.hushed.contains(&jid) {
+            return false;
+        }
         let text = tab.drafts.get(&jid).map(|draft| draft.trim().to_owned()).unwrap_or_default();
         if text.is_empty() {
             return false;
@@ -1475,17 +1517,49 @@ impl Model {
     /// asked the first time, and again after a while when it did not answer.
     pub fn people_to_point_at(&mut self) -> Option<Vec<Person>> {
         let (index, jid) = self.current_chat().map(|(index, jid)| (index, jid.clone()))?;
+        self.people_of(index, jid)
+    }
+
+    /// The same, for the chat the files in the sheet go to: for their captions.
+    pub fn people_for_sheet(&mut self) -> Option<Vec<Person>> {
+        let target = self.attach.sheet.as_ref()?.target.clone();
+        let index = self.tabs.iter().position(|tab| tab.handle.id() == target.account)?;
+        self.people_of(index, target.chat)
+    }
+
+    fn people_of(&mut self, index: usize, jid: Jid) -> Option<Vec<Person>> {
         if !jid.is_group() {
             return None;
         }
+        self.ask_members_when_due(index, &jid);
+        Some(self.tabs[index].members.get(&jid).cloned().unwrap_or_default())
+    }
+
+    /// Asks the server who is in a group when that is not known (again soon, if it does
+    /// not answer) or was heard long ago: who may write there changes.
+    fn ask_members_when_due(&mut self, index: usize, jid: &Jid) {
         let tab = &mut self.tabs[index];
-        let known = tab.members.get(&jid);
-        let waited = tab.members_asked.get(&jid).is_none_or(|asked| asked.elapsed() >= MEMBERS_AGAIN);
-        if known.is_none() && waited && tab.link.is_online() {
+        let known = tab.members.contains_key(jid);
+        let since = tab.members_asked.get(jid).map(Instant::elapsed);
+        let due = since.is_none_or(|since| since >= if known { MEMBERS_STALE } else { MEMBERS_AGAIN });
+        if due && tab.link.is_online() {
             tab.members_asked.insert(jid.clone(), Instant::now());
-            tab.handle.ask_group_members(&jid);
+            tab.handle.ask_group_members(jid);
         }
-        Some(known.cloned().unwrap_or_default())
+    }
+
+    /// Whether the chat on screen is a group where only who runs it may write, and this
+    /// account does not. Looking asks the server who is in the group, when that is not
+    /// known or was heard long ago.
+    pub fn hushed_here(&mut self) -> bool {
+        let Some((index, jid)) = self.current_chat().map(|(index, jid)| (index, jid.clone())) else {
+            return false;
+        };
+        if !jid.is_group() {
+            return false;
+        }
+        self.ask_members_when_due(index, &jid);
+        self.tabs[index].hushed.contains(&jid)
     }
 
     /// The user chose somebody from the list while writing in the chat on screen.
@@ -1669,11 +1743,106 @@ impl Model {
         }
     }
 
+    // -- who a message reached -------------------------------------------------
+
+    /// Opens what is known of who a message of the chat on screen, sent from here, reached.
+    pub fn ask_reached(&mut self, id: &MessageId) {
+        let Some((index, chat)) = self.current_chat().map(|(index, chat)| (index, chat.clone())) else {
+            return;
+        };
+        let archive = self.tabs[index].handle.archive();
+        let Ok(Some(stored)) = archive.message(&chat, id) else {
+            return;
+        };
+        let full = |at: Option<Timestamp>| at.map(|at| self.clock.full(at));
+        let people = archive
+            .receipts(&chat, id)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|reached| ReachedLine {
+                name: reached
+                    .name
+                    .filter(|name| !name.trim().is_empty())
+                    .or_else(|| reached.phone.as_deref().map(format::pretty_digits))
+                    .or_else(|| format::phone_text(&reached.who))
+                    .unwrap_or_else(|| "Contato".to_owned()),
+                delivered: full(reached.delivered),
+                read: full(reached.read),
+                played: full(reached.played),
+            })
+            .collect();
+        self.reached =
+            Some(ReachedInfo { group: chat.is_group(), sent: self.clock.full(stored.message.timestamp), people });
+    }
+
+    // -- contact cards ---------------------------------------------------------
+
+    /// Everybody whose card can be sent from the chat on screen: the address book of its
+    /// account, and the people it talks to, each once, by name.
+    pub fn cards_to_share(&self) -> Vec<Card> {
+        let Some((tab, _)) = self.current_chat() else {
+            return Vec::new();
+        };
+        let tab = &self.tabs[tab];
+        let mut known = std::collections::HashSet::new();
+        let mut cards = Vec::new();
+        let digits_of = |jid: &Jid| {
+            (jid.server() == "s.whatsapp.net"
+                && !jid.user().is_empty()
+                && jid.user().bytes().all(|b| b.is_ascii_digit()))
+            .then(|| jid.user().to_owned())
+        };
+        for contact in tab.handle.archive().address_book().unwrap_or_default() {
+            let Some(phone) =
+                contact.phone.clone().filter(|phone| !phone.is_empty()).or_else(|| digits_of(&contact.jid))
+            else {
+                continue;
+            };
+            let Some(name) = contact.name.or(contact.push_name).filter(|name| !name.trim().is_empty()) else {
+                continue;
+            };
+            if known.insert(phone.clone()) {
+                cards.push(Card { name, phone });
+            }
+        }
+        for row in &tab.chats {
+            if let Some(phone) = digits_of(&row.chat.jid)
+                && known.insert(phone.clone())
+            {
+                cards.push(Card { name: row.title.clone(), phone });
+            }
+        }
+        cards.sort_by_cached_key(|card| format::fold(&card.name));
+        cards
+    }
+
+    /// Sends the cards of these people to the chat on screen, one message each.
+    pub fn share_contacts(&mut self, cards: &[Card]) {
+        if let Some((tab, chat)) = self.current_chat().map(|(tab, chat)| (tab, chat.clone()))
+            && !self.tabs[tab].hushed.contains(&chat)
+        {
+            for card in cards {
+                self.tabs[tab].handle.send_contact(&chat, &card.name, &card.phone);
+            }
+        }
+    }
+
+    /// Opens the chat with the person of a contact card somebody sent, from the account
+    /// of the chat on screen.
+    pub fn chat_with_card(&mut self, phone: &str) {
+        if let Some((tab, _)) = self.current_chat() {
+            self.start_chat(tab, phone);
+        }
+    }
+
     // -- attachments ---------------------------------------------------------
 
     /// Where an attachment would go if the user chose one now: the chat on screen.
     pub fn attach_target(&self) -> Option<Target> {
         let (index, jid) = self.current_chat()?;
+        if self.tabs[index].hushed.contains(jid) {
+            return None;
+        }
         Some(Target { account: self.tabs[index].handle.id(), chat: jid.clone() })
     }
 
@@ -1861,8 +2030,12 @@ impl Model {
             .and_then(|watching| self.stories.get(watching.story))
             .map(|story| (story.account, story.sender.clone(), self.watching.map_or(0, |watching| watching.item)));
         let mut stories: Vec<Story> = Vec::new();
+        self.stories_seen.clear();
         for tab in &self.tabs {
             let account = tab.handle.id();
+            if let Ok(seen) = tab.handle.archive().stories_seen() {
+                self.stories_seen.extend(seen.into_iter().map(|id| (account, id)));
+            }
             let Ok(posts) = tab.handle.archive().stories(since) else {
                 continue;
             };
@@ -2073,10 +2246,50 @@ impl Model {
         }
     }
 
-    /// Shows what a person posted, from their first post of the day.
+    /// Whether a person posted something the user has not looked at yet.
+    pub fn story_fresh(&self, story: &Story) -> bool {
+        story.items.iter().any(|post| self.story_post_fresh(story.account, &post.message))
+    }
+
+    fn story_post_fresh(&self, account: AccountId, post: &Message) -> bool {
+        !post.from_me && !self.stories_seen.contains(&(account, post.id.clone()))
+    }
+
+    /// Whether the row of statuses shows this one. Without a search: one's own, and what
+    /// was not looked at yet. With one: whoever it names, looked at or not.
+    pub fn story_listed(&self, index: usize) -> bool {
+        let Some(story) = self.stories.get(index) else {
+            return false;
+        };
+        if !self.story_in_scope(story) {
+            return false;
+        }
+        let query = format::fold(self.search.trim());
+        if query.is_empty() {
+            story.items[0].message.from_me || self.story_fresh(story)
+        } else {
+            format::contains_all_words(&format::fold(&story.name), &query)
+        }
+    }
+
+    /// Remembers that a status was looked at, for good.
+    pub fn see_story_post(&mut self, account: AccountId, post: &Message) {
+        if post.from_me || !self.stories_seen.insert((account, post.id.clone())) {
+            return;
+        }
+        if let Some(tab) = self.tabs.iter().find(|tab| tab.handle.id() == account) {
+            // If it cannot be written, the status only comes back after a restart.
+            let _ = tab.handle.archive().see_story(&post.id, post.timestamp);
+        }
+    }
+
+    /// Shows what a person posted, from the first post not looked at yet (or from the
+    /// first of the day, when all were).
     pub fn watch(&mut self, story: usize) {
-        if story < self.stories.len() {
-            self.watching = Some(Watching { story, item: 0 });
+        if let Some(found) = self.stories.get(story) {
+            let item =
+                found.items.iter().position(|post| self.story_post_fresh(found.account, &post.message)).unwrap_or(0);
+            self.watching = Some(Watching { story, item });
         }
     }
 
@@ -2141,7 +2354,7 @@ impl Model {
         } else if !forward && item > 0 {
             self.watching = Some(Watching { story, item: item - 1 });
         } else {
-            let in_scope = |index: &usize| self.story_in_scope(&self.stories[*index]);
+            let in_scope = |index: &usize| self.story_listed(*index);
             let next = if forward {
                 (story + 1..self.stories.len()).find(in_scope).map(|story| Watching { story, item: 0 })
             } else {
@@ -2863,7 +3076,7 @@ fn matches_query(query: &str, row: &ChatRow) -> bool {
 /// phone number when the digits are of the address that hides it. `None` for a stranger.
 /// Writes "@" and the digits of the address where the text has "@" and the name of
 /// somebody chosen from the list: that is how WhatsApp points at a person.
-fn point_by_address(mut text: String, mut chosen: Vec<Person>) -> String {
+pub(crate) fn point_by_address(mut text: String, mut chosen: Vec<Person>) -> String {
     // A name that starts with another is looked for first.
     chosen.sort_by_key(|person| std::cmp::Reverse(person.name.len()));
     for person in &chosen {
@@ -3174,6 +3387,85 @@ mod tests {
     }
 
     #[test]
+    fn a_status_already_looked_at_leaves_the_row_and_comes_back_by_search() {
+        let mut fixture = Fixture::new();
+        fixture.settle();
+        let post = |name: &str, who: &str, words: &str| {
+            let mut post = zapspace_wa::mock::fake_incoming(&jid(Jid::STATUS), name, Duration::ZERO);
+            post.sender = jid(who);
+            post.text = Some(words.to_owned());
+            post
+        };
+        fixture.servers[EMPRESA].deliver(vec![post("Ana Souza", ANA, "um"), post("Bruno Lima", BRUNO, "dois")]);
+        fixture.settle();
+        let listed = |model: &Model| -> Vec<String> {
+            (0..model.stories.len()).filter(|&i| model.story_listed(i)).map(|i| model.stories[i].name.clone()).collect()
+        };
+        let mut both = listed(&fixture.model);
+        both.sort();
+        assert_eq!(both, ["Ana Souza", "Bruno Lima"]);
+        assert!(fixture.model.tabs[EMPRESA].chats.iter().all(|row| row.chat.unread == 0 || !row.chat.jid.is_status()));
+
+        // Looking at one takes it from the row, and it stays out after everything is read again.
+        let ana = fixture.model.stories.iter().position(|story| story.name == "Ana Souza").unwrap();
+        let (account, seen) = (fixture.model.stories[ana].account, fixture.model.stories[ana].items[0].message.clone());
+        fixture.model.see_story_post(account, &seen);
+        assert_eq!(listed(&fixture.model), ["Bruno Lima"]);
+        fixture.model.reload_stories();
+        assert_eq!(listed(&fixture.model), ["Bruno Lima"]);
+
+        // Searching for the person brings it back, to be seen again.
+        fixture.model.search = "ana".into();
+        assert_eq!(listed(&fixture.model), ["Ana Souza"]);
+        fixture.model.search.clear();
+
+        // Something new from the same person shows them again, starting at what is new.
+        fixture.servers[EMPRESA].deliver(vec![post("Ana Souza", ANA, "três")]);
+        fixture.settle();
+        let ana = fixture.model.stories.iter().position(|story| story.name == "Ana Souza").unwrap();
+        assert!(fixture.model.story_listed(ana));
+        fixture.model.watch(ana);
+        assert_eq!(fixture.model.watching, Some(Watching { story: ana, item: 1 }));
+    }
+
+    #[test]
+    fn a_group_only_its_admins_write_in_takes_nothing_and_a_contact_card_goes_out() {
+        let mut fixture = Fixture::new();
+        fixture.settle();
+        let group = jid("120363111111111111@g.us");
+        let said = zapspace_wa::mock::fake_incoming(&group, "Ana Souza", Duration::ZERO);
+        fixture.servers[EMPRESA].deliver(vec![said]);
+        let member = |address: &str, hushed: bool| zapspace_wa::GroupMember { jid: jid(address), phone: None, hushed };
+        fixture.servers[EMPRESA]
+            .set_group_members(&group, vec![member(ANA, false), member("5511955554444@s.whatsapp.net", true)]);
+        fixture.settle();
+        fixture.model.open_chat(EMPRESA, &group);
+        assert!(!fixture.model.hushed_here(), "not known yet: the server is asked");
+        fixture.settle();
+        assert!(fixture.model.hushed_here());
+        *fixture.model.draft_mut().unwrap() = "oi".into();
+        assert!(!fixture.model.send_draft());
+        assert!(fixture.model.attach_target().is_none());
+        fixture.settle();
+        assert!(fixture.servers[EMPRESA].sent().is_empty());
+
+        // In a chat that takes messages, a card goes out as a name over a number.
+        fixture.model.open_chat(EMPRESA, &jid(ANA));
+        assert!(!fixture.model.hushed_here());
+        let cards = fixture.model.cards_to_share();
+        assert!(cards.iter().any(|card| card.name == "Bruno Lima"), "{cards:?}");
+        fixture.model.share_contacts(&[Card { name: "Bruno Lima".into(), phone: "5511977776666".into() }]);
+        fixture.settle();
+        let sent = fixture.servers[EMPRESA].sent();
+        assert_eq!(sent.len(), 1);
+        assert_eq!((sent[0].chat.clone(), sent[0].text.as_str()), (jid(ANA), "Bruno Lima\n+5511977776666"));
+        let last = fixture.model.thread.as_ref().unwrap().rows().last().unwrap().message.clone();
+        assert_eq!((last.kind, last.status), (zapspace_model::MessageKind::Contact, DeliveryStatus::Sent));
+        let row = fixture.model.tabs[EMPRESA].chats.iter().find(|row| row.chat.jid == jid(ANA)).unwrap();
+        assert_eq!(row.preview, "Você: Contato: Bruno Lima");
+    }
+
+    #[test]
     fn people_pointed_at_in_a_group_are_shown_by_name() {
         use zapspace_model::ContactInfo;
 
@@ -3293,7 +3585,7 @@ mod tests {
         let group = jid("120363111111111111@g.us");
         let said = zapspace_wa::mock::fake_incoming(&group, "Ana Souza", Duration::ZERO);
         fixture.servers[EMPRESA].deliver(vec![said]);
-        let member = |address: &str| zapspace_wa::GroupMember { jid: jid(address), phone: None };
+        let member = |address: &str| zapspace_wa::GroupMember { jid: jid(address), phone: None, hushed: false };
         fixture.servers[EMPRESA].set_group_members(&group, vec![member(ANA), member(BRUNO)]);
         fixture.servers[EMPRESA].answer_calls_after(Some(Duration::from_millis(400)));
         fixture.settle();

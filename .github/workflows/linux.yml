@@ -1,0 +1,133 @@
+# Builds and tests ZapSpace on Linux. The project is developed on a Mac, so this is
+# where the Linux port is compiled at all: every push checks that it still builds, that
+# the tests pass there, and leaves the window and its .deb package to download and try.
+#
+# It runs on Ubuntu 22.04 on purpose: a program built against its C library also runs on
+# every later Ubuntu (24.04, 26.04), and on Debian 12 and Mint 21 and later.
+name: Linux
+
+on:
+  push:
+    branches: [main, feature/linux-support]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      # What the build links against: D-Bus (keyring, notifications), ALSA (sound) and,
+      # for the window, the X11 and Wayland headers winit asks pkg-config for. libopus is
+      # compiled with CMake, which the runner already has; OpenH264 (video calls) with
+      # nasm for its fast paths. The test session gets a D-Bus
+      # and a keyring of its own, so the Secret Service is really used.
+      - name: Packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libdbus-1-dev libasound2-dev libxkbcommon-dev libwayland-dev \
+            libx11-dev libxcursor-dev libxrandr-dev libxi-dev \
+            dbus-x11 gnome-keyring nasm
+          cmake --version
+
+      - name: Build
+        run: cargo build --workspace --all-targets --locked
+
+      - name: Test
+        run: cargo test --workspace --locked --no-fail-fast
+
+      # The master key really goes through the Secret Service: a keyring is unlocked in a
+      # D-Bus session of its own, and a key is made, read back and removed.
+      - name: Keyring
+        run: |
+          dbus-run-session -- sh -c '
+            echo test | gnome-keyring-daemon --unlock --components=secrets >/dev/null
+            cargo test --locked -p zapspace-core --lib -- --ignored keyring
+          '
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked --keep-going -- -D warnings
+
+      - name: Release build of the window
+        run: cargo build --release --locked -p zapspace-ui -p zapspace-cli -p zapspace-webcam
+
+      - name: What the window links against
+        run: |
+          ldd target/release/zapspace-ui
+          ldd target/release/zapspace-webcam
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zapspace-linux-x64
+          path: |
+            target/release/zapspace-ui
+            target/release/zapspace-webcam
+            target/release/zapspace
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Package
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 --locked \
+            | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"]=="zapspace-ui"))')
+          packaging/linux/build-deb.sh "$version" target/release target/installer
+          dpkg-deb --info target/installer/*.deb
+          dpkg-deb --contents target/installer/*.deb
+
+      # The package installs on a clean system with what it says it needs.
+      - name: Install the package
+        run: |
+          sudo apt-get install -y ./target/installer/*.deb
+          test -x /usr/bin/zapspace
+          test -x /usr/bin/zapspace-webcam
+          scripts/check-webcam.py /usr/bin/zapspace-webcam --pretend
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zapspace-linux-deb
+          path: target/installer/*.deb
+          if-no-files-found: error
+          retention-days: 14
+
+      # The video of a call with a real Video4Linux2 camera: the kernel's own test camera
+      # (vivid), which draws a moving test picture in YUYV, the shape most webcams give.
+      # Without it in this kernel, a virtual one (v4l2loopback, built from its source: the
+      # package of Ubuntu 22.04 is too old for this kernel) is fed the same by ffmpeg. The
+      # installed helper must take, encode and show its pictures.
+      - name: Camera
+        run: |
+          if sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)" &&
+             sudo modprobe vivid n_devs=1 node_types=0x1 num_inputs=1 input_types=0x0; then
+            echo "camera: vivid"
+          else
+            sudo apt-get install -y --no-install-recommends "linux-headers-$(uname -r)" ffmpeg
+            git clone --depth 1 --branch v0.13.2 https://github.com/umlaeute/v4l2loopback.git "$RUNNER_TEMP/v4l2loopback"
+            make -C "$RUNNER_TEMP/v4l2loopback"
+            sudo insmod "$RUNNER_TEMP/v4l2loopback/v4l2loopback.ko" devices=1 video_nr=0 exclusive_caps=1
+            sudo chmod a+rw /dev/video0
+            ffmpeg -loglevel error -re -f lavfi -i testsrc=size=640x480:rate=30 -pix_fmt yuyv422 -f v4l2 /dev/video0 &
+            sleep 3
+            echo "camera: v4l2loopback"
+          fi
+          sudo chmod a+rw /dev/video*
+          ls -l /dev/video*
+          scripts/check-webcam.py /usr/bin/zapspace-webcam

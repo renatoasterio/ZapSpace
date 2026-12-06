@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=ZapSpace
+GenericName=Mensagens
+Comment=Vários números de WhatsApp numa janela só
+Exec=zapspace
+Icon=zapspace
+Terminal=false
+Categories=Network;InstantMessaging;Chat;
+Keywords=whatsapp;mensagens;chat;
+StartupNotify=true
+StartupWMClass=zapspace
+SingleMainWindow=true

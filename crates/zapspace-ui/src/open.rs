@@ -7,14 +7,16 @@
 //! Downloads folder.
 //!
 //! On the Mac, playing and Quick Look are done by the system's own tools (`afplay`, `qlmanage`),
-//! as child processes: no codec of ours, and no memory of ours either. Windows has neither:
-//! see [`crate::speaker`] for sound, and [`show`] for documents.
+//! as child processes: no codec of ours, and no memory of ours either. Windows and Linux have
+//! neither: see [`crate::speaker`] for sound, and [`show`] for documents.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-#[cfg(not(windows))]
+use std::process::Child;
+#[cfg(not(target_os = "linux"))]
+use std::process::Command;
+#[cfg(target_os = "macos")]
 use std::process::Stdio;
-use std::process::{Child, Command};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -202,9 +204,9 @@ impl Opened {
                 Next::PrepareSound { key, path }
             }
             // A film plays inside the window, never in a program of the system: in the status
-            // it belongs to, or in the viewer. Windows has no helper that plays one in the
-            // window: there the film player of the system has it (see `show`).
-            Want::Look if is_film(&path) && !cfg!(windows) => {
+            // it belongs to, or in the viewer. Windows and Linux have no helper that plays
+            // one in the window: there the film player of the system has it (see `show`).
+            Want::Look if is_film(&path) && cfg!(target_os = "macos") => {
                 if key.chat == Jid::new(Jid::STATUS) {
                     self.story_reel = Some((key, path));
                 } else {
@@ -296,7 +298,7 @@ impl Opened {
 
 /// Shows a document without opening it. Quick Look only shows: unlike opening the file,
 /// it never runs what a document carries.
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 fn show(path: &Path) -> Option<Child> {
     Command::new("qlmanage")
         .arg("-p")
@@ -324,6 +326,19 @@ fn show(path: &Path) -> Option<Child> {
         std::thread::spawn(move || {
             let _ = child.wait();
         });
+    }
+    None
+}
+
+/// Linux has no Quick Look either: a document is shown selected in the file manager, and
+/// opening it is the user's own choice; a film is opened in the system's player. Neither
+/// is kept to close.
+#[cfg(target_os = "linux")]
+fn show(path: &Path) -> Option<Child> {
+    if is_film(path) {
+        crate::xdg::open_elsewhere(path);
+    } else {
+        crate::xdg::show_in_folder(path);
     }
     None
 }

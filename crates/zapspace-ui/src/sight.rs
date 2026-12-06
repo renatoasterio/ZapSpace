@@ -2,7 +2,9 @@
 //!
 //! The camera and the codec are the system's: a small helper (`helper/camera.swift`, built
 //! next to this binary as `zapspace-camera`) opens the camera, encodes what it sees as
-//! H.264 and decodes what the other side sends. Here its pipes are joined to the channels
+//! H.264 and decodes what the other side sends. Linux and Windows have their own helper, in
+//! Rust, that speaks the same (the `zapspace-webcam` crate: Video4Linux2 or Media Foundation,
+//! and OpenH264). Here its pipes are joined to the channels
 //! the engine carries the call's pictures by, and the newest picture of each side is kept
 //! for the view to draw. Nothing is stored: the helper goes away with the call, and the
 //! camera's light with it.
@@ -48,9 +50,18 @@ pub enum Trouble {
 impl Trouble {
     pub fn text(self) -> &'static str {
         match self {
-            Self::Denied => {
+            Self::Denied if cfg!(target_os = "macos") => {
                 "O macOS não deixou o ZapSpace usar a câmera. Libere em Ajustes do Sistema › Privacidade e \
                  Segurança › Câmera. A ligação segue com voz."
+            }
+            Self::Denied if cfg!(windows) => {
+                "O Windows não deixou o ZapSpace usar a câmera. Libere em Configurações › Privacidade e \
+                 segurança › Câmera, e ligue o acesso dos aplicativos da área de trabalho. A ligação segue \
+                 com voz."
+            }
+            Self::Denied => {
+                "O sistema não deixou o ZapSpace abrir a câmera. Confira se o seu usuário está no grupo \
+                 \"video\" (sudo usermod -aG video $USER e entre de novo). A ligação segue com voz."
             }
             Self::NoCamera => "Nenhuma câmera foi encontrada neste computador. A ligação segue com voz.",
             Self::Encoder => "O vídeo da câmera não pôde ser preparado. A ligação segue com voz.",
@@ -74,11 +85,14 @@ enum Step {
     Other,
 }
 
-/// Where the helper is: beside this binary, unless `ZAPSPACE_CAMERA_HELPER` says otherwise.
+/// The helper's name: the Mac's in Swift, or the one in Rust elsewhere.
+const HELPER: &str = if cfg!(target_os = "macos") { "zapspace-camera" } else { "zapspace-webcam" };
+
+/// Where the helper is (with `.exe` on Windows): beside this binary, unless `ZAPSPACE_CAMERA_HELPER` says otherwise.
 pub fn helper() -> Option<PathBuf> {
     let path = match std::env::var_os("ZAPSPACE_CAMERA_HELPER") {
         Some(path) => PathBuf::from(path),
-        None => std::env::current_exe().ok()?.parent()?.join("zapspace-camera"),
+        None => std::env::current_exe().ok()?.parent()?.join(format!("{HELPER}{}", std::env::consts::EXE_SUFFIX)),
     };
     path.is_file().then_some(path)
 }
@@ -246,6 +260,13 @@ impl Sight {
         let mut command = Command::new(helper()?);
         if pretend {
             command.arg("--pretend");
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            /// `CREATE_NO_WINDOW`: the helper is a console program, and the window has no console.
+            const NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(NO_WINDOW);
         }
         let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
         let (orders, pictures) = (child.stdin.take()?, child.stdout.take()?);

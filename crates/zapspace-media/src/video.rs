@@ -14,9 +14,9 @@ use zapspace_model::{MediaInfo, MessageKind, OutgoingMedia};
 use crate::error::MediaError;
 use crate::mp4;
 use crate::outbox::{self, Fresh};
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 use crate::preview;
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 use crate::tools;
 use crate::tools::Cancel;
 
@@ -24,11 +24,11 @@ use crate::tools::Cancel;
 pub const MAX_BYTES: u64 = 16 * 1024 * 1024;
 
 /// From the best picture to the smallest: the first that fits the limit wins.
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 const PRESETS: [&str; 3] = ["Preset1280x720", "Preset960x540", "Preset640x480"];
 
 /// A conversion that runs longer than this is given up on.
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 const CONVERSION_LIMIT: Duration = Duration::from_secs(20 * 60);
 
 pub fn prepare(source: &Path, outbox: &Path, cancel: &Cancel) -> Result<OutgoingMedia, MediaError> {
@@ -101,9 +101,9 @@ pub(crate) fn convert(source: &Path, outbox: &Path, cancel: &Cancel) -> Result<O
     convert_span(source, outbox, cancel, None)
 }
 
-/// Windows has nothing to convert a video with: an H.264 MP4 within the limit goes as it
+/// Windows and Linux have nothing of the system to convert a video with: an H.264 MP4 within the limit goes as it
 /// is, and anything else can still go as a document. Nor can it cut one into parts.
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 fn convert_span(
     source: &Path,
     outbox: &Path,
@@ -118,12 +118,12 @@ fn convert_span(
         return Err(MediaError::Empty);
     }
     if span.is_some() {
-        return Err(MediaError::Unsupported("on Windows a long video cannot be cut into parts"));
+        return Err(MediaError::Unsupported("off the Mac a long video cannot be cut into parts"));
     }
     let facts =
-        mp4::probe(source).map_err(|_| MediaError::Unsupported("on Windows only MP4 videos can be sent as video"))?;
+        mp4::probe(source).map_err(|_| MediaError::Unsupported("off the Mac only MP4 videos can be sent as video"))?;
     if !mp4::is_h264(source) {
-        return Err(MediaError::Unsupported("on Windows only H.264 videos can be sent as video"));
+        return Err(MediaError::Unsupported("off the Mac only H.264 videos can be sent as video"));
     }
     let size = meta.len();
     if size > MAX_BYTES {
@@ -144,7 +144,7 @@ fn convert_span(
 }
 
 /// As [`convert`], of only a stretch of the movie: from where, and for how long.
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 fn convert_span(
     source: &Path,
     outbox: &Path,
@@ -203,8 +203,8 @@ fn convert_span(
     Ok(OutgoingMedia { kind: MessageKind::Video, caption: None, info, path: fresh.keep() })
 }
 
-#[cfg(all(test, windows))]
-mod windows_tests {
+#[cfg(all(test, not(target_os = "macos")))]
+mod off_the_mac_tests {
     use super::*;
 
     fn fixture(name: &str) -> std::path::PathBuf {

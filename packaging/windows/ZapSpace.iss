@@ -46,8 +46,10 @@ Name: "en"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
-; The window alone: the command-line tool (zapspace.exe) is for development.
+; The window and its camera helper: the command-line tool (zapspace.exe) is for development.
 Source: "{#Source}\zapspace-ui.exe"; DestDir: "{app}"; DestName: "ZapSpace.exe"; Flags: ignoreversion
+; The camera of video calls, beside the window, where sight.rs looks for it.
+Source: "{#Source}\zapspace-webcam.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "ZapSpace.ico"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]

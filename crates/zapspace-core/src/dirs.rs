@@ -12,10 +12,12 @@ pub fn default_data_dir() -> PathBuf {
     }
     let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("."), PathBuf::from);
     if cfg!(target_os = "macos") {
-        home.join("Library/Application Support/ZapSpace")
-    } else {
-        home.join(".local/share/zapspace")
+        return home.join("Library/Application Support/ZapSpace");
     }
+    // Linux: `$XDG_DATA_HOME/zapspace`, which is `~/.local/share/zapspace` unless the user
+    // moved it. A relative value is not a real setting, by the specification.
+    let data = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).filter(|path| path.is_absolute());
+    data.unwrap_or_else(|| home.join(".local/share")).join("zapspace")
 }
 
 #[cfg(test)]

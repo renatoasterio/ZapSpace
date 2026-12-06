@@ -3,7 +3,7 @@ use rusqlite::Connection;
 use crate::error::StoreError;
 
 /// The schema version this build writes and understands.
-pub(crate) const LATEST: i64 = 9;
+pub(crate) const LATEST: i64 = 10;
 
 /// "ZAPS", so a file can be told apart from other SQLite databases.
 const APPLICATION_ID: i64 = 0x5A41_5053;
@@ -205,6 +205,22 @@ const V8: &str = "ALTER TABLE chat ADD COLUMN pinned_here INTEGER NOT NULL DEFAU
 /// Version 9: the message a message answers, in one column (see `archive::quote_column`).
 const V9: &str = "ALTER TABLE message ADD COLUMN quote TEXT;";
 
+/// Version 10: the statuses the user has looked at here, so they are not offered again.
+/// And who each message sent from here reached, and when: on their device, under their
+/// eyes, and to their ears.
+const V10: &str = "
+CREATE TABLE story_seen (id TEXT PRIMARY KEY, ts INTEGER NOT NULL) WITHOUT ROWID;
+CREATE TABLE receipt (
+    chat      TEXT NOT NULL,
+    id        TEXT NOT NULL,
+    who       TEXT NOT NULL,
+    delivered INTEGER,
+    read      INTEGER,
+    played    INTEGER,
+    PRIMARY KEY (chat, id, who)
+) WITHOUT ROWID;
+";
+
 /// Brings the file to [`LATEST`]. Refuses files from the future.
 pub(crate) fn migrate(conn: &Connection) -> Result<(), StoreError> {
     let current: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
@@ -242,6 +258,9 @@ pub(crate) fn migrate(conn: &Connection) -> Result<(), StoreError> {
     }
     if current < 9 {
         tx.execute_batch(V9)?;
+    }
+    if current < 10 {
+        tx.execute_batch(V10)?;
     }
     tx.execute_batch(&format!("PRAGMA user_version = {LATEST};"))?;
     tx.commit()?;

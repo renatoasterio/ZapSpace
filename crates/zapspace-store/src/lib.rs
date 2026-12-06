@@ -20,7 +20,7 @@ mod text;
 
 pub use archive::{
     Archive, ArchiveStats, DeletedChat, IngestOutcome, KeptAvatar, MediaCounts, MediaShelf, PendingMedia, PendingText,
-    home_of,
+    Reached, home_of,
 };
 pub use error::StoreError;
 pub use stickers::{Added, MAX_STICKERS, StickerData, StickerEntry, StickerVault};
