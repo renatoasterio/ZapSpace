@@ -111,6 +111,16 @@ const UPSERT_CHAT_META: &str = "
         muted_until = CASE WHEN :mute_set THEN :muted ELSE chat.muted_until END,
         unread      = COALESCE(:unread, chat.unread)";
 
+/// The chat was read on another device at `:until`: what came later is all that can
+/// still be unread, and what comes later from before it is not (see `ingest`). The
+/// count only goes down here, and the moment only forward.
+const READ_UNTIL: &str = "
+    UPDATE chat SET
+        unread     = min(unread, (SELECT count(*) FROM message
+                                  WHERE chat = :jid AND from_me = 0 AND ts > :until)),
+        read_until = max(COALESCE(read_until, :until), :until)
+    WHERE jid = :jid";
+
 /// A message only moves forward: sent, delivered, read, played. `Failed` is
 /// only reachable from `Pending`, but a receipt proves a "failed" message did
 /// get through, so it may leave `Failed`.
@@ -164,14 +174,16 @@ const SPLIT_CHATS: &str = "
 /// Gives the chat of the number what the chat of the hidden address had. A pin and a
 /// mute hold if either had them; what was unread in both is unread.
 const JOIN_CHAT: &str = "
-    INSERT INTO chat (jid, name, is_group, pinned, pinned_here, archived, muted_until, unread)
-        SELECT :home, name, 0, pinned, pinned_here, archived, muted_until, unread FROM chat WHERE jid = :hidden
+    INSERT INTO chat (jid, name, is_group, pinned, pinned_here, archived, muted_until, unread, read_until)
+        SELECT :home, name, 0, pinned, pinned_here, archived, muted_until, unread, read_until
+        FROM chat WHERE jid = :hidden
     ON CONFLICT (jid) DO UPDATE SET
         name        = COALESCE(chat.name, excluded.name),
         pinned      = max(chat.pinned, excluded.pinned),
         pinned_here = max(chat.pinned_here, excluded.pinned_here),
         muted_until = COALESCE(chat.muted_until, excluded.muted_until),
-        unread      = chat.unread + excluded.unread";
+        unread      = chat.unread + excluded.unread,
+        read_until  = NULLIF(max(COALESCE(chat.read_until, 0), COALESCE(excluded.read_until, 0)), 0)";
 
 /// People whose address hides the phone number and whose number is not known yet:
 /// the chats first, then who wrote in groups.
@@ -286,6 +298,9 @@ pub struct IngestOutcome {
     pub new_indices: Vec<usize>,
     /// How many of them counted as unread.
     pub unread_added: u32,
+    /// Positions of the new messages from others that the account had already read on
+    /// another device when they got here: not unread, and not worth an alert.
+    pub read_elsewhere: Vec<usize>,
     /// Chats whose list entry changed.
     pub chats: Vec<Jid>,
 }
@@ -458,6 +473,8 @@ impl Archive {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut deltas: HashMap<&Jid, ChatDelta<'_>> = HashMap::new();
         let mut push_names: HashMap<&str, &str> = HashMap::new();
+        // Until when each chat of the batch was read on another device.
+        let mut read_until: HashMap<&Jid, Option<i64>> = HashMap::new();
         {
             let mut insert = tx.prepare_cached(INSERT_MESSAGE)?;
             let mut insert_raw = tx.prepare_cached(INSERT_RAW)?;
@@ -513,8 +530,25 @@ impl Archive {
                 // What people post for a day is not a conversation: nothing in it is unread mail.
                 let status = message.chat.is_status();
                 if !message.from_me && origin != Origin::History && !status {
-                    delta.unread += 1;
-                    outcome.unread_added += 1;
+                    let until = match read_until.get(&message.chat) {
+                        Some(until) => *until,
+                        None => {
+                            let until = tx
+                                .prepare_cached("SELECT read_until FROM chat WHERE jid = ?1")?
+                                .query_row([message.chat.as_str()], |row| row.get::<_, Option<i64>>(0))
+                                .optional()?
+                                .flatten();
+                            read_until.insert(&message.chat, until);
+                            until
+                        }
+                    };
+                    // Read on the phone before it got here: the news of that came first.
+                    if until.is_some_and(|until| message.timestamp.as_millis() <= until) {
+                        outcome.read_elsewhere.push(index);
+                    } else {
+                        delta.unread += 1;
+                        outcome.unread_added += 1;
+                    }
                 } else if message.from_me && origin != Origin::History && !status {
                     // Who answers has read: on the phone too, which is how this gets here.
                     outcome.unread_added -= delta.unread;
@@ -565,7 +599,8 @@ impl Archive {
     }
 
     /// Applies partial chat updates (names, pins, mutes, unread counts) in one
-    /// transaction. Chats that do not exist yet are created.
+    /// transaction. Chats that do not exist yet are created. A chat read on another
+    /// device until some moment keeps as unread only what came after it.
     pub fn upsert_chats(&self, metas: &[ChatMeta]) -> Result<(), StoreError> {
         if metas.is_empty() {
             return Ok(());
@@ -585,6 +620,10 @@ impl Archive {
                     ":muted": meta.muted_until.flatten().map(Timestamp::as_millis),
                     ":unread": meta.unread,
                 })?;
+                if let Some(until) = meta.read_until {
+                    tx.prepare_cached(READ_UNTIL)?
+                        .execute(named_params! { ":jid": meta.jid.as_str(), ":until": until.as_millis() })?;
+                }
             }
         }
         tx.commit()?;
@@ -2561,6 +2600,64 @@ mod tests {
             .collect();
         let plan = plan.join(" | ");
         assert!(plan.contains("message_pending"), "scans the whole table: {plan}");
+    }
+
+    #[test]
+    fn a_chat_read_on_another_device_keeps_unread_only_what_came_later() {
+        let (_dir, archive) = open_temp();
+        let alice = Jid::new(ALICE);
+        let unread = || archive.chat(&alice).unwrap().unwrap().unread;
+        let read_until =
+            |secs: i64| ChatMeta { read_until: Some(Timestamp::from_secs(secs)), ..ChatMeta::new(alice.clone()) };
+        archive
+            .ingest(
+                Origin::Live,
+                &[
+                    text(ALICE, "A", 100, false, "oi"),
+                    text(ALICE, "B", 110, false, "oi"),
+                    text(ALICE, "C", 120, false, "oi"),
+                ],
+            )
+            .unwrap();
+        assert_eq!(unread(), 3);
+
+        // Read on the phone between the second and the third.
+        archive.upsert_chats(&[read_until(110)]).unwrap();
+        assert_eq!(unread(), 1);
+        // Old news of an earlier reading, told again, reads nothing more and forgets nothing.
+        archive.upsert_chats(&[read_until(50)]).unwrap();
+        assert_eq!(unread(), 1);
+        archive.upsert_chats(&[read_until(130)]).unwrap();
+        assert_eq!(unread(), 0);
+
+        // A message from before the reading that only gets here now was read there.
+        let late = archive
+            .ingest(Origin::Offline, &[text(ALICE, "D", 125, false, "oi"), text(ALICE, "E", 140, false, "oi")])
+            .unwrap();
+        assert_eq!(
+            (late.new_indices.as_slice(), late.read_elsewhere.as_slice(), late.unread_added),
+            (&[0, 1][..], &[0][..], 1)
+        );
+        assert_eq!(unread(), 1);
+    }
+
+    #[test]
+    fn the_news_that_a_chat_was_read_may_come_before_its_messages() {
+        let (_dir, archive) = open_temp();
+        let bob = Jid::new(BOB);
+        // Nothing of the chat is here yet: it is how a time away ends.
+        archive
+            .upsert_chats(&[ChatMeta { read_until: Some(Timestamp::from_secs(200)), ..ChatMeta::new(bob.clone()) }])
+            .unwrap();
+        let outcome = archive
+            .ingest(Origin::Offline, &[text(BOB, "A", 150, false, "oi"), text(BOB, "B", 200, false, "oi")])
+            .unwrap();
+        assert_eq!((outcome.unread_added, outcome.read_elsewhere.len()), (0, 2));
+        assert_eq!(archive.chat(&bob).unwrap().unwrap().unread, 0);
+        assert_eq!(archive.unread(Timestamp::from_secs(300)).unwrap(), Unread::default());
+
+        archive.ingest(Origin::Live, &[text(BOB, "C", 201, false, "oi")]).unwrap();
+        assert_eq!(archive.chat(&bob).unwrap().unwrap().unread, 1);
     }
 
     #[test]

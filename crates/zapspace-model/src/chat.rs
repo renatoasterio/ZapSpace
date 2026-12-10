@@ -60,11 +60,14 @@ pub struct ChatMeta {
     pub muted_until: Option<Option<Timestamp>>,
     /// An absolute unread count, as the phone reports it.
     pub unread: Option<u32>,
+    /// The account read the chat on another of its devices at this moment: nothing
+    /// that came before it is unread, whether it is archived already or arrives later.
+    pub read_until: Option<Timestamp>,
 }
 
 impl ChatMeta {
     pub fn new(jid: Jid) -> Self {
-        Self { jid, name: None, pinned: None, archived: None, muted_until: None, unread: None }
+        Self { jid, name: None, pinned: None, archived: None, muted_until: None, unread: None, read_until: None }
     }
 }
 

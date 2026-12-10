@@ -125,6 +125,8 @@ struct Inner {
     fail_sends: bool,
     history_on_link: Vec<Message>,
     offline: Vec<Message>,
+    /// Chats the account read on the phone while nobody was connected, and when.
+    offline_reads: Vec<(Jid, Timestamp)>,
     live: Option<mpsc::UnboundedSender<Inject>>,
     sent: Vec<SentText>,
     sent_media: Vec<SentMedia>,
@@ -189,6 +191,7 @@ impl Default for Inner {
             fail_sends: false,
             history_on_link: Vec::new(),
             offline: Vec::new(),
+            offline_reads: Vec::new(),
             live: None,
             sent: Vec::new(),
             sent_media: Vec::new(),
@@ -328,6 +331,19 @@ impl MockServer {
     /// The phone changed something about chats (a pin, a mute, a read mark).
     pub fn update_chats(&self, metas: Vec<ChatMeta>) {
         self.inject(Inject::Chats(metas));
+    }
+
+    /// The account reads a chat on its phone, now. If nobody is connected the news waits
+    /// on the server, as the messages do.
+    pub fn read_on_phone(&self, chat: &Jid) {
+        let mut meta = ChatMeta::new(chat.clone());
+        let at = Timestamp::now();
+        meta.read_until = Some(at);
+        let mut inner = self.lock();
+        match inner.live.clone().filter(|_| inner.connected) {
+            Some(live) if live.send(Inject::Chats(vec![meta])).is_ok() => {}
+            _ => inner.offline_reads.push((chat.clone(), at)),
+        }
     }
 
     /// The recipient's phone reports delivery or read.
@@ -666,12 +682,18 @@ async fn session(
 
 /// Reports `Online` and hands over what piled up while nobody was connected.
 async fn go_online(server: &Arc<MockServer>, events: &mpsc::Sender<Event>) -> Option<()> {
-    let waiting = {
+    let (waiting, reads) = {
         let mut inner = server.lock();
         inner.connected = true;
-        mem::take(&mut inner.offline)
+        (mem::take(&mut inner.offline), mem::take(&mut inner.offline_reads))
     };
     events.send(Event::State(LinkState::Online)).await.ok()?;
+    // Before the messages they are about, as with the real library: it hands a receipt
+    // over at once and the messages of a time away in batches.
+    if !reads.is_empty() {
+        let metas = reads.into_iter().map(|(chat, at)| ChatMeta { read_until: Some(at), ..ChatMeta::new(chat) });
+        events.send(Event::Chats(metas.collect())).await.ok()?;
+    }
     if !waiting.is_empty() {
         deliver_gated(server, events, Origin::Offline, waiting).await?;
     }
@@ -1413,6 +1435,31 @@ mod tests {
         let mut session = backend.start(context(id));
         until_state(&mut session, LinkState::is_online).await;
         assert_eq!(backend.server(id).starts(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_chat_read_on_the_phone_while_away_is_told_before_its_messages() {
+        let backend = MockBackend::new();
+        let id = AccountId::from_u128(30);
+        let server = backend.server(id);
+        server.set_linked(true);
+        server.deliver(vec![incoming("W1")]);
+        server.read_on_phone(&Jid::new(ALICE));
+
+        let mut session = backend.start(context(id));
+        until_state(&mut session, LinkState::is_online).await;
+        match next(&mut session).await {
+            Event::Chats(metas) => {
+                assert_eq!(metas[0].jid.as_str(), ALICE);
+                assert!(metas[0].read_until.is_some() && metas[0].unread.is_none());
+            }
+            other => panic!("expected the news of the reading, got {other:?}"),
+        }
+        assert!(matches!(next(&mut session).await, Event::Messages { origin: Origin::Offline, .. }));
+
+        // With a session connected it is told at once.
+        server.read_on_phone(&Jid::new(ALICE));
+        assert!(matches!(next(&mut session).await, Event::Chats(metas) if metas[0].read_until.is_some()));
     }
 
     #[tokio::test]

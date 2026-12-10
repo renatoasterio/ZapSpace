@@ -581,8 +581,16 @@ pub fn mute_meta(update: &MuteUpdate) -> ChatMeta {
 
 pub fn read_meta(update: &MarkChatAsReadUpdate) -> ChatMeta {
     let mut meta = ChatMeta::new(jid(&update.jid));
-    // "Marked as unread" has no count; one is enough for the badge.
-    meta.unread = Some(if update.action.read == Some(false) { 1 } else { 0 });
+    if update.action.read == Some(false) {
+        // "Marked as unread" has no count; one is enough for the badge.
+        meta.unread = Some(1);
+    } else if let Some(at) = update.action_timestamp {
+        // Marked as read at that moment: an old mark, told again when the phone sends
+        // everything anew, does not read what came after it.
+        meta.read_until = Some(timestamp(at));
+    } else {
+        meta.unread = Some(0);
+    }
     meta
 }
 
@@ -608,8 +616,6 @@ pub fn receipt(receipt: &Receipt) -> Option<(Jid, Vec<MessageId>, DeliveryStatus
     Some((jid(&receipt.source.chat), ids, status))
 }
 
-/// A receipt that says the account read a chat on another of its devices (the phone):
-/// the chat is not unread here either.
 /// Whose receipt it is, and when it was given. Nobody, when the receipt names only the chat
 /// of a group.
 pub fn receipt_by(receipt: &Receipt) -> (Option<Jid>, Timestamp) {
@@ -617,6 +623,8 @@ pub fn receipt_by(receipt: &Receipt) -> (Option<Jid>, Timestamp) {
     ((!by.is_group() && !by.is_status()).then_some(by), timestamp(receipt.timestamp))
 }
 
+/// A receipt that says the account read a chat on another of its devices (the phone):
+/// what came until then is not unread here either.
 pub fn read_elsewhere(receipt: &Receipt) -> Option<ChatMeta> {
     let ours = matches!(receipt.r#type, ReceiptType::ReadSelf)
         || (receipt.source.is_from_me && matches!(receipt.r#type, ReceiptType::Read | ReceiptType::Played));
@@ -625,7 +633,9 @@ pub fn read_elsewhere(receipt: &Receipt) -> Option<ChatMeta> {
         return None;
     }
     let mut meta = ChatMeta::new(chat);
-    meta.unread = Some(0);
+    // The moment and not a plain zero: after a time away this receipt gets here before
+    // the messages it is about, which the library hands over in batches.
+    meta.read_until = Some(timestamp(receipt.timestamp));
     Some(meta)
 }
 
@@ -1181,18 +1191,23 @@ mod tests {
             .build();
         assert_eq!(archive_meta(&update).archived, Some(true));
 
-        let read_update = |read: bool| {
+        let read_update = |read: bool, at: Option<i64>| {
             let mut action = wa::sync_action_value::MarkChatAsReadAction::default();
             action.read = Some(read);
             MarkChatAsReadUpdate::builder()
                 .jid(wa_jid_of(ALICE))
                 .timestamp(whatsapp_rust::Timestamp::from_secs(1).unwrap())
+                .maybe_action_timestamp(at.map(|at| whatsapp_rust::Timestamp::from_secs(at).unwrap()))
                 .action(Box::new(action))
                 .from_full_sync(false)
                 .build()
         };
-        assert_eq!(read_meta(&read_update(true)).unread, Some(0));
-        assert_eq!(read_meta(&read_update(false)).unread, Some(1));
+        // Read at a moment that is known: only what came until then.
+        let read = read_meta(&read_update(true, Some(90)));
+        assert_eq!((read.unread, read.read_until), (None, Some(Timestamp::from_secs(90))));
+        assert_eq!(read_meta(&read_update(true, None)).unread, Some(0));
+        let unread = read_meta(&read_update(false, Some(90)));
+        assert_eq!((unread.unread, unread.read_until), (Some(1), None));
     }
 
     // -- receipts ------------------------------------------------------------------------
@@ -1227,12 +1242,15 @@ mod tests {
     fn receipts_about_something_else_are_ignored() {
         assert!(receipt(&receipt_of(ReceiptType::Retry, &["X"], false)).is_none());
         assert!(receipt(&receipt_of(ReceiptType::ReadSelf, &["X"], false)).is_none());
-        // Read on the phone: the chat is read here too. Somebody else's reading is not that.
+        // Read on the phone: the chat is read here too, until the moment of the receipt.
+        // Somebody else's reading is not that.
+        let until = Some(Timestamp::from_secs(1));
+        let read = read_elsewhere(&receipt_of(ReceiptType::ReadSelf, &["X"], false)).unwrap();
+        assert_eq!((read.unread, read.read_until), (None, until));
         assert_eq!(
-            read_elsewhere(&receipt_of(ReceiptType::ReadSelf, &["X"], false)).and_then(|meta| meta.unread),
-            Some(0)
+            read_elsewhere(&receipt_of(ReceiptType::Read, &["X"], true)).and_then(|meta| meta.read_until),
+            until
         );
-        assert_eq!(read_elsewhere(&receipt_of(ReceiptType::Read, &["X"], true)).and_then(|meta| meta.unread), Some(0));
         assert!(read_elsewhere(&receipt_of(ReceiptType::Read, &["X"], false)).is_none());
         assert!(read_elsewhere(&receipt_of(ReceiptType::Delivered, &["X"], true)).is_none());
         assert!(receipt(&receipt_of(ReceiptType::Read, &["X"], true)).is_none(), "our own receipt");

@@ -2203,6 +2203,10 @@ impl Actor {
             if message.from_me || origin == Origin::History || message.chat.is_status() {
                 continue;
             }
+            // Read on the phone before it got here: nothing to read again or to ring for.
+            if outcome.read_elsewhere.contains(&index) {
+                continue;
+            }
             if focus.is_viewing(account, &message.chat) {
                 let target = ReadTarget { id: message.id.clone(), sender: message.sender.clone() };
                 match viewing.iter_mut().find(|(chat, _)| *chat == message.chat) {
