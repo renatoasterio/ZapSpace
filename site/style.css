@@ -186,8 +186,9 @@ footer p:first-child { display: flex; flex-wrap: wrap; gap: 0.4rem 1.6rem; max-w
   .tile.mosaic { padding: 8px; gap: 3px; }
   .tile.mosaic i { width: 10px; height: 10px; }
   .rail-name { font-size: 0.68rem; }
-  .demo { grid-template-columns: 1fr; }
-  .demo-accounts { grid-auto-flow: column; justify-content: start; }
+  .demo { grid-template-columns: minmax(0, 1fr); }
+  .demo-accounts { display: flex; flex-wrap: wrap; }
+  .chip { padding: 0.5rem 0.7rem; }
   .features div { grid-template-columns: 1fr; gap: 0.2rem; }
   .shots { grid-template-columns: 1fr; }
   .systems li { grid-template-columns: 1fr; }
