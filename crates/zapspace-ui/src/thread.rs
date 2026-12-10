@@ -316,6 +316,7 @@ mod tests {
                 text: Some(format!("texto {seq}")),
                 status: DeliveryStatus::Sent,
                 edited: false,
+                forwarded: false,
                 media: None,
                 raw: None,
                 quote: None,

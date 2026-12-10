@@ -681,6 +681,7 @@ impl ZapApp {
             ui.ctx().request_repaint_after(again);
         }
         self.talk(ui, palette);
+        self.sound_band(ui, palette);
         self.group_call_asked(ui, palette);
         let mut refuse = None;
         let mut dismiss = None;
@@ -758,6 +759,58 @@ impl ZapApp {
         }
         if let Some((id, video)) = answer {
             self.model.answer_call(&id, video);
+        }
+    }
+
+    /// The band of the sound that plays on after its chat left the screen: whose it is, how
+    /// far it is, the way back to its chat and the way to stop it.
+    fn sound_band(&mut self, ui: &mut Ui, palette: &Palette) {
+        let Some(sound) = self.model.sound_elsewhere() else {
+            return;
+        };
+        let account = self.model.tabs.iter().find(|tab| tab.handle.id() == sound.account);
+        let tint = account.map_or(palette.accent, |tab| account_color(tab.profile.color));
+        let (mut stop, mut back, mut faster) = (false, false, false);
+        let speed = self.model.opened.speed();
+        egui::Panel::top("sound-elsewhere")
+            .exact_size(38.0)
+            .frame(egui::Frame::new().fill(palette.raised).inner_margin(egui::Margin::symmetric(16, 4)))
+            .show(ui, |ui| {
+                // How far it is, along the foot of the band.
+                let band = ui.max_rect().expand2(egui::vec2(16.0, 4.0));
+                let mut gone = egui::Rect::from_min_max(egui::pos2(band.left(), band.bottom() - 2.0), band.max);
+                ui.painter().rect_filled(gone, 0.0, palette.line);
+                gone.set_width(band.width() * sound.done.clamp(0.0, 1.0));
+                ui.painter().rect_filled(gone, 0.0, tint);
+                ui.horizontal_centered(|ui| {
+                    let (dot, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                    ui.painter().circle_filled(dot.center(), 5.0, tint);
+                    ui.label(
+                        egui::RichText::new(format!("Tocando áudio de {}", sound.name))
+                            .font(fonts::semibold(13.0))
+                            .color(palette.text),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        stop = ui.button("Parar").on_hover_text("Para o áudio").clicked();
+                        faster = ui
+                            .button(speed.label())
+                            .on_hover_text("Velocidade do áudio: um clique passa para a seguinte")
+                            .clicked();
+                        back = ui
+                            .button("Ir para a conversa")
+                            .on_hover_text("Abre a conversa em que este áudio está")
+                            .clicked();
+                    });
+                });
+            });
+        if back {
+            self.model.show_chat(sound.account, &sound.chat);
+        }
+        if faster {
+            self.model.opened.next_speed();
+        }
+        if stop {
+            self.model.opened.stop_sound();
         }
     }
 

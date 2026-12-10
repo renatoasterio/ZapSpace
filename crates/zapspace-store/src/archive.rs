@@ -71,8 +71,8 @@ fn join_split_chats(tx: &rusqlite::Transaction<'_>) -> Result<usize, StoreError>
 // ---------------------------------------------------------------------------
 
 const INSERT_MESSAGE: &str = "
-    INSERT INTO message (chat, id, sender, sender_name, from_me, ts, kind, status, body, edited, quote)
-    VALUES (:chat, :id, :sender, :sender_name, :from_me, :ts, :kind, :status, :body, :edited, :quote)
+    INSERT INTO message (chat, id, sender, sender_name, from_me, ts, kind, status, body, edited, quote, forwarded)
+    VALUES (:chat, :id, :sender, :sender_name, :from_me, :ts, :kind, :status, :body, :edited, :quote, :forwarded)
     ON CONFLICT (chat, id) DO NOTHING";
 
 const INSERT_RAW: &str = "INSERT INTO message_raw (seq, data) VALUES (?1, ?2)";
@@ -187,7 +187,7 @@ const HIDDEN_NUMBERS: &str = "
 const PAGE: &str = "
     SELECT m.seq, m.id, m.sender, COALESCE(k.name, p.name, m.sender_name, k.push_name, p.push_name),
            m.from_me, m.ts, m.kind, m.status, m.body,
-           d.mime, d.file_name, d.size, d.width, d.height, d.duration, d.animated, d.waveform, m.edited, m.quote,
+           d.mime, d.file_name, d.size, d.width, d.height, d.duration, d.animated, d.waveform, m.edited, m.quote, COALESCE(m.forwarded, 0),
            (SELECT group_concat(r.emoji || char(31) || (r.sender = ''), char(30)) FROM reaction AS r WHERE r.seq = m.seq)
     FROM message AS m
         LEFT JOIN media AS d ON d.seq = m.seq
@@ -201,7 +201,7 @@ const PAGE: &str = "
 const STORIES: &str = "
     SELECT m.seq, m.id, m.sender, COALESCE(k.name, p.name, m.sender_name, k.push_name, p.push_name),
            m.from_me, m.ts, m.kind, m.status, m.body,
-           d.mime, d.file_name, d.size, d.width, d.height, d.duration, d.animated, d.waveform, m.edited, m.quote,
+           d.mime, d.file_name, d.size, d.width, d.height, d.duration, d.animated, d.waveform, m.edited, m.quote, COALESCE(m.forwarded, 0),
            NULL
     FROM message AS m
         LEFT JOIN media AS d ON d.seq = m.seq
@@ -220,7 +220,7 @@ const CONTACT: &str = "
 const GET_MESSAGE: &str = "
     SELECT m.seq, m.id, m.sender, COALESCE(k.name, p.name, m.sender_name, k.push_name, p.push_name),
            m.from_me, m.ts, m.kind, m.status, m.body,
-           d.mime, d.file_name, d.size, d.width, d.height, d.duration, d.animated, d.waveform, m.edited, m.quote,
+           d.mime, d.file_name, d.size, d.width, d.height, d.duration, d.animated, d.waveform, m.edited, m.quote, COALESCE(m.forwarded, 0),
            (SELECT group_concat(e.emoji || char(31) || (e.sender = ''), char(30)) FROM reaction AS e WHERE e.seq = m.seq), r.data
     FROM message AS m
         LEFT JOIN media AS d ON d.seq = m.seq
@@ -475,6 +475,7 @@ impl Archive {
                     ":body": message.text,
                     ":edited": message.edited,
                     ":quote": message.quote.as_ref().map(quote_column),
+                    ":forwarded": message.forwarded,
                 })?;
                 if inserted == 0 {
                     continue;
@@ -955,6 +956,32 @@ impl Archive {
         Ok(expired.into_iter().map(|(_, path)| PathBuf::from(path)).collect())
     }
 
+    /// Tells, of the messages that were here before it was kept, which were sent on from
+    /// another conversation: `reads` says so from the backend's own record of each. Only a
+    /// message with such a record can have been sent on, and each is looked at once.
+    /// Returns how many were looked at.
+    pub fn fill_forwarded(&self, reads: impl Fn(&[u8]) -> bool) -> Result<usize, StoreError> {
+        let mut conn = self.write();
+        let tx = conn.transaction()?;
+        let mut looked = 0;
+        {
+            let mut unknown = tx.prepare(
+                "SELECT r.seq, r.data FROM message_raw AS r JOIN message AS m ON m.seq = r.seq
+                 WHERE m.forwarded IS NULL",
+            )?;
+            let mut tell = tx.prepare("UPDATE message SET forwarded = ?2 WHERE seq = ?1")?;
+            let mut rows = unknown.query([])?;
+            while let Some(row) = rows.next()? {
+                let seq: i64 = row.get(0)?;
+                let forwarded = reads(row.get_ref(1)?.as_blob().unwrap_or_default());
+                tell.execute((seq, forwarded))?;
+                looked += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(looked)
+    }
+
     /// Keeps the backend's own record of a message we sent (for an attachment,
     /// the keys to download it again), as [`Message::raw`] does for one that
     /// arrived. Returns whether the message was there.
@@ -1412,7 +1439,7 @@ impl Archive {
             .prepare_cached(GET_MESSAGE)?
             .query_row(named_params! { ":chat": chat.as_str(), ":id": id.as_str() }, |row| {
                 let mut stored = message_from_row(row, chat)?;
-                stored.message.raw = row.get(20)?;
+                stored.message.raw = row.get(21)?;
                 Ok(stored)
             })
             .optional()?;
@@ -1638,12 +1665,13 @@ fn message_from_row(row: &Row<'_>, chat: &Jid) -> rusqlite::Result<StoredMessage
             kind: MessageKind::from_code(row.get(6)?),
             status: DeliveryStatus::from_code(row.get(7)?),
             edited: row.get(17)?,
+            forwarded: row.get(19)?,
             text: row.get(8)?,
             media: media_from_row(row)?,
             raw: None,
             quote: row.get::<_, Option<String>>(18)?.as_deref().and_then(quote_from),
         },
-        reactions: reactions_from(row.get::<_, Option<String>>(19)?.as_deref()),
+        reactions: reactions_from(row.get::<_, Option<String>>(20)?.as_deref()),
     })
 }
 
@@ -1710,6 +1738,7 @@ mod tests {
             text: Some(body.to_owned()),
             status: if from_me { DeliveryStatus::Pending } else { DeliveryStatus::Delivered },
             edited: false,
+            forwarded: false,
             media: None,
             raw: None,
             quote: None,
@@ -2441,11 +2470,19 @@ mod tests {
         let mut photo = text(ALICE, "P", 10, false, "legenda");
         photo.kind = MessageKind::Image;
         photo.raw = Some(vec![1, 2, 3, 4]);
+        photo.forwarded = true;
         archive.ingest(Origin::Live, &[photo]).unwrap();
 
         let alice = Jid::new(ALICE);
         let page = archive.page(&alice, None, 10).unwrap();
         assert_eq!(page.messages[0].message.raw, None, "pages stay lean");
+        assert!(page.messages[0].message.forwarded, "a page says it was sent on");
+        // What was kept before that was told is told once, from the record kept with it.
+        archive.write().execute("UPDATE message SET forwarded = NULL", []).unwrap();
+        assert!(!archive.page(&alice, None, 10).unwrap().messages[0].message.forwarded);
+        assert_eq!(archive.fill_forwarded(|raw| raw == [1, 2, 3, 4]).unwrap(), 1);
+        assert!(archive.page(&alice, None, 10).unwrap().messages[0].message.forwarded);
+        assert_eq!(archive.fill_forwarded(|_| false).unwrap(), 0, "and never again");
 
         let full = archive.message(&alice, &MessageId::new("P")).unwrap().unwrap();
         assert_eq!(full.message.raw.as_deref(), Some(&[1, 2, 3, 4][..]));
@@ -2602,6 +2639,7 @@ mod tests {
             text: caption.map(str::to_owned),
             status: DeliveryStatus::Pending,
             edited: false,
+            forwarded: false,
             media: Some(MediaInfo {
                 mime: "image/jpeg".into(),
                 size: 120_000,

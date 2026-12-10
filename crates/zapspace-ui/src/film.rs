@@ -107,6 +107,18 @@ impl Film {
     /// Starts playing `path`, its pictures no bigger than `room` (in pixels). `None` when
     /// the helper is not there or could not be started.
     pub fn start(path: &Path, room: [u32; 2], muted: bool, from_ms: u32, ctx: &Context) -> Option<Self> {
+        Self::start_at_speed(path, room, muted, from_ms, 1.0, ctx)
+    }
+
+    /// As [`Film::start`], `speed` times as fast as the film was made.
+    pub fn start_at_speed(
+        path: &Path,
+        room: [u32; 2],
+        muted: bool,
+        from_ms: u32,
+        speed: f32,
+        ctx: &Context,
+    ) -> Option<Self> {
         let mut command = Command::new(helper()?);
         command.arg(path).arg(room[0].max(2).to_string()).arg(room[1].max(2).to_string());
         if muted {
@@ -120,7 +132,30 @@ impl Film {
         let latest = Arc::new(Mutex::new(Latest::default()));
         let (shared, wake) = (latest.clone(), ctx.clone());
         std::thread::spawn(move || pump(io::BufReader::with_capacity(1 << 16, pictures), &shared, &wake));
-        Some(Self { child, orders, latest, texture: None, at_ms: 0, lasts_ms: 0, ended: false, paused: false })
+        let mut film =
+            Self { child, orders, latest, texture: None, at_ms: 0, lasts_ms: 0, ended: false, paused: false };
+        if speed != 1.0 {
+            film.set_speed(speed);
+        }
+        Some(film)
+    }
+
+    fn order_with(&mut self, letter: u8, number: u32) {
+        if let Some(orders) = &mut self.orders {
+            let mut order = [letter, 0, 0, 0, 0];
+            order[1..].copy_from_slice(&number.to_le_bytes());
+            if orders.write_all(&order).is_err() || orders.flush().is_err() {
+                self.orders = None;
+            }
+        }
+    }
+
+    /// Plays on `speed` times as fast as the film was made, its voices no higher for that.
+    pub fn set_speed(&mut self, speed: f32) {
+        if !self.ended {
+            // In hundredths: 150 is one and a half times.
+            self.order_with(b'v', (speed.clamp(0.25, 4.0) * 100.0).round() as u32);
+        }
     }
 
     /// Takes what came since the last frame. Returns the picture to draw, once there is one.
@@ -164,13 +199,7 @@ impl Film {
         }
         let to_ms = to_ms.min(self.lasts_ms);
         self.at_ms = to_ms;
-        if let Some(orders) = &mut self.orders {
-            let mut order = [b's', 0, 0, 0, 0];
-            order[1..].copy_from_slice(&to_ms.to_le_bytes());
-            if orders.write_all(&order).is_err() || orders.flush().is_err() {
-                self.orders = None;
-            }
-        }
+        self.order_with(b's', to_ms);
     }
 
     /// Where it is and how long it is, in milliseconds. The length is zero until the

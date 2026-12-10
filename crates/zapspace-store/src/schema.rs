@@ -3,7 +3,7 @@ use rusqlite::Connection;
 use crate::error::StoreError;
 
 /// The schema version this build writes and understands.
-pub(crate) const LATEST: i64 = 10;
+pub(crate) const LATEST: i64 = 11;
 
 /// "ZAPS", so a file can be told apart from other SQLite databases.
 const APPLICATION_ID: i64 = 0x5A41_5053;
@@ -221,6 +221,11 @@ CREATE TABLE receipt (
 ) WITHOUT ROWID;
 ";
 
+/// Version 11: a message says whether it was sent on from another conversation. Nothing
+/// is known of the ones that were here already: they are told from the record kept with
+/// them, once (see `Archive::fill_forwarded`).
+const V11: &str = "ALTER TABLE message ADD COLUMN forwarded INTEGER;";
+
 /// Brings the file to [`LATEST`]. Refuses files from the future.
 pub(crate) fn migrate(conn: &Connection) -> Result<(), StoreError> {
     let current: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
@@ -261,6 +266,9 @@ pub(crate) fn migrate(conn: &Connection) -> Result<(), StoreError> {
     }
     if current < 10 {
         tx.execute_batch(V10)?;
+    }
+    if current < 11 {
+        tx.execute_batch(V11)?;
     }
     tx.execute_batch(&format!("PRAGMA user_version = {LATEST};"))?;
     tx.commit()?;

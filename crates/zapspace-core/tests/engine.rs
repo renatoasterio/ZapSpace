@@ -159,6 +159,7 @@ fn old_attachment(id: &str, age: Duration) -> Message {
         text: None,
         status: DeliveryStatus::Pending,
         edited: false,
+        forwarded: false,
         media: Some(MediaInfo { mime: "image/jpeg".into(), ..MediaInfo::default() }),
         raw: None,
         quote: None,

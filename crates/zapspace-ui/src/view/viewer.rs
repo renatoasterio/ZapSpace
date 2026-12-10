@@ -43,6 +43,8 @@ pub struct State {
     resume_at: u32,
     /// Where the film was last sent to, so that a drag does not ask for the same point twice.
     sent_to: Option<u32>,
+    /// How fast films play: kept from one film to the next, while the window is open.
+    speed: crate::open::Speed,
     /// Where what is on show stands among the pictures and videos of its chat.
     place: Option<(MediaKey, (u64, u64))>,
 }
@@ -78,7 +80,8 @@ pub fn show(ctx: &Context, model: &mut Model, state: &mut State) {
         let room = ctx.content_rect().size() * ctx.pixels_per_point();
         let from = std::mem::take(&mut state.resume_at);
         state.sent_to = None;
-        match Film::start(&viewer.path, [room.x as u32, room.y as u32], quiet, from, ctx) {
+        let speed = state.speed.times();
+        match Film::start_at_speed(&viewer.path, [room.x as u32, room.y as u32], quiet, from, speed, ctx) {
             Some(film) => state.film = Some((viewer.key.clone(), film)),
             None => viewer.failed = true,
         }
@@ -88,6 +91,8 @@ pub fn show(ctx: &Context, model: &mut Model, state: &mut State) {
     let mut film_texture = None;
     let (mut film_times, mut film_paused) = ((0, 0), false);
     let mut seek_to: Option<u32> = None;
+    let film_speed = state.speed;
+    let mut faster = false;
     if let Some((_, film)) = state.film.as_mut() {
         film_texture = film.tick(ctx);
         film_ended = film.ended();
@@ -182,7 +187,25 @@ pub fn show(ctx: &Context, model: &mut Model, state: &mut State) {
                                 crate::format::duration_text(lasts)
                             );
                             let said = painter.layout_no_wrap(said, fonts::regular(12.5), INK);
-                            let said_at = pos2(row.right() - said.size().x, row.center().y - said.size().y / 2.0);
+                            // How fast it plays: a click makes it faster.
+                            let pace =
+                                Rect::from_min_size(pos2(row.right() - 44.0, row.center().y - 11.0), vec2(44.0, 22.0));
+                            let pressed = ui
+                                .interact(pace, ui.scope_id().with("speed"), Sense::click())
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text("Velocidade: um clique passa para a seguinte");
+                            let ground = if pressed.hovered() { 60 } else { 34 };
+                            painter.rect_filled(pace, 11.0, Color32::from_white_alpha(ground));
+                            painter.text(
+                                pace.center(),
+                                egui::Align2::CENTER_CENTER,
+                                film_speed.label(),
+                                fonts::semibold(12.0),
+                                INK,
+                            );
+                            faster |= pressed.clicked();
+                            let said_at =
+                                pos2(pace.left() - 12.0 - said.size().x, row.center().y - said.size().y / 2.0);
                             let line = Rect::from_min_max(
                                 pos2(button.right() + 12.0, row.center().y - 2.0),
                                 pos2(said_at.x - 14.0, row.center().y + 2.0),
@@ -301,6 +324,12 @@ pub fn show(ctx: &Context, model: &mut Model, state: &mut State) {
                 film_click |= ui.input(|input| input.key_pressed(Key::Space));
             }
         });
+    if faster {
+        state.speed = state.speed.next();
+        if let Some((_, film)) = state.film.as_mut() {
+            film.set_speed(state.speed.times());
+        }
+    }
     if let Some(to) = seek_to
         && state.sent_to != Some(to)
     {

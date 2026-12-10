@@ -10,7 +10,8 @@
 //
 // One byte at a time is read from the standard input: p pauses, r resumes, m mutes,
 // u unmutes, q leaves, and s, followed by four bytes (a little-endian u32 of
-// milliseconds), goes to that point of the film. When the input closes (the window went away) it leaves too, so a
+// milliseconds), goes to that point of the film; v, followed by four bytes (a little-endian
+// u32 of hundredths: 150 is one and a half times), sets how fast it plays. When the input closes (the window went away) it leaves too, so a
 // film never plays on with nobody to show it to.
 //
 // It opens no window, reads the one file it is given and writes nowhere but its output.
@@ -54,6 +55,10 @@ item.add(output)
 let player = AVPlayer(playerItem: item)
 player.isMuted = arguments.contains("--mute")
 player.actionAtItemEnd = .pause
+// Played faster, the voices stay as high as they were.
+item.audioTimePitchAlgorithm = .timeDomain
+// How fast it plays: 1 is as it was made.
+var speed: Float = 1.0
 
 let seconds = CMTimeGetSeconds(asset.duration)
 let lasts = UInt32(max(0, min(seconds.isFinite ? seconds * 1000 : 0, 4_000_000_000)))
@@ -176,14 +181,14 @@ Thread.detachNewThread {
                 player.pause()
             case UInt8(ascii: "r"):
                 held = false
-                player.play()
+                player.rate = speed
             case UInt8(ascii: "m"): player.isMuted = true
             case UInt8(ascii: "u"): player.isMuted = false
             case UInt8(ascii: "q"): exit(0)
             default: break
             }
         }
-        if asked == UInt8(ascii: "s") {
+        if asked == UInt8(ascii: "s") || asked == UInt8(ascii: "v") {
             var to = [UInt8](repeating: 0, count: 4)
             var got = 0
             while got < 4 {
@@ -193,8 +198,18 @@ Thread.detachNewThread {
                 }
                 got += count
             }
-            let millis = UInt32(to[0]) | UInt32(to[1]) << 8 | UInt32(to[2]) << 16 | UInt32(to[3]) << 24
-            DispatchQueue.main.async { go(millis) }
+            let number = UInt32(to[0]) | UInt32(to[1]) << 8 | UInt32(to[2]) << 16 | UInt32(to[3]) << 24
+            if asked == UInt8(ascii: "s") {
+                DispatchQueue.main.async { go(number) }
+            } else {
+                DispatchQueue.main.async {
+                    speed = Float(min(max(number, 25), 400)) / 100
+                    // Setting the rate of one that is held would let it go.
+                    if !held {
+                        player.rate = speed
+                    }
+                }
+            }
         }
     }
     exit(0)
