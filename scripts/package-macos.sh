@@ -3,6 +3,7 @@
 #
 #   scripts/package-macos.sh            build and assemble
 #   scripts/package-macos.sh --install  also copy it to /Applications
+#   scripts/package-macos.sh --dmg      also make the disk image people download
 #
 # Needs CMake (the calls' sound codec is built with it) and Xcode's `swiftc` (the helper that
 # decodes films). Nothing is downloaded (`--offline`). The bundle is signed ad hoc, which is enough to run
@@ -96,7 +97,31 @@ codesign --force --sign - "$app"
 codesign --verify --strict "$app"
 echo "pronto: $app ($(du -sh "$app" | cut -f1))"
 
-if [ "${1:-}" = "--install" ]; then
+want_install=0
+want_dmg=0
+for arg in "$@"; do
+    case "$arg" in
+        --install) want_install=1 ;;
+        --dmg) want_dmg=1 ;;
+        *) echo "não conheço a opção $arg" >&2; exit 2 ;;
+    esac
+done
+
+# The disk image of a version: the application and a way to the Applications folder, to
+# drag one onto the other. Signed ad hoc like the bundle: the Mac that downloads it asks
+# its user before opening it.
+if [ "$want_dmg" = 1 ]; then
+    dmg="target/release/bundle/ZapSpace-${version}-macos-arm64.dmg"
+    stage=$(mktemp -d)
+    cp -R "$app" "$stage/ZapSpace.app"
+    ln -s /Applications "$stage/Applications"
+    rm -f "$dmg"
+    hdiutil create -quiet -volname "ZapSpace ${version}" -srcfolder "$stage" -ov -format UDZO "$dmg"
+    rm -rf "$stage"
+    echo "pronto: $dmg ($(du -sh "$dmg" | cut -f1))"
+fi
+
+if [ "$want_install" = 1 ]; then
     if [ -e /Applications/ZapSpace.app ]; then
         echo "já existe /Applications/ZapSpace.app: apague ou mova antes de instalar de novo" >&2
         exit 1

@@ -1,0 +1,200 @@
+:root {
+  --papel: #eef1f7;
+  --tinta: #141a33;
+  --suave: #55607f;
+  --linha: #d3d9e8;
+  --barra: #0e1330;
+  --coral: #ff5c5c;
+  --verde: #1fb85a;
+  --azul: #2f9fe0;
+  --ambar: #f2b84b;
+  --rail: 92px;
+  --display: "Bricolage Grotesque", "Avenir Next", "Segoe UI", sans-serif;
+  --texto: "Instrument Sans", "Segoe UI", system-ui, sans-serif;
+}
+
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; }
+body {
+  margin: 0;
+  background: var(--papel);
+  color: var(--tinta);
+  font: 400 1.0625rem/1.6 var(--texto);
+  -webkit-font-smoothing: antialiased;
+}
+img { max-width: 100%; height: auto; display: block; }
+a { color: inherit; }
+:focus-visible { outline: 3px solid var(--azul); outline-offset: 3px; border-radius: 6px; }
+
+/* The rail of the app: one tile for each part of the page. */
+.rail {
+  position: fixed;
+  inset: 0 auto 0 0;
+  width: var(--rail);
+  background: var(--barra);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 18px;
+  padding: 22px 0;
+  z-index: 2;
+}
+.rail-item {
+  display: grid;
+  justify-items: center;
+  gap: 5px;
+  text-decoration: none;
+  color: #aab3d6;
+  font: 500 0.75rem/1 var(--texto);
+}
+.rail-item:hover, .rail-item:focus-visible { color: #fff; }
+.rail-last { margin-top: auto; }
+.tile {
+  --c: var(--coral);
+  width: 52px;
+  height: 52px;
+  border-radius: 16px;
+  background: var(--c);
+  color: #fff;
+  display: grid;
+  place-items: center;
+  font: 700 1.35rem/1 var(--display);
+  transition: border-radius 0.15s ease;
+}
+.rail-item:hover .tile { border-radius: 22px; }
+.tile.small { width: 26px; height: 26px; border-radius: 8px; font-size: 0.85rem; }
+.tile.mosaic {
+  background: #1b2250;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  padding: 11px;
+}
+.tile.mosaic i { width: 13px; height: 13px; border-radius: 4px; background: var(--coral); }
+.tile.mosaic i:nth-child(2) { background: var(--verde); }
+.tile.mosaic i:nth-child(3) { background: var(--ambar); }
+.tile.mosaic i:nth-child(4) { background: var(--azul); }
+
+main { margin-left: var(--rail); }
+main > section, main > footer, .hero-words {
+  padding-left: clamp(1.25rem, 5vw, 5rem);
+  padding-right: clamp(1.25rem, 5vw, 5rem);
+}
+main > section { padding-top: clamp(3.5rem, 8vw, 6.5rem); max-width: 78rem; }
+
+h1, h2, h3 { font-family: var(--display); margin: 0; text-wrap: balance; }
+h1 { font-size: clamp(2.6rem, 6.4vw, 5.2rem); line-height: 0.98; letter-spacing: -0.035em; font-weight: 800; max-width: 13em; }
+h2 { font-size: clamp(1.9rem, 3.6vw, 2.9rem); line-height: 1.05; letter-spacing: -0.025em; font-weight: 700; max-width: 18em; }
+h3 { font-size: 1.35rem; line-height: 1.2; letter-spacing: -0.01em; font-weight: 700; }
+p { margin: 0; max-width: 62ch; }
+.section-lead { margin-top: 1rem; color: var(--suave); }
+.fine { font-size: 0.9rem; color: var(--suave); }
+code { font: 0.92em ui-monospace, "SF Mono", Menlo, monospace; background: #dfe4f0; padding: 0.1em 0.35em; border-radius: 5px; }
+
+/* The opening. */
+.hero { padding-top: clamp(2rem, 5vw, 4rem); overflow: hidden; }
+.brand { display: flex; align-items: center; gap: 0.6rem; font: 700 1.25rem/1 var(--display); margin-bottom: clamp(2rem, 5vw, 3.5rem); }
+.brand img { border-radius: 10px; }
+.lead { margin-top: 1.5rem; font-size: clamp(1.1rem, 1.6vw, 1.3rem); line-height: 1.5; max-width: 34em; }
+.actions { display: flex; flex-wrap: wrap; gap: 0.75rem; margin: 2rem 0 0.9rem; }
+.button {
+  display: inline-flex;
+  align-items: center;
+  min-height: 3.1rem;
+  padding: 0 1.5rem;
+  border-radius: 999px;
+  font: 600 1.02rem/1 var(--texto);
+  text-decoration: none;
+  white-space: nowrap;
+}
+.button.primary { background: var(--tinta); color: #fff; }
+.button.primary:hover { background: #26305c; }
+.button.quiet { box-shadow: inset 0 0 0 2px var(--tinta); }
+.button.quiet:hover { background: #dfe4f0; }
+.hero-shot {
+  margin: clamp(2.5rem, 6vw, 4.5rem) 0 0 clamp(1.25rem, 5vw, 5rem);
+  /* It runs off the right edge, as a window too wide for the page. */
+  width: min(1180px, 112%);
+}
+.hero-shot img { border-radius: 14px 0 0 14px; box-shadow: 0 30px 70px -30px rgba(14, 19, 48, 0.55), 0 0 0 1px rgba(14, 19, 48, 0.12); }
+
+/* The small conversation whose account changes. */
+.demo { margin-top: 2.2rem; display: grid; grid-template-columns: minmax(0, 15rem) minmax(0, 30rem); gap: 1.5rem; align-items: start; }
+.demo-accounts { display: grid; gap: 0.5rem; }
+.chip {
+  display: flex;
+  align-items: center;
+  gap: 0.7rem;
+  padding: 0.6rem 0.9rem;
+  border: 0;
+  border-radius: 12px;
+  background: transparent;
+  color: var(--tinta);
+  font: 600 1rem/1 var(--texto);
+  cursor: pointer;
+  text-align: left;
+}
+.chip:hover { background: #dfe4f0; }
+.chip[aria-pressed="true"] { background: #fff; box-shadow: 0 0 0 1px var(--linha); }
+.demo-chat { background: #fff; border-radius: 18px; padding: 1.1rem 1.1rem 1rem; box-shadow: 0 0 0 1px var(--linha); display: grid; gap: 0.55rem; }
+.demo-head { font-weight: 600; padding-bottom: 0.7rem; border-bottom: 1px solid var(--linha); margin-bottom: 0.3rem; max-width: none; }
+.demo-head span { font-weight: 400; color: var(--suave); margin-left: 0.4rem; }
+.demo-head b, .demo-box b { color: var(--c); transition: color 0.2s ease; }
+.bubble { padding: 0.55rem 0.9rem; border-radius: 16px; max-width: 85%; font-size: 0.98rem; line-height: 1.4; }
+.bubble.theirs { background: #eef1f7; justify-self: start; border-bottom-left-radius: 5px; }
+.bubble.mine { background: var(--c); color: #fff; justify-self: end; border-bottom-right-radius: 5px; transition: background 0.2s ease; }
+.demo-box { margin-top: 0.5rem; padding: 0.7rem 1rem; border-radius: 999px; background: #eef1f7; color: var(--suave); font-size: 0.95rem; max-width: none; }
+
+/* What it does: a list of terms, not a wall of cards. */
+.features { margin: 2.2rem 0 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 30rem), 1fr)); column-gap: 3.5rem; }
+.features div { display: grid; grid-template-columns: 8.5rem 1fr; gap: 1rem; padding: 1.05rem 0; border-top: 1px solid var(--linha); }
+.features dt { font: 700 1.08rem/1.35 var(--display); }
+.features dd { margin: 0; color: #2c3556; }
+
+.shots { margin-top: 2.2rem; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1.5rem; }
+.shots figure { margin: 0; }
+.shots img { border-radius: 10px; box-shadow: 0 0 0 1px rgba(14, 19, 48, 0.12); }
+.shots figcaption { margin-top: 0.5rem; font-size: 0.9rem; color: var(--suave); }
+
+/* The three systems, the visitor's own first. */
+.systems { list-style: none; margin: 2.2rem 0 1.5rem; padding: 0; }
+.systems li { display: grid; grid-template-columns: 1fr auto; gap: 1.5rem 3rem; align-items: center; padding: 1.6rem 0; border-top: 1px solid var(--linha); }
+.systems li:last-child { border-bottom: 1px solid var(--linha); }
+.systems .how { margin-top: 0.5rem; color: var(--suave); font-size: 0.97rem; }
+
+.plain p + p { margin-top: 1rem; }
+.plain h2 { margin-bottom: 1.2rem; }
+.warning { margin-top: 2.5rem; padding: 1.4rem 1.6rem; border-left: 5px solid var(--ambar); background: #fbf3df; border-radius: 0 12px 12px 0; max-width: 46rem; }
+.warning h3 { margin-bottom: 0.5rem; }
+
+footer { margin-top: clamp(4rem, 8vw, 6rem); padding-top: 2rem; padding-bottom: 3rem; border-top: 1px solid var(--linha); }
+footer p:first-child { display: flex; flex-wrap: wrap; gap: 0.4rem 1.6rem; max-width: none; margin-bottom: 1rem; font-weight: 500; }
+
+@media (max-width: 760px) {
+  :root { --rail: 0px; }
+  .rail {
+    position: sticky;
+    top: 0;
+    inset: auto;
+    width: auto;
+    flex-direction: row;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 8px 14px;
+  }
+  .rail-last { margin-top: 0; }
+  .tile { width: 40px; height: 40px; border-radius: 12px; font-size: 1.05rem; }
+  .tile.mosaic { padding: 8px; gap: 3px; }
+  .tile.mosaic i { width: 10px; height: 10px; }
+  .rail-name { font-size: 0.68rem; }
+  .demo { grid-template-columns: 1fr; }
+  .demo-accounts { grid-auto-flow: column; justify-content: start; }
+  .features div { grid-template-columns: 1fr; gap: 0.2rem; }
+  .shots { grid-template-columns: 1fr; }
+  .systems li { grid-template-columns: 1fr; }
+  .hero-shot { width: 135%; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+  * { transition: none !important; }
+}

@@ -73,7 +73,7 @@ O passo a passo de cada tela está no [guia de uso](docs/GUIA.md).
 
 | Sistema | Onde roda | Como instalar | Detalhes |
 | --- | --- | --- | --- |
-| **macOS** | Apple Silicon (Intel não foi testado) | Compilado no seu Mac com `scripts/package-macos.sh` | [Instalar](#instalar) |
+| **macOS** | Apple Silicon (Intel não foi testado) | Imagem `ZapSpace-<versão>-macos-arm64.dmg`, ou compilado no seu Mac com `scripts/package-macos.sh` | [Instalar](#instalar) |
 | **Windows** | Windows 10 e 11, Intel ou AMD de 64 bits | Instalador `ZapSpace-<versão>-setup.exe`, só para o seu usuário, sem senha de administrador | [docs/WINDOWS.md](docs/WINDOWS.md) |
 | **Linux** | Ubuntu 22.04+, Debian 12, Linux Mint 21+, x86_64, GNOME ou KDE, Wayland ou X11 | Pacote `zapspace_<versão>_amd64.deb` | [docs/LINUX.md](docs/LINUX.md) |
 
@@ -111,7 +111,9 @@ A primeira compilação leva alguns minutos.
 
 ## Instalar
 
-Ainda não há uma versão publicada para baixar na página de Releases. No Mac o aplicativo é compilado na sua máquina; no Windows e no Linux o instalador é gerado pela integração contínua a cada mudança na `main`, e também dá para compilar.
+Os instaladores de cada versão ficam na página de [Releases](https://github.com/renatoasterio/ZapSpace/releases/latest): o `.dmg` do macOS, o `-setup.exe` do Windows e o `.deb` do Linux. A [página do ZapSpace](https://renatoasterio.github.io/ZapSpace/) leva direto ao do seu sistema. Também dá para compilar, como descrito abaixo.
+
+Nenhum dos instaladores é assinado ainda. No macOS, na primeira vez, o sistema avisa que não conseguiu verificar o aplicativo: abra Ajustes do Sistema, Privacidade e Segurança, e clique em "Abrir Mesmo Assim". No Windows, se o SmartScreen aparecer, clique em "Mais informações" e em "Executar assim mesmo".
 
 ### macOS
 
@@ -137,7 +139,7 @@ O primeiro comando baixa as dependências; o segundo compila, monta o `ZapSpace.
 
 ### Windows
 
-O instalador `ZapSpace-<versão>-setup.exe` sai do fluxo **Windows** do GitHub Actions, como o artefato `zapspace-windows-setup` (fica guardado por 14 dias e pede uma conta do GitHub para baixar). Dê dois cliques nele e abra o ZapSpace pelo menu Iniciar. O passo a passo, as pastas e o que fazer se algo falhar estão em [docs/WINDOWS.md](docs/WINDOWS.md).
+Baixe o instalador `ZapSpace-<versão>-setup.exe` da página de Releases (a cada mudança na `main` ele também sai do fluxo **Windows** do GitHub Actions, como o artefato `zapspace-windows-setup`). Dê dois cliques nele e abra o ZapSpace pelo menu Iniciar. O passo a passo, as pastas e o que fazer se algo falhar estão em [docs/WINDOWS.md](docs/WINDOWS.md).
 
 Para compilar: Rust 1.95 ou mais novo com as ferramentas de compilação do Visual Studio (MSVC), CMake e Perl.
 
@@ -149,7 +151,7 @@ O instalador é montado pelo Inno Setup a partir de `packaging/windows/ZapSpace.
 
 ### Linux
 
-O pacote `zapspace_<versão>_amd64.deb` sai do fluxo **Linux** do GitHub Actions, como o artefato `zapspace-linux-deb` (também por 14 dias).
+Baixe o pacote `zapspace_<versão>_amd64.deb` da página de Releases (a cada mudança na `main` ele também sai do fluxo **Linux** do GitHub Actions, como o artefato `zapspace-linux-deb`).
 
 ```bash
 sudo apt install ./zapspace_*_amd64.deb

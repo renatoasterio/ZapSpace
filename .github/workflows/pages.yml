@@ -1,0 +1,44 @@
+# Publishes the page of ZapSpace (the `site` folder) on GitHub Pages:
+# https://renatoasterio.github.io/ZapSpace/
+#
+# The pictures are the ones of the README (docs/img), copied in here so that there is one
+# copy of each in the repository.
+name: Pages
+
+on:
+  push:
+    branches: [main]
+    paths: ['site/**', 'docs/img/**', 'crates/zapspace-ui/assets/icon-1024.png', '.github/workflows/pages.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Pictures
+        run: |
+          mkdir -p site/img
+          cp docs/img/*.png site/img/
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends imagemagick
+          convert crates/zapspace-ui/assets/icon-1024.png -resize 256x256 site/img/icon.png
+
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+      - id: deployment
+        uses: actions/deploy-pages@v4

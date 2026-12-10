@@ -435,6 +435,7 @@ impl eframe::App for ZapApp {
                 Some(rail::Action::Edit(index)) => self.dialogs.edit(&self.model, index),
                 Some(rail::Action::Settings(index)) => self.dialogs.settings(&mut self.model, index),
                 Some(rail::Action::Remove(index)) => self.dialogs.remove(&self.model, index),
+                Some(rail::Action::Broken(index)) => self.dialogs.broken(&self.model, index),
                 None => {}
             }
 
