@@ -163,14 +163,19 @@ fn band(stage: &Stage, running: Version, system: Option<System>) -> Option<Band>
 }
 
 impl ZapApp {
+    /// Closes the window once the new version is in place, or its installer waits for this
+    /// program to go. Called from `logic`, so that a window nobody is looking at closes too:
+    /// what reopens the application gives up after a minute.
+    pub(super) fn leave_for_update(&mut self, ctx: &egui::Context) {
+        if !self.leaving && self.updates.leaving() {
+            self.leaving = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
     /// The band of a newer version, when there is something to say about one.
     pub(super) fn update_band(&mut self, ui: &mut Ui, palette: &Palette) {
         let stage = self.updates.stage();
-        // The new version is in place, or its installer waits for this program to go.
-        if matches!(stage, Stage::Leaving(_)) && !self.leaving {
-            self.leaving = true;
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-        }
         let Some(band) = band(&stage, self.updates.running(), System::here()) else {
             return;
         };

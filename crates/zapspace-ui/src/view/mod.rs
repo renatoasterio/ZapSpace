@@ -388,6 +388,7 @@ impl eframe::App for ZapApp {
         // A banner was clicked: the window comes to the front, on the chat it was about.
         self.desk.attach(ctx);
         self.updates.attach(ctx);
+        self.leave_for_update(ctx);
         if let Some(target) = self.desk.take_clicked() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));

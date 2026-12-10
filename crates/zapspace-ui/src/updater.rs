@@ -174,6 +174,11 @@ impl Updater {
         self.shared.stage().clone()
     }
 
+    /// The window is to close, for the new version to take this one's place.
+    pub fn leaving(&self) -> bool {
+        matches!(*self.shared.stage(), Stage::Leaving(_))
+    }
+
     /// The version the program takes itself to be.
     pub fn running(&self) -> Version {
         self.shared.setup.running
