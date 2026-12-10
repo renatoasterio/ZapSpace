@@ -847,28 +847,48 @@ fn playable_sound(path: &Path) -> Option<PathBuf> {
     path.is_file().then(|| path.to_owned())
 }
 
-/// The file the system's player is given for the sound at `path`. A voice note travels as Opus in
-/// an Ogg file, which the system does not play: it is rewrapped, beside the original, in the
-/// account's private viewing folder. Anything else is played as it is.
+/// The file the player is given for the sound at `path`: one it can move about in, which is
+/// a WAV ([`crate::speaker`]). A voice note travels as Opus in an Ogg file and is decoded;
+/// anything else (an MP3, an `.m4a`) is turned into one by the system's `afconvert`. The WAV
+/// is written beside the original, in the account's private viewing folder. A sound the
+/// system cannot turn is played as it is, from the beginning only.
 #[cfg(target_os = "macos")]
 fn playable_sound(path: &Path) -> Option<PathBuf> {
     use std::io::{Read as _, Write as _};
 
     let mut file = std::fs::File::open(path).ok()?;
     let mut start = [0u8; 4];
-    if file.read_exact(&mut start).is_err() || !voice::is_ogg(&start) {
+    let read = file.read_exact(&mut start).is_ok();
+    if read && &start == b"RIFF" {
         return Some(path.to_owned());
     }
-    let wrapped = path.with_extension("caf");
-    if wrapped.exists() {
-        return Some(wrapped);
+    let ready = path.with_extension("wav");
+    if ready.exists() {
+        return Some(ready);
+    }
+    // Written whole under another name first: a file half written is never played.
+    let partial = path.with_extension("wav.part");
+    if !read || !voice::is_ogg(&start) {
+        let turned = std::process::Command::new("afconvert")
+            .args(["-f", "WAVE", "-d", "LEI16", "-c", "1"])
+            .arg(path)
+            .arg(&partial)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success());
+        if turned && std::fs::rename(&partial, &ready).is_ok() {
+            return Some(ready);
+        }
+        let _ = std::fs::remove_file(&partial);
+        return Some(path.to_owned());
     }
     if file.metadata().ok()?.len() > PLAYABLE_LIMIT {
         return None;
     }
-    let sound = voice::playable(&std::fs::read(path).ok()?)?;
-    // Written whole under another name first: a file half written is never played.
-    let partial = path.with_extension("caf.part");
+    let samples = zapspace_media::codec::decode(&std::fs::read(path).ok()?)?;
+    let sound = voice::wav::write(zapspace_media::codec::RATE, &samples);
     let written = (|| {
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create(true).truncate(true);
@@ -879,13 +899,13 @@ fn playable_sound(path: &Path) -> Option<PathBuf> {
         }
         let mut out = options.open(&partial)?;
         out.write_all(&sound)?;
-        std::fs::rename(&partial, &wrapped)
+        std::fs::rename(&partial, &ready)
     })();
     if written.is_err() {
         let _ = std::fs::remove_file(&partial);
         return None;
     }
-    Some(wrapped)
+    Some(ready)
 }
 
 fn save_to_downloads(from: &Path, name: &str) -> Result<String, String> {
@@ -1710,10 +1730,18 @@ mod tests {
         let ogg = dir.path().join("0b-a.ogg");
         std::fs::copy(&note.path, &ogg).unwrap();
         let wrapped = playable_sound(&ogg).unwrap();
-        assert_eq!(wrapped, dir.path().join("0b-a.caf"));
-        assert!(std::fs::read(&wrapped).unwrap().starts_with(b"caff"));
+        assert_eq!(wrapped, dir.path().join("0b-a.wav"));
+        let (rate, decoded) = voice::wav::samples(&std::fs::read(&wrapped).unwrap()).unwrap();
+        assert_eq!(rate, 48_000);
+        assert!((47_000..=49_000).contains(&decoded.len()), "a second of sound: {}", decoded.len());
         assert_eq!(playable_sound(&ogg), Some(wrapped), "made once, found again");
-        assert!(!dir.path().join("0b-a.caf.part").exists());
+        assert!(!dir.path().join("0b-a.wav.part").exists());
+
+        // What the system cannot turn into a WAV is played as it is.
+        let odd = dir.path().join("0d-a.mp3");
+        std::fs::write(&odd, [0xff, 0xfb, 0x90, 0x64, 0, 0]).unwrap();
+        assert_eq!(playable_sound(&odd), Some(odd.clone()));
+        assert!(!dir.path().join("0d-a.wav.part").exists());
 
         let broken = dir.path().join("0c-a.ogg");
         std::fs::write(&broken, b"OggS and nothing else").unwrap();

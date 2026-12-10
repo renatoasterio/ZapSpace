@@ -284,6 +284,34 @@ pub fn quote_of(message: &wa::Message, chat: &Jid) -> Option<Quote> {
     })
 }
 
+/// Whether a message was sent on from another conversation, by what it carries.
+pub fn is_forwarded(message: &wa::Message) -> bool {
+    let base = message.get_base_message();
+    macro_rules! context_of {
+        ($($part:ident),*) => {
+            None$(.or_else(|| base.$part.as_option().and_then(|part| part.context_info.as_option())))*
+        };
+    }
+    let context = context_of!(
+        extended_text_message,
+        image_message,
+        video_message,
+        ptv_message,
+        audio_message,
+        document_message,
+        sticker_message,
+        location_message,
+        contact_message
+    );
+    context.is_some_and(|context| context.is_forwarded == Some(true))
+}
+
+/// Whether the record kept with a message ([`Message::raw`]) is of one that was sent on
+/// from another conversation.
+pub fn raw_is_forwarded(raw: &[u8]) -> bool {
+    whatsapp_rust::waproto::codec::message_decode(raw).is_ok_and(|message| is_forwarded(&message))
+}
+
 /// A message that arrived over the open connection (or from the offline queue).
 pub fn live_message(inbound: &InboundMessage) -> Option<Message> {
     let info = &inbound.info;
@@ -302,6 +330,7 @@ pub fn live_message(inbound: &InboundMessage) -> Option<Message> {
         // Echoes of what we sent from the phone have already left it.
         status: if from_me { DeliveryStatus::Sent } else { DeliveryStatus::Delivered },
         edited: false,
+        forwarded: is_forwarded(&inbound.message),
         media: media_info(&inbound.message),
         raw: raw_to_keep(&inbound.message, kind),
         quote: quote_of(&inbound.message, &jid(&source.chat)),
@@ -396,6 +425,7 @@ pub fn history_messages(conversation: &wa::Conversation, me: Option<&Jid>) -> Ve
             text,
             status: if from_me { history_status(web.status) } else { DeliveryStatus::Delivered },
             edited: false,
+            forwarded: is_forwarded(inner),
             media: media_info(inner),
             raw: raw_to_keep(inner, kind),
             quote: quote_of(inner, &chat),
@@ -959,6 +989,28 @@ mod tests {
         let raw = stored.raw.expect("the keys to download it live in there");
         assert!(!raw.is_empty());
         assert!(raw.windows(4).any(|window| window == [1, 2, 3, 4]));
+    }
+
+    #[test]
+    fn a_message_sent_on_from_another_conversation_says_so() {
+        let mut audio = wa::message::AudioMessage::default();
+        audio.ptt = Some(true);
+        let mut message = wa::Message::default();
+        message.audio_message = MessageField::some(audio.clone());
+        let plain = live_message(&inbound(message, dm_from(ALICE), "3EB0EEE1", 1)).unwrap();
+        assert!(!plain.forwarded);
+
+        let mut context = wa::ContextInfo::default();
+        context.is_forwarded = Some(true);
+        audio.context_info = MessageField::some(context);
+        let mut message = wa::Message::default();
+        message.audio_message = MessageField::some(audio);
+        let sent_on = live_message(&inbound(message, dm_from(ALICE), "3EB0EEE2", 2)).unwrap();
+        assert!(sent_on.forwarded);
+        // The record kept with it says so too: what was here before is told from it.
+        assert!(raw_is_forwarded(&sent_on.raw.unwrap()));
+        assert!(!raw_is_forwarded(&plain.raw.unwrap()));
+        assert!(!raw_is_forwarded(b"not a record at all"));
     }
 
     #[test]

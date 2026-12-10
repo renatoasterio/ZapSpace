@@ -143,6 +143,8 @@ const POINT_MOST: usize = 6;
 /// The box an answer shows the answered message in, above its own words.
 const QUOTE_HEIGHT: f32 = 44.0;
 const QUOTE_GAP: f32 = 5.0;
+/// The room the arrow takes before "Encaminhada".
+const FORWARDED_MARK: f32 = 16.0;
 const QUOTE_INSET: f32 = 11.0;
 /// For how long a message gone to from its answer stands out.
 const JUMP_SHOWN: f64 = 1.6;
@@ -1462,6 +1464,8 @@ fn preparing_line(ui: &mut Ui, palette: &Palette, jobs: &[(u64, String)]) -> boo
 /// A message laid out: the text blocks and how big the bubble is.
 struct Bubble<'a> {
     sender: Option<Arc<Galley>>,
+    /// "Encaminhada", over a message that was sent on from another conversation.
+    forwarded: Option<Arc<Galley>>,
     label: Option<Arc<Galley>>,
     body: Option<Arc<Galley>>,
     /// The message it answers: who wrote it, and what it said.
@@ -1497,6 +1501,8 @@ impl<'a> Bubble<'a> {
             let color = if palette.dark { mix(AVATARS[index], Color32::WHITE, 0.4) } else { AVATARS[index] };
             painter.layout(sender_name(row), fonts::semibold(12.5), color, inner)
         });
+        let forwarded = (message.forwarded && message.kind != MessageKind::Revoked)
+            .then(|| painter.layout_no_wrap("Encaminhada".to_owned(), fonts::regular(12.0), palette.weak));
         let label = (message.kind != MessageKind::Text && media.is_none()).then(|| {
             let name = format::kind_label(message.kind);
             painter.layout(
@@ -1573,12 +1579,10 @@ impl<'a> Bubble<'a> {
 
         let size = match &media {
             Some(plan) if picture => {
-                let mut height = match &sender {
-                    Some(sender) => PAD_TOP + sender.size().y + ABOVE_PICTURE,
-                    None if quote.is_some() => PAD_TOP,
-                    None => media::FRAME_PAD,
-                } + quote_room
-                    + plan.size.y;
+                let above: f32 =
+                    [&sender, &forwarded].into_iter().flatten().map(|galley| galley.size().y + ABOVE_PICTURE).sum();
+                let top = if above > 0.0 || quote.is_some() { PAD_TOP } else { media::FRAME_PAD };
+                let mut height = top + above + quote_room + plan.size.y;
                 match &body {
                     Some(body) => {
                         height += media::CAPTION_GAP + body.size().y + PAD_BOTTOM;
@@ -1594,12 +1598,13 @@ impl<'a> Bubble<'a> {
                 let widest =
                     [&sender, &label, &body].into_iter().flatten().map(|galley| galley.size().x).fold(0.0, f32::max);
                 let widest = media.as_ref().map_or(widest, |plan| widest.max(plan.size.x)).max(quote_width.min(inner));
+                let widest = forwarded.as_ref().map_or(widest, |galley| widest.max(FORWARDED_MARK + galley.size().x));
                 let content = match (inline, last_line) {
                     (true, Some(end)) => widest.max(end + 10.0 + foot),
                     _ => widest.max(foot),
                 };
                 let mut height = PAD_TOP + PAD_BOTTOM + quote_room;
-                for galley in [&sender, &label].into_iter().flatten() {
+                for galley in [&sender, &forwarded, &label].into_iter().flatten() {
                     height += galley.size().y + 2.0;
                 }
                 if let Some(plan) = &media {
@@ -1614,7 +1619,7 @@ impl<'a> Bubble<'a> {
                 vec2(content + 2.0 * PAD_X, height)
             }
         };
-        Self { sender, label, body, quote, links, time, mark_width, inline, media, stamped, tucked, size }
+        Self { sender, forwarded, label, body, quote, links, time, mark_width, inline, media, stamped, tucked, size }
     }
 
     /// What a row takes in the list: the day separator, if any, the room above, and the bubble.
@@ -1826,6 +1831,8 @@ fn messages(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, 
     for act in acts {
         match act {
             RowAct::Open(message, part, want) => model.open_media(&message, part, want),
+            RowAct::Seek(message, part, to) => model.seek_media(&message, part, to),
+            RowAct::Speed => model.opened.next_speed(),
             RowAct::Retry(id) => {
                 model.retry_send(&id);
                 view.stick = true;
@@ -2003,6 +2010,10 @@ fn jump_button(ui: &mut Ui, area: Rect, view: &mut View, palette: &Palette, who:
 enum RowAct {
     /// See, hear, look at or keep the file it carries.
     Open(Box<Message>, MediaPart, Want),
+    /// Go on with its sound from a place in it, from 0 to 1 of the way through.
+    Seek(Box<Message>, MediaPart, f32),
+    /// Play the sound that plays, and the ones after it, faster.
+    Speed,
     /// Send again one that failed.
     Retry(MessageId),
     /// Throw away one that failed.
@@ -2173,19 +2184,47 @@ fn draw_rows(
             paint_reactions(&painter, rect, row, palette);
         }
 
-        let Bubble { sender, label, body, quote, links, time, mark_width, inline, mut media, stamped, tucked, .. } =
-            bubble;
+        let Bubble {
+            sender,
+            forwarded,
+            label,
+            body,
+            quote,
+            links,
+            time,
+            mark_width,
+            inline,
+            mut media,
+            stamped,
+            tucked,
+            ..
+        } = bubble;
         if let Some(plan) = media.as_mut().filter(|plan| plan.phase == media::Phase::Sending) {
             plan.percent = sending.get(&(thread.account, message.id.clone())).copied();
         }
         let picture = media.as_ref().is_some_and(media::Plan::is_picture);
-        let has_sender = sender.is_some();
-        let mut cursor =
-            rect.top() + if picture && !has_sender && quote.is_none() { media::FRAME_PAD } else { PAD_TOP };
+        // Something is written over the picture: its top corners are not the bubble's.
+        let has_sender = sender.is_some() || forwarded.is_some();
+        let bare = picture && !has_sender && quote.is_none();
+        let mut cursor = rect.top() + if bare { media::FRAME_PAD } else { PAD_TOP };
         let text_left = rect.left() + PAD_X;
-        for galley in [sender, label].into_iter().flatten() {
+        for (galley, sent_on) in [(sender, false), (forwarded, true), (label, false)] {
+            let Some(galley) = galley else {
+                continue;
+            };
             let height = galley.size().y;
-            painter.galley(pos2(text_left, cursor), galley, palette.text);
+            let mut left = text_left;
+            if sent_on {
+                // The arrow that turns and goes on, before the word.
+                let (x, y) = (left + 1.0, cursor + height / 2.0);
+                let stroke = Stroke::new(1.5, palette.weak);
+                let tail = vec![pos2(x, y + 4.5), pos2(x, y + 1.5), pos2(x + 2.0, y - 0.5), pos2(x + 9.5, y - 0.5)];
+                painter.add(egui::Shape::line(tail, stroke));
+                let head = vec![pos2(x + 6.5, y - 4.0), pos2(x + 10.0, y - 0.5), pos2(x + 6.5, y + 3.0)];
+                painter.add(egui::Shape::line(head, stroke));
+                left += FORWARDED_MARK;
+            }
+            painter.galley(pos2(left, cursor), galley, palette.text);
             cursor += height + if picture { ABOVE_PICTURE } else { 2.0 };
         }
         let mut quote_rect = None;
@@ -2246,6 +2285,9 @@ fn draw_rows(
             } else {
                 let reserve = if tucked { time.size().x + mark_width + 10.0 } else { 0.0 };
                 plan.paint_card(&painter, palette, block, who.color, reserve, busy);
+                if matches!(busy, Busy::Playing(_)) {
+                    plan.paint_speed(&painter, palette, block, who.color, opened.speed());
+                }
                 card_bottom = block.bottom();
                 cursor += plan.size.y + media::CARD_GAP;
             }
@@ -2481,7 +2523,22 @@ fn draw_rows(
             button.widget_info(|| WidgetInfo::labeled(Role::Button, true, want.verb()));
             button.context_menu(&mut menu);
             if button.clicked() {
-                acts.push(RowAct::Open(Box::new(message.clone()), part, want));
+                // A click in the bars of a sound takes it there; anywhere else plays or stops it.
+                let at = button.interact_pointer_pos();
+                let place = at.and_then(|at| media.as_ref().and_then(|plan| plan.sound_place(block, at)));
+                // While it plays, the button of the speed is on its card.
+                let speed = matches!(busy, Busy::Playing(_))
+                    && at.is_some_and(|at| {
+                        media
+                            .as_ref()
+                            .and_then(|plan| plan.speed_button(block))
+                            .is_some_and(|button| button.expand(3.0).contains(at))
+                    });
+                acts.push(match place {
+                    _ if speed => RowAct::Speed,
+                    Some(to) => RowAct::Seek(Box::new(message.clone()), part, to),
+                    None => RowAct::Open(Box::new(message.clone()), part, want),
+                });
             }
         }
         if whole && picked.is_none() {

@@ -1256,6 +1256,7 @@ pub fn fake_incoming(contact: &Jid, name: &str, age: Duration) -> Message {
         text: Some(text.to_owned()),
         status: DeliveryStatus::Delivered,
         edited: false,
+        forwarded: false,
         media: None,
         raw: None,
         quote: None,

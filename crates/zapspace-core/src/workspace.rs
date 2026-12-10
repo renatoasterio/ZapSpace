@@ -315,6 +315,12 @@ impl Inner {
         let dirs = AccountDirs::new(self.account_dir(id));
         dirs.ensure().map_err(|error| CoreError::io("create the account folder", error))?;
         let archive = Arc::new(Archive::open(&dirs.archive_db(), &derive(&self.master, id, Purpose::Archive))?);
+        // The messages kept before "sent on" was: told once, from the records kept with them.
+        if let Some(reads) = zapspace_wa::forwarded_reader()
+            && let Err(error) = archive.fill_forwarded(reads)
+        {
+            tracing::warn!(%error, "could not tell which of the old messages were sent on");
+        }
         let profile = load_profile(record, &archive);
         let shared = Arc::new(Shared::new(dirs, archive, self.events.clone(), profile));
         let (commands, receiver) = mpsc::unbounded_channel();

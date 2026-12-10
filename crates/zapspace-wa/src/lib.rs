@@ -18,6 +18,20 @@ pub mod mock;
 #[cfg(feature = "whatsapp")]
 pub mod whatsapp;
 
+/// Tells whether the record kept with a message is of one that was sent on from another
+/// conversation, when this build speaks WhatsApp; `None` when it does not, and cannot read
+/// such a record.
+pub fn forwarded_reader() -> Option<fn(&[u8]) -> bool> {
+    #[cfg(feature = "whatsapp")]
+    {
+        Some(whatsapp::raw_is_forwarded)
+    }
+    #[cfg(not(feature = "whatsapp"))]
+    {
+        None
+    }
+}
+
 pub use backend::{
     AccountContext, AccountSettings, Backend, Blocked, CALL_FRAME, CALL_RATE, CallAudio, CallNotice, CallPerson,
     CallState, CallVideo, CameraUnit, Command, Committed, Event, FetchOf, GroupEnd, GroupMember, LastMessage,

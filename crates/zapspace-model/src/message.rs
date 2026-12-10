@@ -132,6 +132,9 @@ pub struct Message {
     /// Whether its author changed the text after sending it.
     #[serde(default)]
     pub edited: bool,
+    /// Whether it was sent on from another conversation, not written for this one.
+    #[serde(default)]
+    pub forwarded: bool,
     /// What the attachment looks like, for the kinds that have one. A page of
     /// history leaves out the preview picture inside it (see `MediaInfo`).
     pub media: Option<MediaInfo>,
@@ -262,6 +265,7 @@ mod tests {
             text: Some("senha do banco: 1234".into()),
             status: DeliveryStatus::Pending,
             edited: false,
+            forwarded: false,
             media: None,
             raw: None,
             quote: None,
