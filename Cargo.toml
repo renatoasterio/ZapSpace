@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+# Third-party code carried with a fix (see vendor/README.md): not ours to lint or format.
+exclude = ["vendor"]
 # `cargo build` and `cargo test` leave the window out: it pulls in a GPU stack
 # that the engine never needs. Build it with `cargo build --release -p zapspace-ui`.
 default-members = [
@@ -135,3 +137,8 @@ opt-level = 2
 
 [profile.dev.package.zapspace-media]
 opt-level = 2
+
+# winit 0.30.13 plus the fix for text picked in the macOS emoji panel, which the released
+# version throws away. Goes away when a winit release has it: see vendor/README.md.
+[patch.crates-io]
+winit = { path = "vendor/winit" }

@@ -2740,3 +2740,52 @@ fn paint_bubble(painter: &Painter, rect: Rect, fill: Color32, from_me: bool, tai
         painter.add(Shape::convex_polygon(points, fill, egui::Stroke::NONE));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use eframe::egui::text::{CCursor, CCursorRange};
+    use eframe::egui::text_edit::TextEditState;
+    use eframe::egui::{Context, Event, Id, ImeEvent, RawInput, TextEdit};
+
+    /// A frame of a message field like the composer's, with these events from the system.
+    fn frame(ctx: &Context, draft: &mut String, events: Vec<Event>, focus: bool, cursor: Option<usize>) {
+        let id = Id::unique("composer_text_under_test");
+        let input = RawInput { events, focused: true, ..Default::default() };
+        let mut output = ctx.run_ui(input, |ui| {
+            if let Some(index) = cursor {
+                let mut state = TextEditState::load(ui.ctx(), id).unwrap_or_default();
+                state.cursor.set_char_range(Some(CCursorRange::one(CCursor::new(index))));
+                state.store(ui.ctx(), id);
+            }
+            if focus {
+                ui.memory_mut(|memory| memory.request_focus(id));
+            }
+            ui.add(TextEdit::multiline(draft).id(id).desired_rows(1));
+        });
+        // Nothing is drawn here: the font atlas this frame asked for has nowhere to go.
+        output.textures_delta.clear();
+    }
+
+    /// The emoji panel of macOS hands its text over as a commit of the input method, with no
+    /// key and no composition before it.
+    #[test]
+    fn an_emoji_picked_in_the_system_panel_goes_in_at_the_cursor() {
+        let ctx = Context::default();
+        let mut draft = "oi fim".to_owned();
+        frame(&ctx, &mut draft, Vec::new(), true, Some(2));
+        frame(&ctx, &mut draft, vec![Event::Ime(ImeEvent::Commit("😀".to_owned()))], false, None);
+        assert_eq!(draft, "oi😀 fim");
+        // The cursor is left after it: the next one follows.
+        frame(&ctx, &mut draft, vec![Event::Ime(ImeEvent::Commit("👍🏽".to_owned()))], false, None);
+        assert_eq!(draft, "oi😀👍🏽 fim");
+    }
+
+    #[test]
+    fn a_field_that_is_not_being_written_in_takes_no_emoji() {
+        let ctx = Context::default();
+        let mut draft = "oi".to_owned();
+        frame(&ctx, &mut draft, Vec::new(), false, None);
+        frame(&ctx, &mut draft, vec![Event::Ime(ImeEvent::Commit("😀".to_owned()))], false, None);
+        assert_eq!(draft, "oi");
+    }
+}
