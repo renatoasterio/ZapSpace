@@ -36,6 +36,33 @@ cargo run --release -p zapspace-ui -- --demo
 - Dependência nova precisa de justificativa: o que ela resolve, quanto pesa e quem a mantém.
 - Memória e CPU são requisitos. Se a mudança pesa na janela, meça com `prototypes/measure_ui.py` e ponha os números no pull request.
 
+## Identidade visual
+
+A janela tem uma aparência própria, e ela é premissa do projeto: nada na tela pode sair com o visual padrão do egui.
+
+- **Todo menu e todo popup usa o componente `menu`** (`crates/zapspace-ui/src/view/menu.rs`): o cartão elevado, com cantos redondos e sombra, um ícone antes de cada linha, a linha sob o ponteiro realçada e o que não pode ser desfeito na cor de alerta. Nunca use `Response::context_menu`, `egui::Popup::menu`, `ui.menu_button`, `egui::ComboBox`, `ui.button` nem `ui.separator` para montar um menu.
+- As cores vêm da `Palette` de `theme.rs` e os ícones de `view/icons.rs` (desenhados à mão; se faltar um, acrescente lá). Nada de cor solta no código nem de símbolo digitado como ícone.
+- Ação destrutiva (apagar, remover, sair) usa `menu::danger` e fica por último, depois de um `menu::rule`.
+- Antes de dar por pronto, abra a janela no modo de demonstração (`cargo run -p zapspace-ui -- --demo`), abra o que mudou ao lado do menu de uma conversa (botão direito na lista) e confira que os dois têm o mesmo visual, nos temas escuro, claro e futurista (`--theme`). Com `--play ROTEIRO` dá para abrir o menu e gravar a imagem sem ninguém na frente da janela.
+
+Um menu de botão direito:
+
+```rust
+menu::context(&response, palette, menu::NARROW, |ui| {
+    if menu::item(ui, palette, Icon::Pencil, "Editar nome, cor e som…") {
+        chosen = Some(Action::Edit(index));
+        ui.close();
+    }
+    menu::rule(ui, palette);
+    if menu::danger(ui, palette, Icon::Trash, "Remover conta…") {
+        chosen = Some(Action::Remove(index));
+        ui.close();
+    }
+});
+```
+
+O que abre ao clicar em um botão usa `menu::dropdown` no lugar de `menu::context`; uma escolha entre várias, `menu::choice` (a escolhida ganha o tique); um título ou uma observação, `menu::note`. As larguras são `menu::WIDE` e `menu::NARROW`.
+
 ## Pull requests
 
 - Um assunto por pull request, com a descrição do que mudou e de como você conferiu.

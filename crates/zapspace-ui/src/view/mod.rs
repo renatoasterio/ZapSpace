@@ -10,6 +10,7 @@ mod emoji;
 mod forward;
 mod icons;
 mod media;
+mod menu;
 mod paint;
 mod pairing;
 mod play;

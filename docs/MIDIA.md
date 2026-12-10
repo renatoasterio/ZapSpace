@@ -242,7 +242,7 @@ No macOS 27.2 a Visualização Rápida (`qlmanage -p`) encerra sozinha ao abrir 
 
 ### Publicar foto e vídeo no status (2026-12-03)
 
-O círculo "Meu status" abre o painel de anexos apontado para o status da conta. Fotos passam pelo mesmo preparo das fotos de conversa (e pelo editor); vídeos são convertidos como os de conversa e, acima de 59 segundos, cortados em partes de até 59 s pelo `avconvert` (`prepare_video_parts`), publicadas em ordem com a legenda na primeira. Cada parte respeita o limite de 16 MB de um vídeo. Documentos, áudios e figurinhas são recusados no painel ("O status aceita só fotos e vídeos."). Quem recebe e as ressalvas de privacidade estão em [ARQUITETURA.md](ARQUITETURA.md), em "Publicar status".
+O círculo "Meu status" abre o painel de anexos apontado para o status da conta. Fotos passam pelo mesmo preparo das fotos de conversa (e pelo editor); vídeos são convertidos como os de conversa e, acima de 59 segundos, cortados em partes de até 59 s (`prepare_video_parts`), publicadas em ordem com a legenda na primeira. Cada parte respeita o limite de 16 MB de um vídeo. Documentos, áudios e figurinhas são recusados no painel ("O status aceita só fotos e vídeos."). Quem recebe e as ressalvas de privacidade estão em [ARQUITETURA.md](ARQUITETURA.md), em "Publicar status".
 
 ### Status de texto, link com prévia e remover status (2026-12-03)
 

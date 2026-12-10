@@ -25,6 +25,8 @@ env:
 
 jobs:
   build:
+    # A name of its own: the rule that protects `main` asks for this check by name.
+    name: build (Linux)
     runs-on: ubuntu-22.04
     timeout-minutes: 90
     steps:

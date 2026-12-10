@@ -55,10 +55,32 @@ pub(crate) fn capture(
     limit: Duration,
     cancel: &Cancel,
 ) -> Result<String, MediaError> {
+    capture_at(tool.as_ref(), tool, args, limit, cancel)
+}
+
+/// Like [`run`], of a helper of ZapSpace's own: the file at `program`, spoken of as `tool`.
+#[cfg(target_os = "macos")]
+pub(crate) fn run_at(
+    program: &std::path::Path,
+    tool: &'static str,
+    args: &[&OsStr],
+    limit: Duration,
+    cancel: &Cancel,
+) -> Result<(), MediaError> {
+    capture_at(program.as_os_str(), tool, args, limit, cancel).map(drop)
+}
+
+fn capture_at(
+    program: &OsStr,
+    tool: &'static str,
+    args: &[&OsStr],
+    limit: Duration,
+    cancel: &Cancel,
+) -> Result<String, MediaError> {
     if cancel.is_cancelled() {
         return Err(MediaError::Cancelled);
     }
-    let mut child = Command::new(tool)
+    let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

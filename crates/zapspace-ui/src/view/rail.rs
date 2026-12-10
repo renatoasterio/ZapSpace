@@ -10,6 +10,7 @@ use eframe::egui::{pos2, vec2};
 use zapspace_model::LinkState;
 
 use super::icons::{self, Icon};
+use super::menu;
 use super::paint;
 use crate::fonts;
 use crate::format;
@@ -89,12 +90,10 @@ pub fn show(ui: &mut Ui, model: &mut Model) -> Option<Action> {
     let looks = control(&mut controls_ui, Icon::Theme, "Tema", "Escolher a aparência da janela", &palette);
     let now = Look::current();
     let mut wanted = None;
-    egui::Popup::menu(&looks).show(|ui| {
-        ui.set_min_width(170.0);
-        ui.label(egui::RichText::new("Aparência").color(palette.weak));
+    menu::dropdown(&looks, &palette, menu::NARROW, |ui| {
+        menu::note(ui, &palette, "Aparência");
         for look in Look::ALL {
-            let mark = if look == now { "✓  " } else { "     " };
-            if ui.button(format!("{mark}{}", look.name())).clicked() {
+            if menu::choice(ui, &palette, look.name(), look == now, true) {
                 wanted = Some(look);
                 ui.close();
             }
@@ -237,25 +236,27 @@ fn account(ui: &mut Ui, model: &Model, index: usize, palette: &Palette) -> (Resp
     }
     let response = response.on_hover_text(hover_text(tab));
     let mut chosen = None;
-    response.context_menu(|ui| {
-        if !tab.link.is_online() && ui.button("Conectar").clicked() {
+    menu::context(&response, palette, menu::NARROW, |ui| {
+        if !tab.link.is_online() && menu::item(ui, palette, Icon::Play, "Conectar") {
             tab.handle.start(None);
             ui.close();
         }
-        if !matches!(tab.link, LinkState::Stopped) && ui.button("Pausar (deixa de receber)").clicked() {
+        if !matches!(tab.link, LinkState::Stopped) && menu::item(ui, palette, Icon::Pause, "Pausar (deixa de receber)")
+        {
             tab.handle.stop();
             ui.close();
         }
-        ui.separator();
-        if ui.button("Configurações do WhatsApp…").clicked() {
+        menu::rule(ui, palette);
+        if menu::item(ui, palette, Icon::Gear, "Configurações do WhatsApp…") {
             chosen = Some(Action::Settings(index));
             ui.close();
         }
-        if ui.button("Editar nome, cor e som…").clicked() {
+        if menu::item(ui, palette, Icon::Pencil, "Editar nome, cor e som…") {
             chosen = Some(Action::Edit(index));
             ui.close();
         }
-        if ui.button("Remover conta…").clicked() {
+        menu::rule(ui, palette);
+        if menu::danger(ui, palette, Icon::Trash, "Remover conta…") {
             chosen = Some(Action::Remove(index));
             ui.close();
         }

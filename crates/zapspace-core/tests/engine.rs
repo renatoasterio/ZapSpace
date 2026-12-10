@@ -1212,6 +1212,84 @@ async fn a_burst_of_offline_messages_is_one_alert_per_chat() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_chat_read_on_the_phone_is_read_here_too() {
+    let mut h = harness().await;
+    let (account, server) = add_online(&mut h, "Empresa").await;
+    let (alice, bob) = (Jid::new(ALICE), Jid::new(BOB));
+    let unread_in = |chat: &Jid| account.archive().chat(chat).unwrap().unwrap().unread;
+
+    server.deliver(vec![incoming(ALICE, "Alice"), incoming(ALICE, "Alice"), incoming(BOB, "Bob")]);
+    eventually("counted", || account.unread() == Unread { chats: 2, messages: 3 }).await;
+
+    // Timestamps are whole milliseconds: the reading must not fall in that of a message.
+    sleep(Duration::from_millis(5)).await;
+    server.read_on_phone(&alice);
+    wait_for(&mut h.events, |e| {
+        matches!(e, Event::UnreadChanged { unread, .. } if *unread == Unread { chats: 1, messages: 1 }).then_some(())
+    })
+    .await;
+    assert_eq!((unread_in(&alice), unread_in(&bob)), (0, 1));
+
+    // What comes after the reading is unread again.
+    sleep(Duration::from_millis(5)).await;
+    server.deliver(vec![incoming(ALICE, "Alice")]);
+    eventually("the new message to count", || account.unread() == Unread { chats: 2, messages: 2 }).await;
+    assert_eq!(unread_in(&alice), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_was_read_on_the_phone_while_the_app_was_closed_is_not_unread_when_it_opens() {
+    let mut h = harness().await;
+    let (account, server) = add_online(&mut h, "Empresa").await;
+    let (alice, bob) = (Jid::new(ALICE), Jid::new(BOB));
+    // One message gets here before the app is closed.
+    server.deliver(vec![incoming(ALICE, "Alice")]);
+    eventually("counted", || account.unread() == Unread { chats: 1, messages: 1 }).await;
+    h.workspace.shutdown().await;
+    drop(account);
+
+    // While it is closed: more arrives, the phone reads Alice's chat, and then Bob writes again.
+    server.deliver(vec![incoming(ALICE, "Alice"), incoming(ALICE, "Alice"), incoming(BOB, "Bob")]);
+    sleep(Duration::from_millis(5)).await;
+    server.read_on_phone(&alice);
+    server.read_on_phone(&bob);
+    sleep(Duration::from_millis(5)).await;
+    server.deliver(vec![incoming(BOB, "Bob")]);
+
+    let again = open_in(h.dir.path(), &h.backend, fast()).await;
+    let mut events = again.subscribe();
+    let account = again.accounts().remove(0);
+    let mut alerts = Vec::new();
+    timeout(Duration::from_secs(5), async {
+        while account.archive().page(&bob, None, 10).unwrap().messages.len() < 2 {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the messages of the time away to be stored");
+    eventually("only what the phone did not read to be unread", || {
+        account.unread() == Unread { chats: 1, messages: 1 }
+    })
+    .await;
+    while let Ok(event) = events.try_recv() {
+        alerts.extend(first_notified_chat(&event));
+    }
+    assert_eq!(alerts, std::slice::from_ref(&bob), "no alert for what was read on the phone");
+    let unread_in = |chat: &Jid| account.archive().chat(chat).unwrap().unwrap().unread;
+    assert_eq!((unread_in(&alice), unread_in(&bob)), (0, 1));
+    assert_eq!(account.archive().page(&alice, None, 10).unwrap().messages.len(), 3, "read, but all here");
+
+    // And it stays so after another restart, with nothing new on the server.
+    again.shutdown().await;
+    drop(account);
+    let third = open_in(h.dir.path(), &h.backend, fast()).await;
+    let account = third.accounts().remove(0);
+    eventually("the account to reconnect", || account.link_state().is_online()).await;
+    assert_eq!(account.unread(), Unread { chats: 1, messages: 1 });
+    third.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn removing_an_account_unlinks_it_and_deletes_everything() {
     let mut h = harness().await;
     let (account, server) = add_online(&mut h, "Empresa").await;

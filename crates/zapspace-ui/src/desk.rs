@@ -182,7 +182,7 @@ impl Desk {
     #[cfg(target_os = "macos")]
     fn show_mac(&mut self, counts: &Counts) {
         use objc2::MainThreadMarker;
-        use objc2_app_kit::{NSApplication, NSMenu, NSMenuItem, NSStatusBar};
+        use objc2_app_kit::{NSApplication, NSCellImagePosition, NSImage, NSMenu, NSMenuItem, NSStatusBar};
         use objc2_foundation::NSString;
 
         // AppKit is only touched from the thread that owns the window.
@@ -193,9 +193,31 @@ impl Desk {
         NSApplication::sharedApplication(main).dockTile().setBadgeLabel(badge.as_deref());
 
         // A negative length is AppKit's "as wide as what it holds".
+        let fresh = self.item.is_none();
         let item = self.item.get_or_insert_with(|| NSStatusBar::systemStatusBar().statusItemWithLength(-1.0));
         if let Some(button) = item.button(main) {
-            button.setTitle(&NSString::from_str(&bar_title(counts.chats)));
+            // A picture in place of the name, which took the room of several items: the
+            // system's own speech balloon with three dots, drawn in the menu bar's colour.
+            let drawn = if fresh {
+                let picture = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                    &NSString::from_str(BAR_SYMBOL),
+                    Some(&NSString::from_str("ZapSpace")),
+                );
+                if let Some(picture) = &picture {
+                    picture.setTemplate(true);
+                    button.setImage(Some(picture));
+                }
+                picture.is_some()
+            } else {
+                button.image().is_some()
+            };
+            let title = bar_title(counts.chats, drawn);
+            button.setImagePosition(match (drawn, title.is_empty()) {
+                (false, _) => NSCellImagePosition::NoImage,
+                (true, true) => NSCellImagePosition::ImageOnly,
+                (true, false) => NSCellImagePosition::ImageLeading,
+            });
+            button.setTitle(&NSString::from_str(&title));
         }
         let menu = NSMenu::new(main);
         menu.setAutoenablesItems(false);
@@ -313,30 +335,48 @@ impl Notifier {
             let _ = std::fs::remove_dir_all(&folder);
             return None;
         }
-        // Started by the system, as an application: started as a plain child it is refused.
-        let started = Command::new("/usr/bin/open")
-            .args(["-n", "-g", "-a"])
-            .arg(&helper)
-            .arg("--stdin")
-            .arg(&to)
-            .arg("--stdout")
-            .arg(&from)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        if !started.is_ok_and(|status| status.success()) {
-            let _ = std::fs::remove_dir_all(&folder);
-            return None;
-        }
         let shared = Arc::new(NotifierShared::default());
         let orders = Arc::new(Mutex::new(Orders::default()));
-        // Each end opens when the helper opens its own: waited for away from the window.
-        let (heard, known, there) = (shared.clone(), orders.clone(), folder.clone());
+        // Everything that can wait is done away from the window: starting the helper, and
+        // opening each end of the pipes, which waits for the helper to open its own.
+        let (heard, known) = (shared.clone(), orders.clone());
         std::thread::spawn(move || {
-            if let Ok(said) = std::fs::File::open(&from) {
-                let _ = std::fs::remove_file(&from);
-                let _ = std::fs::remove_dir(&there);
+            // Started by the system, as an application: started as a plain child it is refused.
+            // The pipes go as plain arguments and the helper opens them itself. Handed to the
+            // system as the helper's input and output (`open --stdin`), it is the system that
+            // opens them, and on some versions of macOS it does so before anybody is at the
+            // other end: it then waits for ever, and with it every application the user
+            // tries to open, until the machine is restarted.
+            let started = Command::new("/usr/bin/open")
+                .args(["-n", "-g", "-a"])
+                .arg(&helper)
+                .arg("--args")
+                .arg("--pipes")
+                .arg(&to)
+                .arg(&from)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            // The helper opens what it says first, then what it hears: the same order here.
+            let said = started.is_ok_and(|status| status.success()).then(|| std::fs::File::open(&from).ok()).flatten();
+            let pipe = said.as_ref().and_then(|_| std::fs::OpenOptions::new().write(true).open(&to).ok());
+            let _ = std::fs::remove_dir_all(&folder);
+            {
+                let mut orders = lock(&known);
+                match pipe {
+                    Some(mut pipe) => {
+                        let held = std::mem::take(&mut orders.held);
+                        if held.iter().all(|line| pipe.write_all(line.as_bytes()).is_ok()) && pipe.flush().is_ok() {
+                            orders.pipe = Some(pipe);
+                        } else {
+                            orders.gone = true;
+                        }
+                    }
+                    None => orders.gone = true,
+                }
+            }
+            if let Some(said) = said {
                 for line in BufReader::new(said).lines() {
                     let Ok(line) = line else {
                         break;
@@ -344,27 +384,9 @@ impl Notifier {
                     hear(&heard, &line);
                 }
             }
-            // It went away: banners go the other way from now on.
+            // It could not be started, or went away: banners go the other way from now on.
             lock(&heard.state).unavailable = true;
             lock(&known).gone = true;
-        });
-        let (known, there) = (orders.clone(), folder);
-        std::thread::spawn(move || {
-            let pipe = std::fs::OpenOptions::new().write(true).open(&to);
-            let _ = std::fs::remove_file(&to);
-            let _ = std::fs::remove_dir(&there);
-            let mut orders = lock(&known);
-            match pipe {
-                Ok(mut pipe) => {
-                    let held = std::mem::take(&mut orders.held);
-                    if held.iter().all(|line| pipe.write_all(line.as_bytes()).is_ok()) && pipe.flush().is_ok() {
-                        orders.pipe = Some(pipe);
-                    } else {
-                        orders.gone = true;
-                    }
-                }
-                Err(_) => orders.gone = true,
-            }
         });
         Some(Self { way: Way::Pipe(orders), shared })
     }
@@ -489,12 +511,19 @@ fn banner_line(token: u64, alert: &Alert) -> String {
     )
 }
 
-/// What the menu bar says: the name, and how many chats wait.
+/// The picture of ZapSpace in the menu bar, by its name among the system's symbols.
+#[cfg(target_os = "macos")]
+const BAR_SYMBOL: &str = "ellipsis.bubble.fill";
+
+/// What the menu bar says beside the picture: how many chats wait, and nothing when none
+/// does. Without the picture (`drawn` is false) the name stands for it.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "a tray icon would say the same"))]
-fn bar_title(chats: u32) -> String {
-    match chats {
-        0 => "ZapSpace".to_owned(),
-        count => format!("ZapSpace {}", crate::format::badge_text(count)),
+fn bar_title(chats: u32, drawn: bool) -> String {
+    match (chats, drawn) {
+        (0, true) => String::new(),
+        (0, false) => "ZapSpace".to_owned(),
+        (count, true) => crate::format::badge_text(count),
+        (count, false) => format!("ZapSpace {}", crate::format::badge_text(count)),
     }
 }
 
@@ -868,8 +897,11 @@ mod tests {
 
     #[test]
     fn the_menu_bar_tells_how_much_waits_and_where() {
-        assert_eq!(bar_title(0), "ZapSpace");
-        assert_eq!(bar_title(4), "ZapSpace 4");
+        assert_eq!(bar_title(0, true), "");
+        assert_eq!(bar_title(4, true), "4");
+        // Without the picture, the name is what says whose number it is.
+        assert_eq!(bar_title(0, false), "ZapSpace");
+        assert_eq!(bar_title(4, false), "ZapSpace 4");
         assert_eq!(menu_lines(&Counts::default()), vec!["Nenhuma conversa não lida"]);
         let counts = Counts { chats: 4, accounts: vec![("Empresa".into(), 1), ("Pessoal".into(), 3)] };
         assert_eq!(menu_lines(&counts), vec!["Empresa: 1 conversa não lida", "Pessoal: 3 conversas não lidas"]);

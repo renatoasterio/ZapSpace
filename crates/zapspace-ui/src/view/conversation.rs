@@ -20,6 +20,7 @@ use zapspace_model::{
 
 use super::icons::{self, Icon};
 use super::media::{self, Movers, Previews, Thumbs};
+use super::menu;
 use super::paint;
 use crate::fonts;
 use crate::format;
@@ -120,9 +121,6 @@ const SWIPE_ANSWERS: f32 = 48.0;
 const SWIPE_STILL: f64 = 0.25;
 /// The round mark at the left of a line, which picks its message.
 const PICK_MARK: f32 = 7.5;
-/// What a message's menu is made of.
-const MENU_WIDTH: f32 = 264.0;
-const MENU_ROW: f32 = 34.0;
 const EMOJI_CELL: f32 = 34.0;
 
 /// The people an "@" word being written may be about.
@@ -1120,12 +1118,11 @@ fn composer(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, 
                 .on_hover_text("Anexar fotos, vídeos, áudios e arquivos")
                 .on_hover_cursor(if picking { egui::CursorIcon::Default } else { egui::CursorIcon::PointingHand });
             if !picking {
-                egui::Popup::menu(&response).show(|ui| {
-                    ui.set_min_width(190.0);
-                    if ui.button("Fotos, vídeos e arquivos…").clicked() {
+                menu::dropdown(&response, palette, menu::NARROW, |ui| {
+                    if menu::item(ui, palette, Icon::Photo, "Fotos, vídeos e arquivos…") {
                         action = Some(Action::Attach);
                     }
-                    if ui.button("Contato…").clicked() {
+                    if menu::item(ui, palette, Icon::Person, "Contato…") {
                         action = Some(Action::ShareContact);
                     }
                 });
@@ -2342,8 +2339,6 @@ fn draw_rows(
             WidgetInfo::labeled(Role::Label, true, format!("{who_wrote}, {}: {text}{status}", row.time))
         });
         let mut menu = |ui: &mut Ui| {
-            ui.set_width(MENU_WIDTH);
-            ui.spacing_mut().item_spacing = vec2(0.0, 1.0);
             let plain = !matches!(message.kind, MessageKind::Revoked | MessageKind::System);
             // Anything that reached the server can be answered with an emoji.
             if there && plain {
@@ -2361,82 +2356,80 @@ fn draw_rows(
                 }
                 // One given from the phone with another emoji can still be taken back.
                 if mine.is_some_and(|mine| !QUICK_REACTIONS.contains(&mine))
-                    && menu_item(ui, palette, Icon::Close, "Tirar a reação", false)
+                    && menu::item(ui, palette, Icon::Close, "Tirar a reação")
                 {
                     acts.push(RowAct::React(message.id.clone(), None));
                     ui.close();
                 }
-                menu_rule(ui, palette);
+                menu::rule(ui, palette);
             }
             if there && plain {
-                if menu_item(ui, palette, Icon::Undo, "Responder", false) {
+                if menu::item(ui, palette, Icon::Undo, "Responder") {
                     acts.push(RowAct::Reply(message.id.clone()));
                     ui.close();
                 }
                 // What reached the server can be sent on to other chats.
-                if menu_item(ui, palette, Icon::Redo, "Encaminhar…", false) {
+                if menu::item(ui, palette, Icon::Redo, "Encaminhar…") {
                     acts.push(RowAct::Ask(Asked::Forward(vec![message.clone()])));
                     ui.close();
                 }
             }
             if let Some(text) = &body_text
-                && menu_item(ui, palette, Icon::Copy, "Copiar texto", false)
+                && menu::item(ui, palette, Icon::Copy, "Copiar texto")
             {
                 ui.ctx().copy_text(text.clone());
                 ui.close();
             }
             if message.kind == MessageKind::Contact
                 && let Some((_, Some(phone))) = message.text.as_deref().map(zapspace_model::card_parts)
-                && menu_item(ui, palette, Icon::Send, "Conversar com o contato", false)
+                && menu::item(ui, palette, Icon::Send, "Conversar com o contato")
             {
                 acts.push(RowAct::ChatWith(phone.to_owned()));
                 ui.close();
             }
-            if there && plain && menu_item(ui, palette, Icon::Check, "Selecionar", false) {
+            if there && plain && menu::item(ui, palette, Icon::Check, "Selecionar") {
                 acts.push(RowAct::Pick(message.id.clone()));
                 ui.close();
             }
             if let Some((want, part)) = by_default {
-                menu_rule(ui, palette);
+                menu::rule(ui, palette);
                 let icon = match message.kind {
                     MessageKind::Image | MessageKind::Sticker => Icon::Photo,
                     MessageKind::Document => Icon::File,
                     _ => Icon::Play,
                 };
-                if menu_item(ui, palette, icon, want.verb(), false) {
+                if menu::item(ui, palette, icon, want.verb()) {
                     acts.push(RowAct::Open(Box::new(message.clone()), part, want));
                     ui.close();
                 }
-                if part == MediaPart::StickerSound && menu_item(ui, palette, Icon::Photo, "Ver a figurinha", false) {
+                if part == MediaPart::StickerSound && menu::item(ui, palette, Icon::Photo, "Ver a figurinha") {
                     acts.push(RowAct::Open(Box::new(message.clone()), MediaPart::Main, Want::View));
                     ui.close();
                 }
-                if message.kind == MessageKind::Sticker
-                    && menu_item(ui, palette, Icon::Sticker, Want::Keep.verb(), false)
-                {
+                if message.kind == MessageKind::Sticker && menu::item(ui, palette, Icon::Sticker, Want::Keep.verb()) {
                     acts.push(RowAct::Open(Box::new(message.clone()), MediaPart::Main, Want::Keep));
                     ui.close();
                 }
-                if menu_item(ui, palette, Icon::ChevronDown, "Salvar em Downloads", false) {
+                if menu::item(ui, palette, Icon::ChevronDown, "Salvar em Downloads") {
                     acts.push(RowAct::Open(Box::new(message.clone()), MediaPart::Main, Want::Save));
                     ui.close();
                 }
             }
             if message.from_me && message.status == DeliveryStatus::Pending {
-                menu_rule(ui, palette);
-                if menu_item(ui, palette, Icon::Close, "Cancelar o envio", false) {
+                menu::rule(ui, palette);
+                if menu::item(ui, palette, Icon::Close, "Cancelar o envio") {
                     acts.push(RowAct::Cancel(message.id.clone()));
                     ui.close();
                 }
             }
             if message.from_me && message.status == DeliveryStatus::Failed {
-                menu_rule(ui, palette);
-                menu_note(ui, palette, "Não foi possível enviar esta mensagem.");
-                if menu_item(ui, palette, Icon::Rotate, "Tentar de novo", false) {
+                menu::rule(ui, palette);
+                menu::note(ui, palette, "Não foi possível enviar esta mensagem.");
+                if menu::item(ui, palette, Icon::Rotate, "Tentar de novo") {
                     acts.push(RowAct::Retry(message.id.clone()));
                     ui.close();
                 }
-                if menu_item(ui, palette, Icon::Trash, "Descartar", true) {
+                if menu::danger(ui, palette, Icon::Trash, "Descartar") {
                     acts.push(RowAct::Discard(message.id.clone()));
                     ui.close();
                 }
@@ -2444,30 +2437,30 @@ fn draw_rows(
             // What went out can still be changed for a while: WhatsApp's own limits, kept a little short.
             let age = now.as_millis().saturating_sub(message.timestamp.as_millis());
             if crate::state::can_revoke(message, now) {
-                menu_rule(ui, palette);
+                menu::rule(ui, palette);
                 if let (MessageKind::Text, Some(text), true) = (message.kind, &body_text, age < CAN_EDIT_MS)
-                    && menu_item(ui, palette, Icon::Pencil, "Editar", false)
+                    && menu::item(ui, palette, Icon::Pencil, "Editar")
                 {
                     acts.push(RowAct::Edit(message.id.clone(), text.clone()));
                     ui.close();
                 }
                 // It cannot be undone: the user is asked before anything is sent.
-                if menu_item(ui, palette, Icon::Trash, "Apagar para todos…", true) {
+                if menu::danger(ui, palette, Icon::Trash, "Apagar para todos…") {
                     acts.push(RowAct::Revoke(message.id.clone()));
                     ui.close();
                 }
             }
             if message.from_me && there && plain {
-                menu_rule(ui, palette);
-                if menu_item(ui, palette, Icon::Check, "Dados da mensagem", false) {
+                menu::rule(ui, palette);
+                if menu::item(ui, palette, Icon::Check, "Dados da mensagem") {
                     acts.push(RowAct::Reached(message.id.clone()));
                     ui.close();
                 }
             }
-            menu_rule(ui, palette);
-            menu_note(ui, palette, &thread.clock().full(message.timestamp));
+            menu::rule(ui, palette);
+            menu::note(ui, palette, &thread.clock().full(message.timestamp));
         };
-        response.context_menu(&mut menu);
+        menu::context(&response, palette, menu::WIDE, &mut menu);
         // Kept until the menu, which says what it does through the same list, is done with.
         let mut later = Vec::new();
         // Twice on the bubble, beside its words: answer it.
@@ -2503,7 +2496,7 @@ fn draw_rows(
             {
                 ui.ctx().open_url(egui::OpenUrl::new_tab(&link.url));
             }
-            text.context_menu(&mut menu);
+            menu::context(&text, palette, menu::WIDE, &mut menu);
             egui::text_selection::LabelSelectionState::label_text_selection(
                 ui,
                 &text,
@@ -2521,7 +2514,7 @@ fn draw_rows(
             pulled |= button.dragged();
             let_go |= button.drag_stopped();
             button.widget_info(|| WidgetInfo::labeled(Role::Button, true, want.verb()));
-            button.context_menu(&mut menu);
+            menu::context(&button, palette, menu::WIDE, &mut menu);
             if button.clicked() {
                 // A click in the bars of a sound takes it there; anywhere else plays or stops it.
                 let at = button.interact_pointer_pos();
@@ -2611,7 +2604,7 @@ enum Reacted {
 fn emoji_row(ui: &mut Ui, palette: &Palette, account: Color32, mine: Option<&str>) -> Option<Reacted> {
     let mut reacted = None;
     let cells = QUICK_REACTIONS.len() + 1;
-    let (row, _) = ui.allocate_exact_size(vec2(MENU_WIDTH, EMOJI_CELL + 8.0), Sense::hover());
+    let (row, _) = ui.allocate_exact_size(vec2(menu::WIDE, EMOJI_CELL + 8.0), Sense::hover());
     let step = row.width() / cells as f32;
     for (index, emoji) in QUICK_REACTIONS.into_iter().enumerate() {
         let center = pos2(row.left() + step * (index as f32 + 0.5), row.center().y);
@@ -2647,39 +2640,6 @@ fn emoji_row(ui: &mut Ui, palette: &Palette, account: Color32, mine: Option<&str
         reacted = Some(Reacted::More);
     }
     reacted
-}
-
-/// One thing a message's menu does: an icon and what it says, lit under the pointer.
-fn menu_item(ui: &mut Ui, palette: &Palette, icon: Icon, label: &str, destroys: bool) -> bool {
-    let (rect, response) = ui.allocate_exact_size(vec2(MENU_WIDTH, MENU_ROW), Sense::click());
-    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
-    let ink = if destroys { palette.alert } else { palette.text };
-    if response.hovered() {
-        let fill = if destroys { palette.alert.gamma_multiply(0.16) } else { palette.hover };
-        ui.painter().rect_filled(rect, 8.0, fill);
-    }
-    let icon_ink = if destroys { palette.alert } else { mix(palette.weak, palette.text, 0.35) };
-    icons::draw(ui.painter(), pos2(rect.left() + 20.0, rect.center().y), 17.0, icon, icon_ink);
-    ui.painter().text(pos2(rect.left() + 42.0, rect.center().y), Align2::LEFT_CENTER, label, fonts::regular(14.0), ink);
-    response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
-}
-
-/// A thin line between the parts of a message's menu.
-fn menu_rule(ui: &mut Ui, palette: &Palette) {
-    let (rect, _) = ui.allocate_exact_size(vec2(MENU_WIDTH, 9.0), Sense::hover());
-    ui.painter().hline(rect.x_range().shrink(6.0), rect.center().y, Stroke::new(1.0, palette.line));
-}
-
-/// Words of a message's menu that do nothing: when it was sent, why it did not go.
-fn menu_note(ui: &mut Ui, palette: &Palette, text: &str) {
-    let (rect, _) = ui.allocate_exact_size(vec2(MENU_WIDTH, 24.0), Sense::hover());
-    ui.painter().text(
-        pos2(rect.left() + 12.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        text,
-        fonts::regular(12.0),
-        palette.weak,
-    );
 }
 
 /// The emojis a message was answered with, in a pill that hangs from the bubble's lower edge.
@@ -2738,5 +2698,54 @@ fn paint_bubble(painter: &Painter, rect: Rect, fill: Color32, from_me: bool, tai
         let (edge, out) = if from_me { (rect.right(), TAIL) } else { (rect.left(), -TAIL) };
         let points = vec![pos2(edge + out, rect.top()), pos2(edge, rect.top()), pos2(edge, rect.top() + 9.0)];
         painter.add(Shape::convex_polygon(points, fill, egui::Stroke::NONE));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use eframe::egui::text::{CCursor, CCursorRange};
+    use eframe::egui::text_edit::TextEditState;
+    use eframe::egui::{Context, Event, Id, ImeEvent, RawInput, TextEdit};
+
+    /// A frame of a message field like the composer's, with these events from the system.
+    fn frame(ctx: &Context, draft: &mut String, events: Vec<Event>, focus: bool, cursor: Option<usize>) {
+        let id = Id::unique("composer_text_under_test");
+        let input = RawInput { events, focused: true, ..Default::default() };
+        let mut output = ctx.run_ui(input, |ui| {
+            if let Some(index) = cursor {
+                let mut state = TextEditState::load(ui.ctx(), id).unwrap_or_default();
+                state.cursor.set_char_range(Some(CCursorRange::one(CCursor::new(index))));
+                state.store(ui.ctx(), id);
+            }
+            if focus {
+                ui.memory_mut(|memory| memory.request_focus(id));
+            }
+            ui.add(TextEdit::multiline(draft).id(id).desired_rows(1));
+        });
+        // Nothing is drawn here: the font atlas this frame asked for has nowhere to go.
+        output.textures_delta.clear();
+    }
+
+    /// The emoji panel of macOS hands its text over as a commit of the input method, with no
+    /// key and no composition before it.
+    #[test]
+    fn an_emoji_picked_in_the_system_panel_goes_in_at_the_cursor() {
+        let ctx = Context::default();
+        let mut draft = "oi fim".to_owned();
+        frame(&ctx, &mut draft, Vec::new(), true, Some(2));
+        frame(&ctx, &mut draft, vec![Event::Ime(ImeEvent::Commit("😀".to_owned()))], false, None);
+        assert_eq!(draft, "oi😀 fim");
+        // The cursor is left after it: the next one follows.
+        frame(&ctx, &mut draft, vec![Event::Ime(ImeEvent::Commit("👍🏽".to_owned()))], false, None);
+        assert_eq!(draft, "oi😀👍🏽 fim");
+    }
+
+    #[test]
+    fn a_field_that_is_not_being_written_in_takes_no_emoji() {
+        let ctx = Context::default();
+        let mut draft = "oi".to_owned();
+        frame(&ctx, &mut draft, Vec::new(), false, None);
+        frame(&ctx, &mut draft, vec![Event::Ime(ImeEvent::Commit("😀".to_owned()))], false, None);
+        assert_eq!(draft, "oi");
     }
 }

@@ -6756,8 +6756,6 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 [[package]]
 name = "winit"
 version = "0.30.13"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a6755fa58a9f8350bd1e472d4c3fcc25f824ec358933bba33306d0b63df5978d"
 dependencies = [
  "ahash",
  "android-activity",
@@ -6982,7 +6980,7 @@ dependencies = [
 
 [[package]]
 name = "zapspace-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "qrcode",
  "tempfile",
@@ -6997,7 +6995,7 @@ dependencies = [
 
 [[package]]
 name = "zapspace-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-channel",
  "dbus-secret-service-keyring-store",
@@ -7021,7 +7019,7 @@ dependencies = [
 
 [[package]]
 name = "zapspace-editor"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ab_glyph",
  "image",
@@ -7031,7 +7029,7 @@ dependencies = [
 
 [[package]]
 name = "zapspace-media"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "fastrand",
  "image",
@@ -7044,7 +7042,7 @@ dependencies = [
 
 [[package]]
 name = "zapspace-model"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "uuid",
@@ -7053,7 +7051,7 @@ dependencies = [
 
 [[package]]
 name = "zapspace-store"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libsqlite3-sys",
  "rusqlite",
@@ -7065,7 +7063,7 @@ dependencies = [
 
 [[package]]
 name = "zapspace-ui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-channel",
  "cpal",
@@ -7092,7 +7090,7 @@ dependencies = [
 
 [[package]]
 name = "zapspace-wa"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-channel",
  "diesel",
@@ -7108,7 +7106,7 @@ dependencies = [
 
 [[package]]
 name = "zapspace-webcam"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "image",
  "linuxvideo",

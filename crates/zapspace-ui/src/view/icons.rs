@@ -85,6 +85,12 @@ pub enum Icon {
     Check,
     /// A circle with an "i": what is known of something.
     Info,
+    /// Two upright bars: hold what is running.
+    Pause,
+    /// A wheel with teeth: the settings.
+    Gear,
+    /// A head over its shoulders: a person, a contact.
+    Person,
 }
 
 /// Draws `icon` centred on `center`, `size` points tall.
@@ -269,6 +275,25 @@ pub fn draw(painter: &Painter, center: Pos2, size: f32, icon: Icon, color: Color
             painter.circle_stroke(at(0.0, 0.0), size * 0.38, stroke);
             line(&[(0.0, -0.18), (0.0, 0.05)]);
             line(&[(0.0, 0.17), (0.0, 0.18)]);
+        }
+        Icon::Pause => {
+            for x in [-0.14, 0.14] {
+                filled(&[(x - 0.075, -0.28), (x + 0.075, -0.28), (x + 0.075, 0.28), (x - 0.075, 0.28)]);
+            }
+        }
+        Icon::Gear => {
+            painter.circle_stroke(at(0.0, 0.0), size * 0.27, stroke);
+            painter.circle_stroke(at(0.0, 0.0), size * 0.09, stroke);
+            for tooth in 0..8 {
+                let (sin, cos) = (tooth as f32 * PI / 4.0).sin_cos();
+                line(&[(0.29 * cos, 0.29 * sin), (0.41 * cos, 0.41 * sin)]);
+            }
+        }
+        Icon::Person => {
+            painter.circle_stroke(at(0.0, -0.17), size * 0.17, stroke);
+            let mut shoulders = vec![(-0.34, 0.38)];
+            shoulders.extend(arc((0.0, 0.38), 0.34, -PI, 0.0));
+            line(&shoulders);
         }
         Icon::Info => {
             painter.circle_stroke(at(0.0, 0.0), size * 0.38, stroke);

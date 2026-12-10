@@ -23,3 +23,6 @@ echo "pronto: target/$profile/zapspace-camera"
 # The banners, posted under ZapSpace's own name once it is a bundle.
 xcrun swiftc "${flags[@]}" crates/zapspace-ui/helper/notify.swift -o "target/$profile/zapspace-notify"
 echo "pronto: target/$profile/zapspace-notify"
+# What turns a movie into the MP4 that is sent, as good as the size allows.
+xcrun swiftc "${flags[@]}" crates/zapspace-ui/helper/video.swift -o "target/$profile/zapspace-video"
+echo "pronto: target/$profile/zapspace-video"

@@ -1,9 +1,15 @@
 //! Videos: always converted, so that what leaves is an MP4 every WhatsApp can
 //! play, small enough to send, and without the place it was filmed.
 //!
-//! The conversion is the system's own (`avconvert`, which uses the hardware
-//! encoder), so it is fast and the program carries no codec. Whatever the source
-//! (an iPhone's HEVC `.mov`, a screen recording) the result is H.264 and AAC.
+//! The conversion is the system's own (the hardware encoder), so it is fast and
+//! the program carries no codec. Whatever the source (an iPhone's HEVC `.mov`, a
+//! screen recording) the result is H.264 and AAC.
+//!
+//! It is done by a small helper (`zapspace-video`, beside the window's binary),
+//! which works out how many bits the movie may have from its length and gives it
+//! the largest picture those bits draw well. Where the helper is not there (a
+//! build without it), `avconvert` does it with its ready-made qualities: each is
+//! one fixed size and number of bits, so a long movie comes out small and blurred.
 
 use std::fs;
 use std::path::Path;
@@ -23,7 +29,22 @@ use crate::tools::Cancel;
 /// The biggest video sent as a video. Bigger ones can still go as a document.
 pub const MAX_BYTES: u64 = 16 * 1024 * 1024;
 
-/// From the best picture to the smallest: the first that fits the limit wins.
+/// Where the helper that converts is: beside this binary, unless `ZAPSPACE_VIDEO_HELPER`
+/// says otherwise.
+#[cfg(target_os = "macos")]
+fn helper() -> Option<std::path::PathBuf> {
+    if let Some(path) = std::env::var_os("ZAPSPACE_VIDEO_HELPER") {
+        let path = std::path::PathBuf::from(path);
+        return path.is_file().then_some(path);
+    }
+    let beside = std::env::current_exe().ok()?;
+    let folder = beside.parent()?;
+    // A test's binary is one folder further in (`target/debug/deps`).
+    let folders = [Some(folder), if cfg!(test) { folder.parent() } else { None }];
+    folders.into_iter().flatten().map(|folder| folder.join("zapspace-video")).find(|path| path.is_file())
+}
+
+/// Without the helper. From the best picture to the smallest: the first that fits the limit wins.
 #[cfg(target_os = "macos")]
 const PRESETS: [&str; 3] = ["Preset1280x720", "Preset960x540", "Preset640x480"];
 
@@ -160,33 +181,12 @@ fn convert_span(
     }
 
     let fresh = Fresh::name(outbox, ".mp4")?;
-    let mut size = 0;
     let stretch =
         span.map(|(start, length)| (format!("{:.3}", start.as_secs_f64()), format!("{:.3}", length.as_secs_f64())));
-    for (attempt, preset) in PRESETS.iter().enumerate() {
-        let mut args: Vec<&std::ffi::OsStr> = vec![
-            "--preset".as_ref(),
-            preset.as_ref(),
-            "--source".as_ref(),
-            source.as_os_str(),
-            "--output".as_ref(),
-            fresh.path().as_os_str(),
-            "--replace".as_ref(),
-        ];
-        if let Some((start, length)) = &stretch {
-            let extra: [&std::ffi::OsStr; 4] =
-                ["--start".as_ref(), start.as_ref(), "--duration".as_ref(), length.as_ref()];
-            args.extend(extra);
-        }
-        tools::run("avconvert", &args, CONVERSION_LIMIT, cancel)?;
-        size = fs::metadata(fresh.path())?.len();
-        if size <= MAX_BYTES {
-            break;
-        }
-        if attempt + 1 == PRESETS.len() {
-            return Err(MediaError::TooBig { size, limit: MAX_BYTES });
-        }
-    }
+    let size = match helper() {
+        Some(helper) => fitted(&helper, source, fresh.path(), stretch.as_ref(), meta.len(), cancel)?,
+        None => by_presets(source, fresh.path(), stretch.as_ref(), cancel)?,
+    };
     outbox::make_private(fresh.path())?;
 
     let facts = mp4::probe(fresh.path())?;
@@ -201,6 +201,80 @@ fn convert_span(
         ..MediaInfo::default()
     };
     Ok(OutgoingMedia { kind: MessageKind::Video, caption: None, info, path: fresh.keep() })
+}
+
+/// Converted by the helper, to the best picture that fits [`MAX_BYTES`]. The size of what was made.
+#[cfg(target_os = "macos")]
+fn fitted(
+    helper: &Path,
+    source: &Path,
+    made: &Path,
+    stretch: Option<&(String, String)>,
+    source_size: u64,
+    cancel: &Cancel,
+) -> Result<u64, MediaError> {
+    let most = MAX_BYTES.to_string();
+    let mut args: Vec<&std::ffi::OsStr> = vec![
+        "--source".as_ref(),
+        source.as_os_str(),
+        "--output".as_ref(),
+        made.as_os_str(),
+        "--bytes".as_ref(),
+        most.as_ref(),
+    ];
+    if let Some((start, length)) = stretch {
+        let extra: [&std::ffi::OsStr; 4] = ["--start".as_ref(), start.as_ref(), "--duration".as_ref(), length.as_ref()];
+        args.extend(extra);
+    }
+    match tools::run_at(helper, "zapspace-video", &args, CONVERSION_LIMIT, cancel) {
+        Ok(()) => {}
+        // So long that no picture worth sending fits.
+        Err(MediaError::Tool { detail, .. }) if detail.contains("too long to fit") => {
+            return Err(MediaError::TooBig { size: source_size, limit: MAX_BYTES });
+        }
+        Err(failure) => return Err(failure),
+    }
+    let size = fs::metadata(made)?.len();
+    if size > MAX_BYTES {
+        return Err(MediaError::TooBig { size, limit: MAX_BYTES });
+    }
+    Ok(size)
+}
+
+/// Converted by `avconvert`, at the first of its qualities that fits. The size of what was made.
+#[cfg(target_os = "macos")]
+fn by_presets(
+    source: &Path,
+    made: &Path,
+    stretch: Option<&(String, String)>,
+    cancel: &Cancel,
+) -> Result<u64, MediaError> {
+    let mut size = 0;
+    for (attempt, preset) in PRESETS.iter().enumerate() {
+        let mut args: Vec<&std::ffi::OsStr> = vec![
+            "--preset".as_ref(),
+            preset.as_ref(),
+            "--source".as_ref(),
+            source.as_os_str(),
+            "--output".as_ref(),
+            made.as_os_str(),
+            "--replace".as_ref(),
+        ];
+        if let Some((start, length)) = stretch {
+            let extra: [&std::ffi::OsStr; 4] =
+                ["--start".as_ref(), start.as_ref(), "--duration".as_ref(), length.as_ref()];
+            args.extend(extra);
+        }
+        tools::run("avconvert", &args, CONVERSION_LIMIT, cancel)?;
+        size = fs::metadata(made)?.len();
+        if size <= MAX_BYTES {
+            break;
+        }
+        if attempt + 1 == PRESETS.len() {
+            return Err(MediaError::TooBig { size, limit: MAX_BYTES });
+        }
+    }
+    Ok(size)
 }
 
 #[cfg(all(test, not(target_os = "macos")))]
@@ -249,6 +323,37 @@ mod tests {
         assert!(thumb.len() < 20_000, "{} bytes", thumb.len());
         // Nothing but the video is left in the outbox: the scratch folder is gone.
         assert_eq!(fs::read_dir(outbox.path()).unwrap().count(), 1);
+    }
+
+    /// The same movie both ways: with the helper (when it was built) and without it.
+    #[test]
+    fn the_helper_and_the_ready_made_qualities_both_make_the_video() {
+        let outbox = tempfile::tempdir().unwrap();
+        let old = outbox.path().join("old.mp4");
+        let size = by_presets(&fixture("tiny.mp4"), &old, None, &Cancel::new()).unwrap();
+        assert_eq!(size, fs::metadata(&old).unwrap().len());
+        let Some(helper) = helper() else {
+            eprintln!("zapspace-video was not built (scripts/build-film-helper.sh): only avconvert was tested");
+            return;
+        };
+        let new = outbox.path().join("new.mp4");
+        let source = fs::metadata(fixture("tiny.mp4")).unwrap().len();
+        let size = fitted(&helper, &fixture("tiny.mp4"), &new, None, source, &Cancel::new()).unwrap();
+        assert_eq!(size, fs::metadata(&new).unwrap().len());
+        let facts = mp4::probe(&new).unwrap();
+        assert_eq!((facts.width, facts.height), (160, 120));
+        assert!((1900..=2100).contains(&facts.duration_ms), "{}", facts.duration_ms);
+        assert!(mp4::is_h264(&new));
+        // A stretch of it, and what is not a movie.
+        let cut = outbox.path().join("cut.mp4");
+        let stretch = ("0.700".to_owned(), "0.700".to_owned());
+        fitted(&helper, &fixture("tiny.mp4"), &cut, Some(&stretch), source, &Cancel::new()).unwrap();
+        assert!((600..=800).contains(&mp4::probe(&cut).unwrap().duration_ms));
+        let fake = outbox.path().join("falso.mp4");
+        fs::write(&fake, b"not a video").unwrap();
+        let failed = fitted(&helper, &fake, &outbox.path().join("no.mp4"), None, 11, &Cancel::new());
+        assert!(matches!(failed, Err(MediaError::Tool { tool: "zapspace-video", .. })), "{failed:?}");
+        assert!(!outbox.path().join("no.mp4").exists());
     }
 
     #[test]
