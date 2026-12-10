@@ -29,6 +29,12 @@ jiff.workspace = true
 cpal.workspace = true
 async-channel.workspace = true
 sonora.workspace = true
+# Looking for a newer version and downloading it (update.rs, updater.rs). All three are
+# already built for the protocol library, at these versions and with these features:
+# nothing new is compiled.
+serde_json.workspace = true
+ureq = { version = "3.3", default-features = false, features = ["rustls"] }
+sha2 = "0.11"
 
 # The Dock count and the menu bar item. The same AppKit bindings eframe already builds;
 # only safe functions of them are called.

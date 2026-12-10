@@ -185,6 +185,20 @@ Na primeira vez o macOS cria o item **"ZapSpace"** no Chaveiro e pode pedir perm
 | Windows | `%APPDATA%\ZapSpace` | `%LOCALAPPDATA%\ZapSpace\Logs\zapspace.log` |
 | Linux | `~/.local/share/zapspace` | `~/.local/state/zapspace/zapspace.log` |
 
+## Atualizações
+
+O ZapSpace confere sozinho se saiu uma versão nova: pouco depois de abrir e uma vez por dia, na página de Releases do projeto. Quando há, uma faixa no alto da janela diz qual é a versão e pergunta. **Nada é baixado antes de você clicar em Atualizar.** **Agora não** tira o aviso e não volta a perguntar por aquela versão; **Novidades** abre as notas no navegador. Para conferir na hora: **Contas** > **Procurar atualização**.
+
+O arquivo baixado é conferido com o tamanho e o SHA-256 que o GitHub informa para a versão antes de qualquer coisa ser instalada. Depois, cada sistema faz o que dá para fazer sem pedir senha:
+
+| Sistema | O que o Atualizar faz |
+| --- | --- |
+| macOS | Baixa o `.dmg`, troca o `ZapSpace.app` onde ele está e abre o ZapSpace de novo. Se o aplicativo estiver numa pasta em que não dá para gravar, o `.dmg` é aberto para você arrastar. |
+| Windows | Baixa o instalador, fecha o ZapSpace, instala (sem administrador, com a barra de progresso do instalador) e abre de novo. |
+| Linux | Baixa o `.deb` para a pasta Downloads e o abre com o instalador do sistema, que pede a sua senha. A faixa também mostra o comando `sudo apt install` para o terminal. |
+
+As contas e as conversas não são tocadas. No macOS, como o aplicativo ainda não é assinado com um certificado da Apple, o sistema pode pedir de novo as permissões de microfone, câmera e Chaveiro depois de atualizar.
+
 ## Atalhos
 
 No Windows e no Linux, use **Ctrl** onde a tabela diz **⌘**.

@@ -19,6 +19,7 @@ mod rail;
 mod share;
 mod status;
 mod stickers;
+mod update;
 mod viewer;
 
 use std::path::PathBuf;
@@ -37,6 +38,7 @@ use crate::fonts;
 use crate::picker;
 use crate::state::{Model, Msg, Scope, Show};
 use crate::theme::{Palette, account_color, mix, on_color};
+use crate::updater::Updater;
 
 /// How long the caret goes on blinking after the last thing the user did, in seconds.
 const CARET_BLINKS_FOR: f64 = 5.0;
@@ -97,6 +99,10 @@ pub struct ZapApp {
     desk: Desk,
     /// Looks at files and makes them ready, off the window's thread.
     worker: Worker,
+    /// Looks for a newer version, and installs it when the user says so.
+    updates: Updater,
+    /// The window was told to close for the new version to take its place.
+    leaving: bool,
     /// Files are being dragged over the window.
     drop_hover: bool,
     title: String,
@@ -106,7 +112,7 @@ pub struct ZapApp {
 }
 
 impl ZapApp {
-    pub fn new(mut model: Model, inbox: Receiver<Msg>, control: Control, options: Options) -> Self {
+    pub fn new(mut model: Model, inbox: Receiver<Msg>, control: Control, updates: Updater, options: Options) -> Self {
         let dialogs = dialogs::Dialogs::default();
         model.show = options.show;
         if let Some(text) = &options.search {
@@ -149,6 +155,8 @@ impl ZapApp {
             forward: forward::State::default(),
             share: share::State::default(),
             worker,
+            updates,
+            leaving: false,
             drop_hover: false,
             title: String::new(),
             last_input: 0.0,
@@ -379,6 +387,8 @@ impl eframe::App for ZapApp {
         }
         // A banner was clicked: the window comes to the front, on the chat it was about.
         self.desk.attach(ctx);
+        self.updates.attach(ctx);
+        self.leave_for_update(ctx);
         if let Some(target) = self.desk.take_clicked() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
@@ -421,6 +431,7 @@ impl eframe::App for ZapApp {
         // 2. The areas, from the left edge in: the rail, the list, the conversation.
         let palette = Palette::of_ui(ui);
         self.notice(ui, &palette);
+        self.update_band(ui, &palette);
         self.calls(ui, &palette);
         let has_accounts = !self.model.tabs.is_empty();
         if has_accounts {
@@ -518,6 +529,9 @@ impl eframe::App for ZapApp {
         }
 
         self.dialogs.show(&ctx, &self.control, &mut self.model);
+        if self.dialogs.take_update_ask() {
+            self.updates.look_now();
+        }
         match attach::show(&ctx, &mut self.model, &mut self.sheet) {
             attach::Outcome::Send => {
                 self.model.send_sheet(self.editor.fonts());

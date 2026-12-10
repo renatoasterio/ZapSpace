@@ -183,6 +183,20 @@ The first time, macOS creates a **"ZapSpace"** item in the Keychain and may ask 
 | Windows | `%APPDATA%\ZapSpace` | `%LOCALAPPDATA%\ZapSpace\Logs\zapspace.log` |
 | Linux | `~/.local/share/zapspace` | `~/.local/state/zapspace/zapspace.log` |
 
+## Updates
+
+ZapSpace checks by itself whether a new version is out: shortly after it opens and once a day, on the project's Releases page. When there is one, a band at the top of the window names the version and asks. **Nothing is downloaded before you click Atualizar (Update).** **Agora não** (Not now) takes the notice away and does not ask again about that version; **Novidades** opens the release notes in the browser. To check right away: **Contas** > **Procurar atualização**.
+
+The downloaded file is checked against the size and the SHA-256 that GitHub reports for the release before anything is installed. Then each system does what can be done without asking for a password:
+
+| System | What Update does |
+| --- | --- |
+| macOS | Downloads the `.dmg`, replaces `ZapSpace.app` where it is and opens ZapSpace again. If the app is in a folder that cannot be written to, the `.dmg` is opened for you to drag. |
+| Windows | Downloads the installer, closes ZapSpace, installs (no administrator, with the installer's progress bar) and opens it again. |
+| Linux | Downloads the `.deb` to the Downloads folder and opens it with the system's installer, which asks for your password. The band also shows the `sudo apt install` command for the terminal. |
+
+Accounts and chats are not touched. On macOS, since the app is not yet signed with an Apple certificate, the system may ask again for the microphone, camera and Keychain permissions after an update.
+
 ## Shortcuts
 
 On Windows and Linux, use **Ctrl** where the table says **⌘**.
