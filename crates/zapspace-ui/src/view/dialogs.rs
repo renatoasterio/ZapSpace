@@ -1148,12 +1148,9 @@ impl Dialogs {
                         ..Line::default()
                     };
                     let response = row(ui, palette, &line, Some(Icon::ChevronDown));
-                    egui::Popup::menu(&response).show(|ui| {
-                        ui.set_min_width(210.0);
+                    super::menu::dropdown(&response, palette, super::menu::NARROW, |ui| {
                         for choice in kind.choices() {
-                            let mark = if *choice == rule { "✓  " } else { "     " };
-                            let label = format!("{mark}{}", rule_text(kind, *choice));
-                            if ui.add_enabled(can, egui::Button::new(label)).clicked() {
+                            if super::menu::choice(ui, palette, rule_text(kind, *choice), *choice == rule, can) {
                                 if *choice != rule {
                                     outcome = Outcome::Setting(tab, SettingChange::Privacy(kind, *choice));
                                 }

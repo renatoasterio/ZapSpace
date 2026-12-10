@@ -8,6 +8,7 @@ use eframe::egui::{self, Align, Color32, Key, Layout, Rect, Response, Role, Sens
 use eframe::egui::{pos2, vec2};
 
 use super::icons::{self, Icon};
+use super::menu;
 use super::paint;
 use super::rail;
 use crate::fonts;
@@ -200,27 +201,26 @@ fn post_button(ui: &mut Ui, model: &Model, palette: &Palette) -> Option<(Account
         _ => None,
     });
     let mut chosen = None;
-    egui::Popup::menu(&response).show(|ui| {
-        ui.set_min_width(170.0);
+    menu::dropdown(&response, palette, menu::NARROW, |ui| {
         let mut kinds = |ui: &mut Ui, account: AccountId| {
-            if ui.button("Foto ou vídeo").clicked() {
+            if menu::item(ui, palette, Icon::Photo, "Foto ou vídeo") {
                 chosen = Some((account, Made::Files));
             }
-            if ui.button("Texto").clicked() {
+            if menu::item(ui, palette, Icon::Text, "Texto") {
                 chosen = Some((account, Made::Words));
             }
         };
         match one {
             Some(tab) => {
-                ui.label(egui::RichText::new("Publicar no status").color(palette.weak));
+                menu::note(ui, palette, "Publicar no status");
                 kinds(ui, tab.handle.id());
             }
             None => {
                 for (index, tab) in model.tabs.iter().enumerate() {
                     if index > 0 {
-                        ui.separator();
+                        menu::rule(ui, palette);
                     }
-                    ui.label(egui::RichText::new(&tab.profile.label).color(palette.weak));
+                    menu::note(ui, palette, &tab.profile.label);
                     kinds(ui, tab.handle.id());
                 }
             }
@@ -547,7 +547,7 @@ fn rows(ui: &mut Ui, model: &mut Model, palette: &Palette, narrow: bool) -> Opti
                 if response.clicked() {
                     open = Some((entry.tab, row.chat.jid.clone()));
                 }
-                egui::Popup::context_menu(&response).frame(menu_frame(palette)).gap(4.0).show(|ui| {
+                menu::context(&response, palette, menu::WIDE, |ui| {
                     if let Some(act) = row_menu(ui, tab, row, face, now, palette) {
                         asked = Some((entry.tab, row.chat.jid.clone(), act));
                         ui.close();
@@ -572,26 +572,6 @@ fn rows(ui: &mut Ui, model: &mut Model, palette: &Palette, narrow: bool) -> Opti
     None
 }
 
-/// How wide the menu of a chat is, and how tall each of its lines.
-const MENU_WIDTH: f32 = 264.0;
-const MENU_LINE: f32 = 36.0;
-
-/// The colour of that card: lifted from the list in the dark, white in the light.
-fn menu_fill(palette: &Palette) -> Color32 {
-    if palette.dark { palette.raised } else { palette.panel }
-}
-
-/// The card the menu of a chat sits on: raised over the list, with a soft shadow.
-fn menu_frame(palette: &Palette) -> egui::Frame {
-    let shadow = if palette.dark { 150 } else { 40 };
-    egui::Frame::new()
-        .fill(menu_fill(palette))
-        .stroke(egui::Stroke::new(1.0, palette.line))
-        .corner_radius(14)
-        .inner_margin(egui::Margin::same(6))
-        .shadow(egui::Shadow { offset: [0, 10], blur: 28, spread: 0, color: Color32::from_black_alpha(shadow) })
-}
-
 /// The menu of a chat in the list, on a right click: who it is, then what can be done to it
 /// without opening it. Muting is one line of three choices, not three lines.
 fn row_menu(
@@ -602,40 +582,38 @@ fn row_menu(
     now: Timestamp,
     palette: &Palette,
 ) -> Option<RowAct> {
-    ui.set_width(MENU_WIDTH);
-    ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
     let chat = &row.chat;
     let group = chat.is_group;
     let mut act = None;
 
     menu_head(ui, tab, row, face, palette);
-    menu_rule(ui, palette);
-    if chat.unread > 0 && menu_line(ui, palette, Icon::Check, "Marcar como lida", false) {
+    menu::rule(ui, palette);
+    if chat.unread > 0 && menu::item(ui, palette, Icon::Check, "Marcar como lida") {
         act = Some(RowAct::Read);
     }
     let (pin_label, pinned) = if chat.pinned { ("Desafixar", false) } else { ("Fixar no topo", true) };
-    if menu_line(ui, palette, Icon::Pin, pin_label, false) {
+    if menu::item(ui, palette, Icon::Pin, pin_label) {
         act = Some(RowAct::Pin(pinned));
     }
     let details = if group { "Dados do grupo" } else { "Dados do contato" };
-    if menu_line(ui, palette, Icon::Info, details, false) {
+    if menu::item(ui, palette, Icon::Info, details) {
         act = Some(RowAct::Details);
     }
-    menu_rule(ui, palette);
+    menu::rule(ui, palette);
     if chat.is_muted(now) {
-        if menu_line(ui, palette, Icon::Bell, "Reativar som", false) {
+        if menu::item(ui, palette, Icon::Bell, "Reativar som") {
             act = Some(RowAct::Ring);
         }
     } else if let Some(millis) = mute_choices(ui, palette) {
         act = Some(RowAct::Mute(millis));
     }
-    menu_rule(ui, palette);
+    menu::rule(ui, palette);
     // It cannot be undone: the window asks first, and says what goes with it.
-    if menu_line(ui, palette, Icon::Trash, "Apagar conversa…", true) {
+    if menu::danger(ui, palette, Icon::Trash, "Apagar conversa…") {
         act = Some(RowAct::Delete);
     }
     // Leaving, closing and deleting a group, in one go: asked first too.
-    if group && menu_line(ui, palette, Icon::Close, "Sair e excluir grupo…", true) {
+    if group && menu::danger(ui, palette, Icon::Close, "Sair e excluir grupo…") {
         act = Some(RowAct::EndGroup);
     }
     act
@@ -644,7 +622,7 @@ fn row_menu(
 /// The top of the menu: the face, the name, and whose chat it is.
 fn menu_head(ui: &mut Ui, tab: &AccountTab, row: &ChatRow, face: Option<egui::TextureId>, palette: &Palette) {
     const RADIUS: f32 = 17.0;
-    let (rect, _) = ui.allocate_exact_size(vec2(MENU_WIDTH, 52.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(vec2(menu::WIDE, 52.0), Sense::hover());
     let painter = ui.painter();
     let center = pos2(rect.left() + 10.0 + RADIUS, rect.center().y);
     match face {
@@ -663,40 +641,10 @@ fn menu_head(ui: &mut Ui, tab: &AccountTab, row: &ChatRow, face: Option<egui::Te
     painter.galley(pos2(left + 13.0, rect.center().y + 1.5), line, palette.weak);
 }
 
-/// One thing the menu does: an icon and its words, lit up under the pointer.
-fn menu_line(ui: &mut Ui, palette: &Palette, icon: Icon, label: &str, destroys: bool) -> bool {
-    let (rect, response) = ui.allocate_exact_size(vec2(MENU_WIDTH, MENU_LINE), Sense::click());
-    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
-    let ink = if destroys { palette.alert } else { palette.text };
-    let painter = ui.painter();
-    if response.hovered() {
-        let fill = if destroys { palette.alert.gamma_multiply(0.14) } else { palette.hover };
-        painter.rect_filled(rect, 9.0, fill);
-    }
-    let icon_ink = if destroys { palette.alert } else { mix(palette.weak, palette.text, 0.3) };
-    icons::draw(painter, pos2(rect.left() + 21.0, rect.center().y), 17.0, icon, icon_ink);
-    painter.text(
-        pos2(rect.left() + 44.0, rect.center().y),
-        egui::Align2::LEFT_CENTER,
-        label,
-        fonts::regular(14.0),
-        ink,
-    );
-    response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
-}
-
-/// A thin line between the parts of the menu.
-fn menu_rule(ui: &mut Ui, palette: &Palette) {
-    let (rect, _) = ui.allocate_exact_size(vec2(MENU_WIDTH, 9.0), Sense::hover());
-    // The panel's own line is lost on the raised card: a shade of the words is used instead.
-    let ink = mix(menu_fill(palette), palette.text, 0.12);
-    ui.painter().hline(rect.x_range().shrink(10.0), rect.center().y, egui::Stroke::new(1.0, ink));
-}
-
 /// "Silenciar", and beside it for how long, as three small buttons on one line.
 /// Returns the choice: so many milliseconds, or `None` for good.
 fn mute_choices(ui: &mut Ui, palette: &Palette) -> Option<Option<i64>> {
-    let (rect, _) = ui.allocate_exact_size(vec2(MENU_WIDTH, 30.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(vec2(menu::WIDE, 30.0), Sense::hover());
     let painter = ui.painter();
     let icon_ink = mix(palette.weak, palette.text, 0.3);
     icons::draw(painter, pos2(rect.left() + 21.0, rect.center().y), 17.0, Icon::Muted, icon_ink);
@@ -709,8 +657,8 @@ fn mute_choices(ui: &mut Ui, palette: &Palette) -> Option<Option<i64>> {
     );
     let choices = [("8 horas", Some(8 * HOUR)), ("1 semana", Some(7 * 24 * HOUR)), ("Sempre", None)];
     let (gap, side) = (6.0, 10.0);
-    let width = (MENU_WIDTH - 2.0 * side - 2.0 * gap) / 3.0;
-    let (row, _) = ui.allocate_exact_size(vec2(MENU_WIDTH, 32.0), Sense::hover());
+    let width = (menu::WIDE - 2.0 * side - 2.0 * gap) / 3.0;
+    let (row, _) = ui.allocate_exact_size(vec2(menu::WIDE, 32.0), Sense::hover());
     let mut chosen = None;
     for (index, (label, millis)) in choices.into_iter().enumerate() {
         let left = row.left() + side + index as f32 * (width + gap);

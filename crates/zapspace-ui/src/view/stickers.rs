@@ -117,8 +117,13 @@ pub fn show(ctx: &Context, model: &mut Model, state: &mut State, button: Option<
                                                 (false, false) => "Figurinha",
                                             };
                                             response.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
-                                            response.context_menu(|ui| {
-                                                if ui.button("Remover da biblioteca").clicked() {
+                                            super::menu::context(&response, &palette, super::menu::NARROW, |ui| {
+                                                if super::menu::danger(
+                                                    ui,
+                                                    &palette,
+                                                    Icon::Trash,
+                                                    "Remover da biblioteca",
+                                                ) {
                                                     remove = Some(entry.id);
                                                     ui.close();
                                                 }
