@@ -45,6 +45,8 @@ enum Open {
     /// The account at this position in the model's tabs.
     Edit(usize),
     Remove(usize),
+    /// The account at this position among the ones that did not open: why, and the way out.
+    Broken(usize),
     Manage,
     /// Start a conversation with a number, from the account at this position.
     NewChat(usize),
@@ -100,6 +102,8 @@ pub struct Dialogs {
     chime: Chime,
     /// Also take this device off the phone's linked devices when removing.
     unlink: bool,
+    /// The user ticked that an account that did not open is to be removed all the same.
+    sure: bool,
     /// The name field takes the cursor the first time the window is drawn.
     focus_name: bool,
     /// The name and the line about itself being written in the account's settings.
@@ -116,6 +120,8 @@ enum Outcome {
     Add,
     Save(usize),
     Remove(usize),
+    /// Remove the account at this position among the ones that did not open.
+    RemoveBroken(usize),
     Open(Open),
     /// Start a conversation with this number, from the account at this position.
     Start(usize, String),
@@ -162,6 +168,7 @@ impl Default for Dialogs {
             color: ACCOUNT_COLORS[0],
             chime: Chime::default(),
             unlink: false,
+            sure: false,
             focus_name: false,
             own_name: String::new(),
             own_about: String::new(),
@@ -214,6 +221,13 @@ impl Dialogs {
         if tab < model.tabs.len() {
             self.open = Open::Remove(tab);
             self.unlink = true;
+        }
+    }
+
+    pub fn broken(&mut self, model: &Model, index: usize) {
+        if index < model.broken.len() {
+            self.open = Open::Broken(index);
+            self.sure = false;
         }
     }
 
@@ -318,6 +332,7 @@ impl Dialogs {
                 Open::Add => self.add_form(ui, &palette),
                 Open::Edit(tab) => self.edit_form(ui, model, tab, &palette),
                 Open::Remove(tab) => self.remove_form(ui, model, tab, &palette),
+                Open::Broken(index) => self.broken_form(ui, model, index, &palette),
                 Open::Manage => manage_list(ui, model, &palette),
                 Open::NewChat(tab) => self.new_chat_form(ui, model, tab, &palette),
                 Open::Contact => self.contact_form(ui, model, &palette),
@@ -379,6 +394,13 @@ impl Dialogs {
             Outcome::Remove(tab) => {
                 if let Some(account) = model.tabs.get(tab) {
                     control.remove_account(account.handle.id(), self.unlink);
+                }
+                self.open = Open::Nothing;
+            }
+            Outcome::RemoveBroken(index) => {
+                // Its files could not be opened, so nothing can be said to the phone.
+                if let Some(account) = model.broken.get(index) {
+                    control.remove_account(account.id, false);
                 }
                 self.open = Open::Nothing;
             }
@@ -1247,6 +1269,41 @@ impl Dialogs {
                 outcome = Outcome::Remove(tab);
             }
             if secondary(ui, "Cancelar").clicked() {
+                outcome = Outcome::Close;
+            }
+        });
+        outcome
+    }
+
+    /// Why an account did not open, and the way to remove it: asked twice, since it throws
+    /// away conversations nobody can look at first.
+    fn broken_form(&mut self, ui: &mut Ui, model: &Model, index: usize, palette: &Palette) -> Outcome {
+        let Some(account) = model.broken.get(index) else {
+            return Outcome::Close;
+        };
+        heading(ui, palette, &format!("\"{}\" não abriu", account.label));
+        ui.add_space(4.0);
+        ui.label(RichText::new(&account.why).font(fonts::regular(13.5)).color(palette.text));
+        ui.add_space(8.0);
+        hint(
+            ui,
+            palette,
+            "Nada foi apagado: as conversas desta conta continuam guardadas neste computador, e ela volta a \
+             funcionar quando puder ser aberta.",
+        );
+        ui.add_space(8.0);
+        ui.checkbox(
+            &mut self.sure,
+            RichText::new("Quero remover esta conta e apagar as conversas dela deste computador").size(13.5),
+        );
+        hint(ui, palette, "As conversas continuam no celular. O aparelho continua na lista do celular.");
+        ui.add_space(14.0);
+        let mut outcome = Outcome::Stay;
+        ui.horizontal(|ui| {
+            if primary(ui, "Remover conta", palette.alert, self.sure).clicked() {
+                outcome = Outcome::RemoveBroken(index);
+            }
+            if secondary(ui, "Fechar").clicked() {
                 outcome = Outcome::Close;
             }
         });

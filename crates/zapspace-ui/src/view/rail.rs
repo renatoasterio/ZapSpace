@@ -31,6 +31,9 @@ pub enum Action {
     /// What the account is set to on WhatsApp.
     Settings(usize),
     Remove(usize),
+    /// Say why the account at this position among the ones that did not open is not
+    /// working, and offer to remove it.
+    Broken(usize),
 }
 
 pub fn show(ui: &mut Ui, model: &mut Model) -> Option<Action> {
@@ -61,6 +64,11 @@ pub fn show(ui: &mut Ui, model: &mut Model) -> Option<Action> {
                 }
                 if let Some(chosen) = menu {
                     action = Some(chosen);
+                }
+            }
+            for index in 0..model.broken.len() {
+                if broken_account(ui, model, index, &palette).clicked() {
+                    action = Some(Action::Broken(index));
                 }
             }
         });
@@ -171,6 +179,24 @@ fn all_accounts(ui: &mut Ui, model: &Model, palette: &Palette) -> Response {
         1 => "Todas as contas\n1 conversa não lida".to_owned(),
         count => format!("Todas as contas\n{count} conversas não lidas"),
     })
+}
+
+/// The tile of an account that did not open: faded, with a red mark. A click says why.
+fn broken_account(ui: &mut Ui, model: &Model, index: usize, palette: &Palette) -> Response {
+    let account = &model.broken[index];
+    let color = account_color(account.color);
+    let (response, tile) = item(ui, false, palette, color);
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("{}, não abriu", account.label)));
+    if ui.is_rect_visible(tile) {
+        let fill = mix(palette.rail, palette.muted_tile(color), if response.hovered() { 0.75 } else { 0.45 });
+        let letter = format::first_letter(&account.label);
+        paint::tile(ui.painter(), tile, RADIUS, fill, &letter, palette.weak);
+        name(ui, tile, &account.label, false, palette);
+        let mark = tile.right_bottom() - vec2(2.0, 2.0);
+        paint::dot(ui.painter(), mark, 7.0, palette.alert, palette.rail);
+        ui.painter().text(mark, egui::Align2::CENTER_CENTER, "!", fonts::bold(11.0), Color32::WHITE);
+    }
+    response.on_hover_text(format!("{}\nNão abriu: clique para ver por quê", account.label))
 }
 
 /// The tile of the account at `index`, and what its menu asked for.

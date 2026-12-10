@@ -377,6 +377,27 @@ pub struct Watching {
     pub item: usize,
 }
 
+/// An account whose files could not be opened: it is not running, and stays on the rail,
+/// marked, so that it does not go missing without a word.
+pub struct BrokenAccount {
+    pub id: AccountId,
+    pub label: String,
+    pub color: zapspace_model::Rgb,
+    /// Why it did not open, for the user.
+    pub why: String,
+}
+
+/// What to tell the user of an account that did not open, from what the engine said of it.
+fn broken_text(reason: &str) -> String {
+    if reason.contains("uses schema") {
+        "As conversas desta conta foram gravadas por uma versão mais nova do ZapSpace, e esta versão não sabe \
+         lê-las. Atualize o ZapSpace para voltar a usar a conta."
+            .to_owned()
+    } else {
+        format!("Os arquivos desta conta não puderam ser abertos ({reason}).")
+    }
+}
+
 /// The sound of a message that plays on after its chat left the screen.
 pub struct SoundElsewhere {
     pub account: AccountId,
@@ -514,6 +535,8 @@ pub struct Model {
     workspace: Workspace,
     clock: Clock,
     pub tabs: Vec<AccountTab>,
+    /// The accounts that did not open.
+    pub broken: Vec<BrokenAccount>,
     pub scope: Scope,
     pub show: Show,
     /// What the user typed in the search box; the list keeps what matches.
@@ -610,14 +633,27 @@ pub struct Model {
 impl Model {
     pub fn new(workspace: Workspace, clock: Clock) -> Self {
         let tabs: Vec<AccountTab> = workspace.accounts().into_iter().map(AccountTab::new).collect();
-        let notice = workspace
+        let broken: Vec<BrokenAccount> = workspace
             .failed()
-            .first()
-            .map(|failed| format!("Não foi possível abrir a conta \"{}\": {}", failed.record.label, failed.reason));
+            .into_iter()
+            .map(|failed| BrokenAccount {
+                id: failed.record.id,
+                why: broken_text(&failed.reason),
+                label: failed.record.label,
+                color: failed.record.color,
+            })
+            .collect();
+        // Said once too, for whoever does not look at the rail: it stays there, marked.
+        let notice = match broken.as_slice() {
+            [] => None,
+            [one] => Some(format!("A conta \"{}\" não abriu. Ela está na barra, marcada: clique nela.", one.label)),
+            many => Some(format!("{} contas não abriram. Elas estão na barra, marcadas: clique nelas.", many.len())),
+        };
         let mut model = Self {
             workspace,
             clock,
             tabs,
+            broken,
             scope: Scope::All,
             show: Show::Everything,
             search: String::new(),
@@ -876,6 +912,7 @@ impl Model {
                 }
             }
             Event::AccountRemoved(id) => {
+                self.broken.retain(|account| account.id != id);
                 if let Some(index) = self.tabs.iter().position(|tab| tab.handle.id() == id) {
                     self.remove_tab(index);
                 }
@@ -3252,6 +3289,14 @@ mod tests {
     use zapspace_wa::mock::{MockBackend, MockServer, fake_history};
 
     use super::*;
+
+    #[test]
+    fn an_account_that_did_not_open_says_why_in_the_users_words() {
+        let newer = broken_text("storage: the archive uses schema 11, but this build only understands up to 10");
+        assert!(newer.contains("versão mais nova") && newer.contains("Atualize"), "{newer}");
+        let other = broken_text("storage: database error: file is not a database");
+        assert!(other.contains("não puderam ser abertos") && other.contains("file is not a database"), "{other}");
+    }
 
     const ANA: &str = "5511911110001@s.whatsapp.net";
     const BRUNO: &str = "5511911110002@s.whatsapp.net";
