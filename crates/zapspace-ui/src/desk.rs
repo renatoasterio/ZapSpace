@@ -11,7 +11,8 @@
 //!   application with ZapSpace's name and icon, kept inside the bundle
 //!   (`Contents/Helpers/ZapSpace.app`) and started through `open`, which is talked to by
 //!   two named pipes in a folder only this user can read. A click on a banner comes back
-//!   here as the chat to open. Run from a build folder there is no such helper, and the
+//!   here as the chat to open. A helper that goes away while the window is open is started
+//!   again, and what is asked for meanwhile waits for it. Run from a build folder there is no such helper, and the
 //!   banner is asked of the system through `osascript` instead, where it shows as coming
 //!   from the script runner. Either way the text goes through a pipe, never on the
 //!   command line, where any process of the machine could read it.
@@ -275,8 +276,36 @@ struct NotifierShared {
 struct Orders {
     pipe: Option<std::fs::File>,
     held: Vec<String>,
-    /// The helper could not be started, or went away.
+    /// The helper cannot post, or went away more often than it is started again.
     gone: bool,
+    /// The window is closing: the helper is let go, and not started again.
+    closed: bool,
+}
+
+/// How often a helper that went away is started again.
+#[derive(Default)]
+struct Tries {
+    /// How many times in a row it went away soon after being started.
+    soon: u32,
+}
+
+impl Tries {
+    /// A helper that stayed this long was working: its going away starts the count afresh.
+    const WORKED: std::time::Duration = std::time::Duration::from_secs(30);
+    /// How long to wait before each new start in a row.
+    const WAITS: [std::time::Duration; 3] =
+        [std::time::Duration::from_secs(1), std::time::Duration::from_secs(5), std::time::Duration::from_secs(30)];
+
+    /// The helper went away after `lived`: how long to wait before starting it again, or
+    /// `None` when it has gone away too many times in a row for another start to help.
+    fn after(&mut self, lived: std::time::Duration) -> Option<std::time::Duration> {
+        if lived >= Self::WORKED {
+            self.soon = 0;
+        }
+        let wait = Self::WAITS.get(self.soon as usize).copied();
+        self.soon += 1;
+        wait
+    }
 }
 
 /// How many banners wait for the helper to come up.
@@ -328,67 +357,94 @@ impl Notifier {
             return None;
         }
         let helper = Self::helper()?;
-        let folder = pipes_folder()?;
-        let (to, from) = (folder.join("in"), folder.join("out"));
-        let made = Command::new("/usr/bin/mkfifo").arg("-m").arg("600").arg(&to).arg(&from).status();
-        if !made.is_ok_and(|status| status.success()) {
-            let _ = std::fs::remove_dir_all(&folder);
-            return None;
-        }
         let shared = Arc::new(NotifierShared::default());
         let orders = Arc::new(Mutex::new(Orders::default()));
         // Everything that can wait is done away from the window: starting the helper, and
         // opening each end of the pipes, which waits for the helper to open its own.
         let (heard, known) = (shared.clone(), orders.clone());
         std::thread::spawn(move || {
-            // Started by the system, as an application: started as a plain child it is refused.
-            // The pipes go as plain arguments and the helper opens them itself. Handed to the
-            // system as the helper's input and output (`open --stdin`), it is the system that
-            // opens them, and on some versions of macOS it does so before anybody is at the
-            // other end: it then waits for ever, and with it every application the user
-            // tries to open, until the machine is restarted.
-            let started = Command::new("/usr/bin/open")
-                .args(["-n", "-g", "-a"])
-                .arg(&helper)
-                .arg("--args")
-                .arg("--pipes")
-                .arg(&to)
-                .arg(&from)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-            // The helper opens what it says first, then what it hears: the same order here.
-            let said = started.is_ok_and(|status| status.success()).then(|| std::fs::File::open(&from).ok()).flatten();
-            let pipe = said.as_ref().and_then(|_| std::fs::OpenOptions::new().write(true).open(&to).ok());
-            let _ = std::fs::remove_dir_all(&folder);
-            {
-                let mut orders = lock(&known);
-                match pipe {
-                    Some(mut pipe) => {
-                        let held = std::mem::take(&mut orders.held);
-                        if held.iter().all(|line| pipe.write_all(line.as_bytes()).is_ok()) && pipe.flush().is_ok() {
-                            orders.pipe = Some(pipe);
-                        } else {
-                            orders.gone = true;
-                        }
-                    }
-                    None => orders.gone = true,
+            let mut tries = Tries::default();
+            loop {
+                let begun = std::time::Instant::now();
+                Self::keep(&helper, &heard, &known);
+                // The window is closing, or the helper said it cannot post from where it is.
+                if lock(&known).closed || lock(&heard.state).unavailable {
+                    break;
                 }
+                // It could not be started, or went away while the window is still here: it is
+                // started again, and what is asked for meanwhile waits for it. Banners going
+                // the other way would show as the script runner's for the rest of the run.
+                let Some(wait) = tries.after(begun.elapsed()) else {
+                    tracing::warn!("the helper that posts banners keeps going away: banners go the other way");
+                    break;
+                };
+                tracing::warn!(?wait, "the helper that posts banners went away: it is started again");
+                lock(&heard.state).allowed = None;
+                std::thread::sleep(wait);
             }
-            if let Some(said) = said {
-                for line in BufReader::new(said).lines() {
-                    let Ok(line) = line else {
-                        break;
-                    };
-                    hear(&heard, &line);
-                }
-            }
-            // It could not be started, or went away: banners go the other way from now on.
             lock(&heard.state).unavailable = true;
-            lock(&known).gone = true;
+            let mut orders = lock(&known);
+            orders.pipe = None;
+            orders.held.clear();
+            orders.gone = true;
         });
         Some(Self { way: Way::Pipe(orders), shared })
+    }
+
+    /// Starts the helper and stays with it, hearing what it says, until it goes away (or
+    /// cannot be started at all).
+    fn keep(helper: &std::path::Path, heard: &NotifierShared, known: &Mutex<Orders>) {
+        let Some(folder) = pipes_folder() else {
+            return;
+        };
+        let (to, from) = (folder.join("in"), folder.join("out"));
+        let made = Command::new("/usr/bin/mkfifo").arg("-m").arg("600").arg(&to).arg(&from).status();
+        if !made.is_ok_and(|status| status.success()) {
+            let _ = std::fs::remove_dir_all(&folder);
+            return;
+        }
+        // Started by the system, as an application: started as a plain child it is refused.
+        // The pipes go as plain arguments and the helper opens them itself. Handed to the
+        // system as the helper's input and output (`open --stdin`), it is the system that
+        // opens them, and on some versions of macOS it does so before anybody is at the
+        // other end: it then waits for ever, and with it every application the user
+        // tries to open, until the machine is restarted.
+        let started = Command::new("/usr/bin/open")
+            .args(["-n", "-g", "-a"])
+            .arg(helper)
+            .arg("--args")
+            .arg("--pipes")
+            .arg(&to)
+            .arg(&from)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        // The helper opens what it says first, then what it hears: the same order here.
+        let said = started.is_ok_and(|status| status.success()).then(|| std::fs::File::open(&from).ok()).flatten();
+        let pipe = said.as_ref().and_then(|_| std::fs::OpenOptions::new().write(true).open(&to).ok());
+        let _ = std::fs::remove_dir_all(&folder);
+        let (Some(said), Some(mut pipe)) = (said, pipe) else {
+            return;
+        };
+        {
+            let mut orders = lock(known);
+            if orders.closed {
+                return;
+            }
+            let held = std::mem::take(&mut orders.held);
+            if !held.iter().all(|line| pipe.write_all(line.as_bytes()).is_ok()) || pipe.flush().is_err() {
+                return;
+            }
+            orders.pipe = Some(pipe);
+        }
+        for line in BufReader::new(said).lines() {
+            let Ok(line) = line else {
+                break;
+            };
+            hear(heard, &line);
+        }
+        lock(known).pipe = None;
     }
 
     /// Tells the dock how many chats wait.
@@ -433,9 +489,9 @@ impl Notifier {
         match orders.pipe.as_mut() {
             Some(pipe) => {
                 if pipe.write_all(line.as_bytes()).and_then(|()| pipe.flush()).is_err() {
+                    // The helper went away: this banner waits for the one started in its place.
                     orders.pipe = None;
-                    orders.gone = true;
-                    return Posted::Unavailable;
+                    orders.held.push(line);
                 }
             }
             // The helper is still coming up: it gets the banner when it is there.
@@ -455,6 +511,7 @@ impl Drop for Notifier {
             let mut orders = lock(orders);
             orders.pipe = None;
             orders.gone = true;
+            orders.closed = true;
         }
     }
 }
@@ -920,6 +977,55 @@ mod tests {
         assert_eq!(lock(&shared.state).allowed, Some(false));
         hear(&shared, "U");
         assert!(lock(&shared.state).unavailable);
+    }
+
+    #[test]
+    fn a_helper_that_goes_away_is_started_again_a_few_times() {
+        use std::time::Duration;
+        let soon = Duration::from_secs(2);
+        let mut tries = Tries::default();
+        assert_eq!(tries.after(soon), Some(Duration::from_secs(1)));
+        assert_eq!(tries.after(soon), Some(Duration::from_secs(5)));
+        assert_eq!(tries.after(soon), Some(Duration::from_secs(30)));
+        // Three times in a row, each soon after its start: another start would not help.
+        assert_eq!(tries.after(soon), None);
+
+        // One that worked for a while and then went away is started again at once, every time.
+        let mut tries = Tries::default();
+        assert_eq!(tries.after(soon), Some(Duration::from_secs(1)));
+        assert_eq!(tries.after(soon), Some(Duration::from_secs(5)));
+        for _ in 0..10 {
+            assert_eq!(tries.after(Duration::from_secs(3600)), Some(Duration::from_secs(1)));
+        }
+    }
+
+    #[test]
+    fn banners_wait_for_the_helper_and_do_not_go_the_other_way() {
+        let orders = Arc::new(Mutex::new(Orders::default()));
+        let notifier = Notifier { way: Way::Pipe(orders.clone()), shared: Arc::new(NotifierShared::default()) };
+        let target = (AccountId::new(), Jid::new("5511911110001@s.whatsapp.net"));
+        let alert = Alert { chat: "Ana".into(), account: "Empresa".into(), target };
+        // The helper is still coming up: the banner is kept for it.
+        assert_eq!(notifier.post(1, &alert), Posted::Sent);
+        assert_eq!(lock(&orders).held.len(), 1);
+
+        // The helper went away, and the pipe to it no longer takes anything (here, a file
+        // that is not open for writing): the banner is kept for the one started in its place.
+        let folder = tempfile::tempdir().expect("a folder");
+        let path = folder.path().join("pipe");
+        std::fs::write(&path, "").expect("a file");
+        lock(&orders).pipe = Some(std::fs::File::open(&path).expect("read only"));
+        assert_eq!(notifier.post(2, &alert), Posted::Sent);
+        {
+            let orders = lock(&orders);
+            assert!(orders.pipe.is_none() && !orders.gone);
+            assert_eq!(orders.held.len(), 2);
+            assert!(orders.held[1].starts_with("N\u{1f}2\u{1f}Ana"));
+        }
+
+        // Only once starting it again was given up do banners go the other way.
+        lock(&orders).gone = true;
+        assert_eq!(notifier.post(3, &alert), Posted::Unavailable);
     }
 
     #[test]
