@@ -31,6 +31,8 @@ strip -x "$app/Contents/MacOS/ZapSpace"
 cp target/release/zapspace-film "$app/Contents/MacOS/zapspace-film"
 # And the one that is the camera and the screen of a video call.
 cp target/release/zapspace-camera "$app/Contents/MacOS/zapspace-camera"
+# And the one that converts a video before it is sent.
+cp target/release/zapspace-video "$app/Contents/MacOS/zapspace-video"
 # And the one that posts the banners. The system takes banners only from an application, so
 # this one is a little application of its own, with ZapSpace's name and icon and no Dock icon.
 avisos="$app/Contents/Helpers/ZapSpace.app"
@@ -96,6 +98,7 @@ PLIST
 # What is inside is signed first, then the bundle around it.
 codesign --force --sign - "$app/Contents/MacOS/zapspace-film"
 codesign --force --sign - "$app/Contents/MacOS/zapspace-camera"
+codesign --force --sign - "$app/Contents/MacOS/zapspace-video"
 codesign --force --sign - "$avisos"
 codesign --force --sign - "$app"
 codesign --verify --strict "$app"
