@@ -24,22 +24,60 @@ import UserNotifications
 
 let outLock = NSLock()
 
+/// The two pipes the window talks through, when it is the window that started this helper
+/// (and not the system, for a click): `--pipes <heard from the window> <said to the window>`.
+/// They come as plain arguments and are opened here. As the standard input and output that
+/// `open --stdin --stdout` gives, it would be the system that opens them, and an open of a
+/// pipe waits for the other end: some versions of macOS then stop starting applications.
+let pipes: (heard: String, said: String)? = {
+    let args = CommandLine.arguments
+    guard let at = args.firstIndex(of: "--pipes"), at + 2 < args.count else {
+        return nil
+    }
+    return (args[at + 1], args[at + 2])
+}()
+
+/// Started by the window (which talks through a pipe), not by the system for a click.
+let piped = pipes != nil
+
+/// Where the window is told things, once it is open; what was said before waits in `unsaid`.
+var out: FileHandle?
+var unsaid: [String] = []
+
 func say(_ line: String) {
     outLock.lock()
-    FileHandle.standardOutput.write((line + "\n").data(using: .utf8)!)
+    defer { outLock.unlock() }
+    guard let out = out else {
+        if piped && unsaid.count < 64 {
+            unsaid.append(line)
+        }
+        return
+    }
+    out.write((line + "\n").data(using: .utf8)!)
+}
+
+/// Opens the pipe the window listens to, which waits for the window to open its end, and
+/// says what was held until then. Never on the main thread.
+func connect() {
+    guard let pipes = pipes, let handle = FileHandle(forWritingAtPath: pipes.said) else {
+        exit(0)
+    }
+    outLock.lock()
+    out = handle
+    for line in unsaid {
+        handle.write((line + "\n").data(using: .utf8)!)
+    }
+    unsaid.removeAll()
     outLock.unlock()
 }
 
 guard Bundle.main.bundleIdentifier != nil else {
-    say("U no-bundle")
+    if piped {
+        connect()
+        say("U no-bundle")
+    }
     exit(0)
 }
-
-/// Started by the window (which talks through a pipe), not by the system for a click.
-let piped: Bool = {
-    var info = stat()
-    return fstat(0, &info) == 0 && (info.st_mode & S_IFMT) == S_IFIFO
-}()
 
 /// Brings ZapSpace itself, three folders up, to the front (and opens it when it is closed).
 func front() {
@@ -185,6 +223,11 @@ func post(_ parts: [Substring]) {
 
 if piped {
     Thread.detachNewThread {
+        // What is said first, then what is heard: the window opens its ends in this order.
+        connect()
+        guard freopen(pipes!.heard, "r", stdin) != nil else {
+            exit(0)
+        }
         while let line = readLine(strippingNewline: true) {
             post(line.split(separator: "\u{1f}", omittingEmptySubsequences: false))
         }

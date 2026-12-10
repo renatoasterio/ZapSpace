@@ -313,30 +313,48 @@ impl Notifier {
             let _ = std::fs::remove_dir_all(&folder);
             return None;
         }
-        // Started by the system, as an application: started as a plain child it is refused.
-        let started = Command::new("/usr/bin/open")
-            .args(["-n", "-g", "-a"])
-            .arg(&helper)
-            .arg("--stdin")
-            .arg(&to)
-            .arg("--stdout")
-            .arg(&from)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        if !started.is_ok_and(|status| status.success()) {
-            let _ = std::fs::remove_dir_all(&folder);
-            return None;
-        }
         let shared = Arc::new(NotifierShared::default());
         let orders = Arc::new(Mutex::new(Orders::default()));
-        // Each end opens when the helper opens its own: waited for away from the window.
-        let (heard, known, there) = (shared.clone(), orders.clone(), folder.clone());
+        // Everything that can wait is done away from the window: starting the helper, and
+        // opening each end of the pipes, which waits for the helper to open its own.
+        let (heard, known) = (shared.clone(), orders.clone());
         std::thread::spawn(move || {
-            if let Ok(said) = std::fs::File::open(&from) {
-                let _ = std::fs::remove_file(&from);
-                let _ = std::fs::remove_dir(&there);
+            // Started by the system, as an application: started as a plain child it is refused.
+            // The pipes go as plain arguments and the helper opens them itself. Handed to the
+            // system as the helper's input and output (`open --stdin`), it is the system that
+            // opens them, and on some versions of macOS it does so before anybody is at the
+            // other end: it then waits for ever, and with it every application the user
+            // tries to open, until the machine is restarted.
+            let started = Command::new("/usr/bin/open")
+                .args(["-n", "-g", "-a"])
+                .arg(&helper)
+                .arg("--args")
+                .arg("--pipes")
+                .arg(&to)
+                .arg(&from)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            // The helper opens what it says first, then what it hears: the same order here.
+            let said = started.is_ok_and(|status| status.success()).then(|| std::fs::File::open(&from).ok()).flatten();
+            let pipe = said.as_ref().and_then(|_| std::fs::OpenOptions::new().write(true).open(&to).ok());
+            let _ = std::fs::remove_dir_all(&folder);
+            {
+                let mut orders = lock(&known);
+                match pipe {
+                    Some(mut pipe) => {
+                        let held = std::mem::take(&mut orders.held);
+                        if held.iter().all(|line| pipe.write_all(line.as_bytes()).is_ok()) && pipe.flush().is_ok() {
+                            orders.pipe = Some(pipe);
+                        } else {
+                            orders.gone = true;
+                        }
+                    }
+                    None => orders.gone = true,
+                }
+            }
+            if let Some(said) = said {
                 for line in BufReader::new(said).lines() {
                     let Ok(line) = line else {
                         break;
@@ -344,27 +362,9 @@ impl Notifier {
                     hear(&heard, &line);
                 }
             }
-            // It went away: banners go the other way from now on.
+            // It could not be started, or went away: banners go the other way from now on.
             lock(&heard.state).unavailable = true;
             lock(&known).gone = true;
-        });
-        let (known, there) = (orders.clone(), folder);
-        std::thread::spawn(move || {
-            let pipe = std::fs::OpenOptions::new().write(true).open(&to);
-            let _ = std::fs::remove_file(&to);
-            let _ = std::fs::remove_dir(&there);
-            let mut orders = lock(&known);
-            match pipe {
-                Ok(mut pipe) => {
-                    let held = std::mem::take(&mut orders.held);
-                    if held.iter().all(|line| pipe.write_all(line.as_bytes()).is_ok()) && pipe.flush().is_ok() {
-                        orders.pipe = Some(pipe);
-                    } else {
-                        orders.gone = true;
-                    }
-                }
-                Err(_) => orders.gone = true,
-            }
         });
         Some(Self { way: Way::Pipe(orders), shared })
     }
