@@ -96,7 +96,10 @@ pub enum Stage {
     Installing(Release),
     /// The new version is in place, or its installer waits for this program to end: the
     /// window closes.
+    #[cfg_attr(target_os = "linux", allow(dead_code, reason = "Linux leaves the package to the user"))]
     Leaving(Release),
+    /// The file was downloaded and opened for the user to finish.
+    #[cfg_attr(windows, allow(dead_code, reason = "Windows runs the installer itself"))]
     Handed {
         release: Release,
         how: Handed,
