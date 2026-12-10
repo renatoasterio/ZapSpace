@@ -16,13 +16,17 @@ version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Carg
 app="target/release/bundle/ZapSpace.app"
 
 if [ "${SKIP_BUILD:-0}" != 1 ]; then
-    cargo build --offline --release -p zapspace-ui
+    # The symbols are taken out below with the system's `strip`, not by the compiler: on the
+    # Mac, Rust's own tool for it (`rust-objcopy`) ships without the library it needs, so the
+    # build ends in an alarming warning and a binary that still has every symbol.
+    CARGO_PROFILE_RELEASE_STRIP=false cargo build --offline --release -p zapspace-ui
     scripts/build-film-helper.sh release
 fi
 
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp target/release/zapspace-ui "$app/Contents/MacOS/ZapSpace"
+strip -x "$app/Contents/MacOS/ZapSpace"
 # The helper that plays films inside the window: the app looks for it beside itself.
 cp target/release/zapspace-film "$app/Contents/MacOS/zapspace-film"
 # And the one that is the camera and the screen of a video call.
