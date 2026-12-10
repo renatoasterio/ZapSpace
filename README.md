@@ -170,7 +170,7 @@ cargo build --release --locked -p zapspace-ui -p zapspace-webcam
 ```
 
 ```bash
-packaging/linux/build-deb.sh 0.1.0 target/release target/installer
+packaging/linux/build-deb.sh 0.2.0 target/release target/installer
 ```
 
 ### Vincular um número
