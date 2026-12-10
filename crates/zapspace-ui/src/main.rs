@@ -29,6 +29,8 @@ mod state;
 mod talk;
 mod theme;
 mod thread;
+mod update;
+mod updater;
 mod view;
 #[cfg(unix)]
 mod xdg;
@@ -59,6 +61,7 @@ Uso: zapspace-ui [opções]
   --history N          no modo --demo, quantas mensagens cada conversa tem (padrão 80; no máximo 20000)
   --demo-qr            no modo --demo, acrescenta uma conta que ainda espera a leitura do QR
   --demo-vazio         no modo --demo, começa sem conta nenhuma, como na primeira vez de quem instala
+  --demo-atualizacao VERSÃO  no modo --demo, faz de conta que essa versão acabou de sair (nada é baixado)
   --data PASTA         onde ficam os dados (padrão: Library/Application Support/ZapSpace no Mac,
                        %APPDATA%\\ZapSpace no Windows)
   --verbose            mais detalhes no terminal
@@ -96,6 +99,8 @@ struct Args {
     at: Option<[f32; 2]>,
     size: Option<[f32; 2]>,
     theme: Option<theme::Look>,
+    /// A version the demonstration pretends is out.
+    pretend_update: Option<update::Version>,
 }
 
 fn pair(text: &str, flag: &str) -> Result<[f32; 2], String> {
@@ -118,6 +123,7 @@ fn parse_args() -> Result<Option<Args>, String> {
         at: None,
         size: None,
         theme: None,
+        pretend_update: None,
     };
     let mut words = std::env::args().skip(1);
     while let Some(word) = words.next() {
@@ -132,6 +138,14 @@ fn parse_args() -> Result<Option<Args>, String> {
             "--demo-vazio" => {
                 args.demo = true;
                 args.scene = Scene::Empty;
+            }
+            "--demo-atualizacao" => {
+                args.demo = true;
+                let word = value("--demo-atualizacao")?;
+                args.pretend_update = Some(
+                    update::Version::parse(&word)
+                        .ok_or_else(|| format!("--demo-atualizacao: \"{word}\" não é uma versão como 0.3.0"))?,
+                );
             }
             "--history" => {
                 args.history = value("--history")?
@@ -334,6 +348,29 @@ fn window_icon() -> egui::IconData {
     egui::IconData { rgba: include_bytes!("../assets/icon-64.rgba").to_vec(), width: 64, height: 64 }
 }
 
+/// Where the news of a newer version comes from in this run, and where what is about it is
+/// kept. The demonstration asks nobody, unless it is told to pretend a version is out.
+///
+/// `ZAPSPACE_UPDATE_AS=<version>` makes the program take itself for that version and ask
+/// GitHub even in the demonstration: it is how updating is tried end to end, with a copy
+/// of the application and no real account.
+fn update_setup(args: &Args) -> updater::Setup {
+    let data = || args.data.clone().unwrap_or_else(zapspace_core::default_data_dir);
+    let tried_as = std::env::var("ZAPSPACE_UPDATE_AS").ok().and_then(|word| update::Version::parse(&word));
+    let source = match (args.pretend_update, tried_as, args.demo) {
+        (Some(version), _, _) => updater::Source::Pretend(version),
+        (None, Some(_), _) | (None, None, false) => updater::Source::GitHub,
+        (None, None, true) => updater::Source::Off,
+    };
+    updater::Setup {
+        source,
+        running: tried_as.unwrap_or_else(update::Version::running),
+        // The demonstration keeps nothing.
+        dismissed: (!args.demo).then(|| data().join("atualizacao-dispensada")),
+        folder: if args.demo { std::env::temp_dir().join("zapspace-atualizacao") } else { data().join("atualizacao") },
+    }
+}
+
 fn main() -> ExitCode {
     let args = match parse_args() {
         Ok(Some(args)) => args,
@@ -415,6 +452,7 @@ fn main() -> ExitCode {
     let kept = theme::keep_in(
         (!args.demo).then(|| args.data.clone().unwrap_or_else(zapspace_core::default_data_dir).join("aparencia")),
     );
+    let updates = updater::Updater::start(update_setup(&args));
     let options = args.options;
     let outcome = eframe::run_native(
         "ZapSpace",
@@ -423,7 +461,7 @@ fn main() -> ExitCode {
             let _ = context.set(creation.egui_ctx.clone());
             fonts::install(&creation.egui_ctx);
             theme::use_look(&creation.egui_ctx, theme.unwrap_or(kept));
-            Ok(Box::new(ZapApp::new(model, inbox, control, options)))
+            Ok(Box::new(ZapApp::new(model, inbox, control, updates, options)))
         }),
     );
 

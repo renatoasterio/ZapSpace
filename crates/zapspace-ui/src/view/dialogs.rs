@@ -111,6 +111,8 @@ pub struct Dialogs {
     own_about: String,
     /// What those two were filled from: when the server tells something else, they follow.
     own_filled: Option<(Option<String>, Option<String>)>,
+    /// The user asked for a newer version to be looked for.
+    update_asked: bool,
 }
 
 /// What the user chose in a window this frame.
@@ -173,6 +175,7 @@ impl Default for Dialogs {
             own_name: String::new(),
             own_about: String::new(),
             own_filled: None,
+            update_asked: false,
         }
     }
 }
@@ -233,6 +236,12 @@ impl Dialogs {
 
     pub fn manage(&mut self) {
         self.open = Open::Manage;
+    }
+
+    /// Whether the user asked, since the last time this was read, for a newer version to
+    /// be looked for.
+    pub fn take_update_ask(&mut self) -> bool {
+        std::mem::take(&mut self.update_asked)
     }
 
     /// Opens what an account is set to on WhatsApp, asking the server for it.
@@ -333,7 +342,7 @@ impl Dialogs {
                 Open::Edit(tab) => self.edit_form(ui, model, tab, &palette),
                 Open::Remove(tab) => self.remove_form(ui, model, tab, &palette),
                 Open::Broken(index) => self.broken_form(ui, model, index, &palette),
-                Open::Manage => manage_list(ui, model, &palette),
+                Open::Manage => manage_list(ui, model, &palette, &mut self.update_asked),
                 Open::NewChat(tab) => self.new_chat_form(ui, model, tab, &palette),
                 Open::Contact => self.contact_form(ui, model, &palette),
                 Open::Settings(tab) => self.settings_form(ui, model, tab, &palette),
@@ -1601,7 +1610,7 @@ pub(super) fn secondary(ui: &mut Ui, label: &str) -> egui::Response {
 // The list of accounts
 // ---------------------------------------------------------------------------
 
-fn manage_list(ui: &mut Ui, model: &Model, palette: &Palette) -> Outcome {
+fn manage_list(ui: &mut Ui, model: &Model, palette: &Palette, update_asked: &mut bool) -> Outcome {
     let mut outcome = Outcome::Stay;
     heading(ui, palette, "Contas");
     hint(ui, palette, "Os números vinculados a este ZapSpace. Cada um tem a sua cor, em todo lugar.");
@@ -1622,6 +1631,21 @@ fn manage_list(ui: &mut Ui, model: &Model, palette: &Palette) -> Outcome {
         if secondary(ui, "Fechar").clicked() {
             outcome = Outcome::Close;
         }
+        // The answer comes in a band at the top of the window: this one gets out of its way.
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let asked = secondary(ui, "Procurar atualização")
+                .on_hover_text("Confere agora se saiu uma versão mais nova do ZapSpace")
+                .clicked();
+            if asked {
+                *update_asked = true;
+                outcome = Outcome::Close;
+            }
+            ui.label(
+                RichText::new(concat!("Versão ", env!("CARGO_PKG_VERSION")))
+                    .font(fonts::regular(12.5))
+                    .color(palette.weak),
+            );
+        });
     });
     outcome
 }
