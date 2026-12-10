@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ZapSpace: vários números de WhatsApp numa janela só</title>
+<meta name="description" content="A conta da empresa, a do cliente e a pessoal conectadas ao mesmo tempo, num aplicativo nativo para macOS, Windows e Linux. Grátis e de código aberto.">
+<meta property="og:title" content="ZapSpace: vários números de WhatsApp numa janela só">
+<meta property="og:description" content="Aplicativo nativo para macOS, Windows e Linux. Grátis e de código aberto.">
+<meta property="og:image" content="https://renatoasterio.github.io/ZapSpace/img/zapspace-todas-as-contas.png">
+<meta property="og:type" content="website">
+<link rel="icon" href="img/icon.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500..800&family=Instrument+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<nav class="rail" aria-label="Seções da página">
+  <a class="rail-item" href="#inicio">
+    <span class="tile mosaic" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+    <span class="rail-name">Início</span>
+  </a>
+  <a class="rail-item" href="#baixar">
+    <span class="tile" style="--c: var(--verde)" aria-hidden="true">B</span>
+    <span class="rail-name">Baixar</span>
+  </a>
+  <a class="rail-item" href="#recursos">
+    <span class="tile" style="--c: var(--coral)" aria-hidden="true">R</span>
+    <span class="rail-name">Recursos</span>
+  </a>
+  <a class="rail-item" href="#privacidade">
+    <span class="tile" style="--c: var(--azul)" aria-hidden="true">P</span>
+    <span class="rail-name">Privacidade</span>
+  </a>
+  <a class="rail-item rail-last" href="https://github.com/renatoasterio/ZapSpace">
+    <span class="tile" style="--c: var(--ambar)" aria-hidden="true">C</span>
+    <span class="rail-name">Código</span>
+  </a>
+</nav>
+
+<main>
+
+<header class="hero" id="inicio">
+  <div class="hero-words">
+    <p class="brand"><img src="img/icon.png" alt="" width="40" height="40"> ZapSpace</p>
+    <h1>Todos os seus números de WhatsApp numa janela só.</h1>
+    <p class="lead">A conta da empresa, a do cliente e a pessoal conectadas ao mesmo tempo, numa lista só ou uma por vez. Um aplicativo nativo para macOS, Windows e Linux, sem navegador por baixo.</p>
+    <div class="actions">
+      <a class="button primary" id="baixar-principal" href="https://github.com/renatoasterio/ZapSpace/releases/latest">Baixar o ZapSpace</a>
+      <a class="button quiet" href="#baixar">Ver os três sistemas</a>
+    </div>
+    <p class="fine" id="versao">Grátis e de código aberto, sob a licença MIT.</p>
+  </div>
+  <figure class="hero-shot">
+    <img src="img/zapspace-todas-as-contas.png" width="1600" height="1000" alt="Janela do ZapSpace com três contas de WhatsApp: a barra das contas à esquerda, a lista de conversas de todas elas e uma conversa aberta">
+  </figure>
+</header>
+
+<section class="who" aria-labelledby="who-title">
+  <h2 id="who-title">Você sempre sabe por qual número está respondendo</h2>
+  <p class="section-lead">Cada conta tem um nome e uma cor. O cabeçalho da conversa, a caixa de texto e os seus balões levam a cor da conta. Experimente trocar:</p>
+  <div class="demo" id="demo" style="--c: var(--coral)">
+    <div class="demo-accounts" role="group" aria-label="Conta da conversa">
+      <button type="button" class="chip" data-name="Empresa" data-color="var(--coral)" aria-pressed="true"><span class="tile small" style="--c: var(--coral)">E</span>Empresa</button>
+      <button type="button" class="chip" data-name="Pessoal" data-color="var(--verde)" aria-pressed="false"><span class="tile small" style="--c: var(--verde)">P</span>Pessoal</button>
+      <button type="button" class="chip" data-name="Cliente" data-color="var(--azul)" aria-pressed="false"><span class="tile small" style="--c: var(--azul)">C</span>Cliente</button>
+    </div>
+    <div class="demo-chat" aria-live="polite">
+      <p class="demo-head">Ana Souza <span>via <b id="demo-via">Empresa</b></span></p>
+      <p class="bubble theirs">Oi! Consegue me mandar o orçamento hoje?</p>
+      <p class="bubble mine">Consigo sim, envio até as 15h.</p>
+      <p class="demo-box">Escrever como <b id="demo-as">Empresa</b></p>
+    </div>
+  </div>
+</section>
+
+<section id="recursos" aria-labelledby="rec-title">
+  <h2 id="rec-title">O que dá para fazer</h2>
+  <dl class="features">
+    <div><dt>Contas</dt><dd>Vários números conectados ao mesmo tempo, vinculados por QR code ou por código. Cada um com nome, cor e som de mensagem próprios.</dd></div>
+    <div><dt>Conversas</dt><dd>Uma lista com as conversas de todos os números, ou de um só. Filtros de não lidas e grupos, fixar sem limite, silenciar e rascunho por conversa.</dd></div>
+    <div><dt>Busca</dt><dd>Pesquisa na lista e dentro da conversa, pelo histórico inteiro, sem diferenciar acentos nem maiúsculas.</dd></div>
+    <div><dt>Mensagens</dt><dd>Responder citando, reagir, editar, encaminhar e apagar para todos. Menções com @ em grupos e envio de contatos.</dd></div>
+    <div><dt>Mídia</dt><dd>Fotos, vídeos, áudios e documentos, com arrastar e colar. Editor de fotos para cortar, girar, desenhar e borrar antes de enviar.</dd></div>
+    <div><dt>Áudio e vídeo</dt><dd>Notas de voz gravadas no microfone. Áudios que avançam com um clique, seguem tocando ao trocar de conversa e aceleram até 2,5×.</dd></div>
+    <div><dt>Ligações</dt><dd>Voz e vídeo pelo microfone e pela webcam do computador, também em grupo, com cancelamento de eco.</dd></div>
+    <div><dt>Status</dt><dd>Ver o status dos contatos, responder, curtir e publicar foto, vídeo ou texto.</dd></div>
+    <div><dt>Figurinhas</dt><dd>Uma biblioteca única para todas as contas. Crie figurinhas de qualquer imagem e guarde as que recebe.</dd></div>
+  </dl>
+</section>
+
+<section class="looks" aria-labelledby="looks-title">
+  <h2 id="looks-title">Claro, escuro ou futurista</h2>
+  <p class="section-lead">Quatro aparências: clara, escura, igual à do sistema e uma com luzes de neon. As imagens são do modo de demonstração, com contas e conversas fictícias.</p>
+  <div class="shots">
+    <figure><img loading="lazy" src="img/zapspace-tema-claro.png" width="1600" height="1000" alt="Conversa aberta no tema claro, respondendo pela conta Empresa"><figcaption>Tema claro</figcaption></figure>
+    <figure><img loading="lazy" src="img/zapspace-tema-futurista.png" width="1600" height="1000" alt="Janela no tema futurista, com contornos de neon"><figcaption>Tema futurista</figcaption></figure>
+    <figure><img loading="lazy" src="img/zapspace-busca-na-conversa.png" width="1600" height="1000" alt="Busca por texto dentro de uma conversa"><figcaption>Busca dentro da conversa</figcaption></figure>
+    <figure><img loading="lazy" src="img/zapspace-midias-da-conversa.png" width="1600" height="1000" alt="Galeria com as fotos e vídeos de uma conversa"><figcaption>Mídias da conversa</figcaption></figure>
+  </div>
+</section>
+
+<section id="baixar" aria-labelledby="down-title">
+  <h2 id="down-title">Baixar e instalar</h2>
+  <p class="section-lead" id="versao-baixar">Os instaladores ficam na página de versões do projeto no GitHub.</p>
+  <ul class="systems">
+    <li data-os="mac">
+      <div>
+        <h3>macOS</h3>
+        <p>Macs com Apple Silicon (M1 ou mais novo), macOS 12 ou mais novo.</p>
+        <p class="how">Abra o arquivo e arraste o ZapSpace para Aplicativos. O aplicativo ainda não é assinado pela Apple: na primeira vez, o macOS avisa que não conseguiu verificá-lo. Vá em Ajustes do Sistema, Privacidade e Segurança, e clique em “Abrir Mesmo Assim”.</p>
+      </div>
+      <a class="button primary" data-asset=".dmg" href="https://github.com/renatoasterio/ZapSpace/releases/latest">Baixar para macOS</a>
+    </li>
+    <li data-os="win">
+      <div>
+        <h3>Windows</h3>
+        <p>Windows 10 e 11, Intel ou AMD de 64 bits.</p>
+        <p class="how">Instala só para o seu usuário, sem senha de administrador. O instalador ainda não é assinado: se o SmartScreen aparecer, clique em “Mais informações” e depois em “Executar assim mesmo”.</p>
+      </div>
+      <a class="button primary" data-asset=".exe" href="https://github.com/renatoasterio/ZapSpace/releases/latest">Baixar para Windows</a>
+    </li>
+    <li data-os="linux">
+      <div>
+        <h3>Linux</h3>
+        <p>Ubuntu 22.04 ou mais novo, Debian 12, Linux Mint 21 ou mais novo, x86_64.</p>
+        <p class="how">Instale o pacote com <code>sudo apt install ./zapspace_*_amd64.deb</code> e abra o ZapSpace pelo menu de aplicativos.</p>
+      </div>
+      <a class="button primary" data-asset=".deb" href="https://github.com/renatoasterio/ZapSpace/releases/latest">Baixar o pacote .deb</a>
+    </li>
+  </ul>
+  <p class="fine">Depois de instalar, clique em Adicionar, dê um nome e uma cor à conta e leia o QR code no celular, em WhatsApp, Configurações, Aparelhos conectados.</p>
+</section>
+
+<section id="privacidade" class="plain" aria-labelledby="priv-title">
+  <h2 id="priv-title">Seus dados ficam no seu computador</h2>
+  <p>As mensagens e as chaves de cada conta são guardadas num arquivo criptografado, no seu computador. A chave que abre esse arquivo fica no chaveiro do sistema. O ZapSpace não tem servidor próprio: fala direto com o WhatsApp, como um aparelho conectado.</p>
+  <p>O código é aberto. Qualquer pessoa pode ler o que o aplicativo faz, compilar a própria cópia e sugerir mudanças.</p>
+
+  <div class="warning">
+    <h3>Leia antes de vincular um número</h3>
+    <p>O ZapSpace conversa com o WhatsApp por uma biblioteca não oficial. O WhatsApp pode restringir ou banir números que usam clientes não oficiais, e isso está fora do controle deste projeto. Para um uso profissional que não possa correr esse risco, o caminho é a API oficial (WhatsApp Business Platform).</p>
+  </div>
+</section>
+
+<footer>
+  <p><a href="https://github.com/renatoasterio/ZapSpace">Código no GitHub</a> <a href="https://github.com/renatoasterio/ZapSpace/blob/main/docs/GUIA.md">Guia de uso</a> <a href="https://github.com/renatoasterio/ZapSpace/releases">Todas as versões</a> <a href="https://github.com/renatoasterio/ZapSpace/issues">Relatar um problema</a></p>
+  <p class="fine">O ZapSpace é um projeto independente, distribuído sob a licença MIT. Não é afiliado, endossado nem mantido pelo WhatsApp ou pela Meta. “WhatsApp” é marca registrada de seus donos.</p>
+</footer>
+
+</main>
+<script src="site.js"></script>
+</body>
+</html>

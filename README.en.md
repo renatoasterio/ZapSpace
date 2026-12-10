@@ -109,7 +109,9 @@ The first build takes a few minutes.
 
 ## Install
 
-There is no published release to download yet. On the Mac the app is built on your machine; on Windows and Linux the installer is made by continuous integration on every change to `main`, and you can also build it.
+The installers of each version are on the [Releases](https://github.com/renatoasterio/ZapSpace/releases/latest) page: the `.dmg` for macOS, the `-setup.exe` for Windows and the `.deb` for Linux. The [ZapSpace page](https://renatoasterio.github.io/ZapSpace/) (in Portuguese) leads straight to the one for your system. You can also build it, as described below.
+
+None of the installers is signed yet. On macOS, the first time, the system says it could not verify the app: open System Settings, Privacy & Security, and click "Open Anyway". On Windows, if SmartScreen shows up, click "More info" and then "Run anyway".
 
 ### macOS
 
