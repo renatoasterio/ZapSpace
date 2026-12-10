@@ -6,9 +6,9 @@
 //! video or a document is shown by the system's Quick Look, and anything can be copied to the
 //! Downloads folder.
 //!
-//! On the Mac, playing and Quick Look are done by the system's own tools (`afplay`, `qlmanage`),
-//! as child processes: no codec of ours, and no memory of ours either. Windows and Linux have
-//! neither: see [`crate::speaker`] for sound, and [`show`] for documents.
+//! On the Mac, Quick Look is done by the system's own tool (`qlmanage`), as a child process.
+//! Windows and Linux have none: see [`show`]. A sound is played by [`crate::speaker`], which
+//! lets the user move about in it, and it plays on when the chat it is of leaves the screen.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -85,12 +85,59 @@ pub enum Busy {
     Playing(f32),
 }
 
+/// How fast the sound of a message plays, against how it was recorded.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Speed {
+    #[default]
+    One,
+    OneTwo,
+    OneHalf,
+    Two,
+    TwoHalf,
+}
+
+impl Speed {
+    pub fn times(self) -> f32 {
+        match self {
+            Self::One => 1.0,
+            Self::OneTwo => 1.2,
+            Self::OneHalf => 1.5,
+            Self::Two => 2.0,
+            Self::TwoHalf => 2.5,
+        }
+    }
+
+    /// What the button that changes it says.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::One => "1×",
+            Self::OneTwo => "1,2×",
+            Self::OneHalf => "1,5×",
+            Self::Two => "2×",
+            Self::TwoHalf => "2,5×",
+        }
+    }
+
+    /// The one a click on the button goes to: each faster than the last, then back.
+    pub fn next(self) -> Self {
+        match self {
+            Self::One => Self::OneTwo,
+            Self::OneTwo => Self::OneHalf,
+            Self::OneHalf => Self::Two,
+            Self::Two => Self::TwoHalf,
+            Self::TwoHalf => Self::One,
+        }
+    }
+}
+
 /// What was asked of a file that has not arrived yet.
 struct Waiting {
     want: Want,
     /// The name it gets when saved.
     name: String,
     duration: Duration,
+    /// Where a sound starts, from 0 to 1 of the way through it.
+    from: f32,
 }
 
 /// The picture on show over the window.
@@ -115,6 +162,8 @@ pub struct Opened {
     /// show: the next step goes on from there, and one that arrives late is not shown.
     pub stepped: Option<MessageId>,
     player: Player,
+    /// How fast sounds play: kept from one sound to the next, while the window is open.
+    speed: Speed,
     look: Option<Child>,
     /// Play without sound and open no window of the system: a script is at the controls.
     pub quiet: bool,
@@ -160,8 +209,53 @@ impl Opened {
             return false;
         }
         let duration = Duration::from_millis(u64::from(message.media.as_ref().map_or(0, |info| info.duration_ms)));
-        self.waiting.insert(key, Waiting { want, name: save_name(message), duration });
+        self.waiting.insert(key, Waiting { want, name: save_name(message), duration, from: 0.0 });
         true
+    }
+
+    /// The user clicked a place in the bars of the sound of `key`, `to` of the way through
+    /// it (0 to 1): the sound goes on from there when it is playing, and starts there when
+    /// it is not. Returns whether the file has to be asked for.
+    pub fn ask_at(&mut self, key: MediaKey, message: &Message, to: f32) -> bool {
+        if self.player.is_playing(&key) {
+            self.player.seek(to);
+            return false;
+        }
+        let asked = self.ask(key.clone(), Want::Play, message);
+        if let Some(waiting) = self.waiting.get_mut(&key) {
+            waiting.from = to.clamp(0.0, 1.0);
+        }
+        asked
+    }
+
+    /// The sound that is playing and how far it is, from 0 to 1.
+    pub fn playing(&self) -> Option<(&MediaKey, f32)> {
+        self.player.playing.as_ref().map(|sound| (&sound.key, sound.how_far()))
+    }
+
+    /// How fast sounds play.
+    pub fn speed(&self) -> Speed {
+        self.speed
+    }
+
+    /// The button of the speed was clicked: the sound that plays goes on faster (or, past
+    /// the fastest, as it was recorded), and so do the ones played after it.
+    pub fn next_speed(&mut self) {
+        self.speed = self.speed.next();
+        if let Some(playing) = &mut self.player.playing {
+            playing.sound.set_speed(self.speed.times());
+        }
+    }
+
+    /// Stops the sound that is playing.
+    pub fn stop_sound(&mut self) {
+        self.player.stop();
+    }
+
+    /// The chat on screen changed: what the system was showing for it is closed. A sound
+    /// that is playing plays on.
+    pub fn leave_chat(&mut self) {
+        self.close_look();
     }
 
     /// Whether the user asked for the file of `key` and it has not arrived.
@@ -229,7 +323,8 @@ impl Opened {
     /// tell the user, if anything.
     pub fn sound_ready(&mut self, key: MediaKey, path: Option<PathBuf>) -> Option<String> {
         let waiting = self.waiting.remove(&key)?;
-        let played = path.is_some_and(|path| self.player.play(&path, key, waiting.duration, self.quiet));
+        let (from, speed) = (waiting.from, self.speed.times());
+        let played = path.is_some_and(|path| self.player.play(&path, key, waiting.duration, from, speed, self.quiet));
         (!played).then(|| "Não foi possível tocar este áudio.".to_owned())
     }
 
@@ -249,10 +344,10 @@ impl Opened {
     /// How the attachment of a message is doing. Asked by every bubble drawn: nothing is allocated.
     pub fn busy_at(&self, account: AccountId, chat: &Jid, id: &MessageId, part: MediaPart) -> Busy {
         let same = |key: &MediaKey| key.account == account && key.part == part && key.id == *id && key.chat == *chat;
-        if let Some((key, _, started, duration)) = self.player.playing.as_ref()
-            && same(key)
+        if let Some(sound) = self.player.playing.as_ref()
+            && same(&sound.key)
         {
-            return Busy::Playing(Player::how_far(*started, *duration));
+            return Busy::Playing(sound.how_far());
         }
         if self.waiting.keys().any(same) { Busy::Loading } else { Busy::Idle }
     }
@@ -268,7 +363,7 @@ impl Opened {
         self.player.tick() || !self.waiting.is_empty()
     }
 
-    /// Stops the sound and closes what the system is showing: the chat changed, or the window closes.
+    /// Stops the sound and closes what the system is showing: the chat is gone, or the window closes.
     pub fn hush(&mut self) {
         self.player.stop();
         self.close_look();
@@ -359,15 +454,35 @@ impl Drop for Opened {
 /// A sound that is playing (see [`crate::speaker`]).
 #[derive(Default)]
 struct Player {
-    playing: Option<(MediaKey, Playing, Instant, Duration)>,
+    playing: Option<Sound>,
+}
+
+struct Sound {
+    key: MediaKey,
+    sound: Playing,
+    started: Instant,
+    /// How long the message says it is: what tells how far a sound is when its player does not.
+    duration: Duration,
+}
+
+impl Sound {
+    fn how_far(&self) -> f32 {
+        self.sound.progress().unwrap_or_else(|| {
+            if self.duration.is_zero() {
+                0.0
+            } else {
+                (self.started.elapsed().as_secs_f32() / self.duration.as_secs_f32()).min(1.0)
+            }
+        })
+    }
 }
 
 impl Player {
-    fn play(&mut self, path: &Path, key: MediaKey, duration: Duration, quiet: bool) -> bool {
+    fn play(&mut self, path: &Path, key: MediaKey, duration: Duration, from: f32, speed: f32, quiet: bool) -> bool {
         self.stop();
-        match Playing::start(path, quiet) {
+        match Playing::start_seekable(path, quiet, from, speed) {
             Some(sound) => {
-                self.playing = Some((key, sound, Instant::now(), duration));
+                self.playing = Some(Sound { key, sound, started: Instant::now(), duration });
                 true
             }
             None => false,
@@ -379,17 +494,19 @@ impl Player {
     }
 
     fn is_playing(&self, key: &MediaKey) -> bool {
-        self.playing.as_ref().is_some_and(|(playing, ..)| playing == key)
+        self.playing.as_ref().is_some_and(|playing| playing.key == *key)
     }
 
-    fn how_far(started: Instant, duration: Duration) -> f32 {
-        if duration.is_zero() { 0.0 } else { (started.elapsed().as_secs_f32() / duration.as_secs_f32()).min(1.0) }
+    fn seek(&mut self, to: f32) {
+        if let Some(playing) = &mut self.playing {
+            playing.sound.seek(to);
+        }
     }
 
     /// Notices the end of the sound. Returns whether one is still playing.
     fn tick(&mut self) -> bool {
-        if let Some((_, sound, ..)) = &mut self.playing
-            && sound.is_over()
+        if let Some(playing) = &mut self.playing
+            && playing.sound.is_over()
         {
             self.playing = None;
         }
@@ -500,6 +617,7 @@ mod tests {
             text: None,
             status: DeliveryStatus::Delivered,
             edited: false,
+            forwarded: false,
             media: Some(info),
             raw: None,
             quote: None,
@@ -640,7 +758,6 @@ mod tests {
         assert!(!to.join("x.jpg").exists(), "a copy that failed leaves no empty file");
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn a_sound_plays_to_its_end_and_a_second_click_stops_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -664,12 +781,38 @@ mod tests {
         // Played again and left alone, it ends by itself.
         assert!(opened.ask(key(MediaPart::Main), Want::Play, &voice));
         opened.arrived(key(MediaPart::Main), Ok(path.clone()));
-        opened.sound_ready(key(MediaPart::Main), Some(path));
+        opened.sound_ready(key(MediaPart::Main), Some(path.clone()));
         let started = Instant::now();
         while opened.tick() && started.elapsed() < Duration::from_secs(10) {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(opened.busy(&key(MediaPart::Main)), Busy::Idle, "the end of the sound is noticed");
+
+        // A click in its bars starts it there, and another, while it plays, takes it elsewhere.
+        let long: Vec<i16> = vec![0; 32_000];
+        std::fs::write(&path, zapspace_media::voice::wav::write(16_000, &long)).unwrap();
+        assert!(opened.ask_at(key(MediaPart::Main), &voice, 0.5));
+        opened.arrived(key(MediaPart::Main), Ok(path.clone()));
+        opened.sound_ready(key(MediaPart::Main), Some(path.clone()));
+        let Busy::Playing(at) = opened.busy(&key(MediaPart::Main)) else { panic!("it plays") };
+        assert!((0.5..0.6).contains(&at), "{at}");
+        assert!(!opened.ask_at(key(MediaPart::Main), &voice, 0.1), "nothing is asked for: it is here");
+        let Busy::Playing(at) = opened.busy(&key(MediaPart::Main)) else { panic!("it plays on") };
+        assert!((0.1..0.2).contains(&at), "{at}");
+        // The button of the speed goes round, and the sound goes on from where it was.
+        let seen: Vec<&str> = (0..5)
+            .map(|_| {
+                opened.next_speed();
+                opened.speed().label()
+            })
+            .collect();
+        assert_eq!(seen, ["1,2×", "1,5×", "2×", "2,5×", "1×"]);
+        assert!(matches!(opened.busy(&key(MediaPart::Main)), Busy::Playing(at) if (0.1..0.3).contains(&at)));
+        // Leaving the chat closes what the system shows, and the sound plays on.
+        opened.leave_chat();
+        assert_eq!(opened.playing().map(|(playing, _)| playing.clone()), Some(key(MediaPart::Main)));
+        opened.stop_sound();
+        assert!(opened.playing().is_none());
 
         // A sound of a kind that cannot be played says so, and one nobody waits for says nothing.
         assert!(opened.ask(key(MediaPart::Main), Want::Play, &voice));

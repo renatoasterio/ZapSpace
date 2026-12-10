@@ -18,6 +18,7 @@
 //! sends in bulk. Nothing here automates messaging.
 
 mod convert;
+pub use convert::raw_is_forwarded;
 mod device;
 mod fetch;
 mod outgoing;

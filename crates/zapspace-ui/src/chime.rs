@@ -113,6 +113,25 @@ impl Chime {
     }
 }
 
+/// The tone heard while a call placed here rings on the other side: the one the telephone
+/// has in Brazil, a second of 425 Hz and four of silence, to be played over and over
+/// ([`Playing::tone`]). Softer than an alert: it is heard for as long as nobody answers.
+pub fn ringback() -> (u32, Vec<i16>) {
+    const PITCH: f32 = 425.0;
+    const LEVEL: f32 = 0.22;
+    let sounding = RATE as usize;
+    // A few milliseconds to rise and to fall, so that nothing clicks.
+    let edge = 0.015 * RATE as f32;
+    let mut out = vec![0_i16; 5 * RATE as usize];
+    for (index, slot) in out.iter_mut().take(sounding).enumerate() {
+        let rise = (index as f32 / edge).min(1.0);
+        let fall = ((sounding - index) as f32 / edge).min(1.0);
+        let wave = (TAU * PITCH * index as f32 / RATE as f32).sin();
+        *slot = (wave * LEVEL * rise * fall * f32::from(i16::MAX)) as i16;
+    }
+    (RATE, out)
+}
+
 /// One tone of a sound: a pitch that may glide, struck and dying away.
 struct Note {
     /// When it starts, in seconds.
@@ -233,6 +252,18 @@ mod tests {
         assert_eq!(zapspace_media::voice::wav::samples(&file), Some((RATE, bell)));
         assert_eq!(Chime::from_word(None), Chime::Drop);
         assert_eq!(Chime::from_word(Some("de-uma-versão-nova")), Chime::Drop);
+    }
+
+    #[test]
+    fn the_tone_of_a_call_sounds_for_a_second_in_five_and_never_clicks() {
+        let (rate, tone) = ringback();
+        assert_eq!((rate, tone.len()), (RATE, 5 * RATE as usize));
+        let second = RATE as usize;
+        let loudest = tone[..second].iter().map(|sample| sample.unsigned_abs()).max().unwrap();
+        assert!((6_000..8_000).contains(&loudest), "{loudest}");
+        assert!(tone[second..].iter().all(|&sample| sample == 0), "silence until it rings again");
+        // It starts and ends in silence, where one round meets the next too.
+        assert!(tone[0].unsigned_abs() < 200 && tone[second - 1].unsigned_abs() < 200);
     }
 
     #[test]

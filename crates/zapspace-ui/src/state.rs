@@ -377,6 +377,16 @@ pub struct Watching {
     pub item: usize,
 }
 
+/// The sound of a message that plays on after its chat left the screen.
+pub struct SoundElsewhere {
+    pub account: AccountId,
+    pub chat: Jid,
+    /// Whose chat it is of, by the best name known.
+    pub name: String,
+    /// How far it is, from 0 to 1.
+    pub done: f32,
+}
+
 /// A call that is ringing on one of the accounts.
 pub struct Ringing {
     pub account: AccountId,
@@ -453,6 +463,9 @@ pub struct Talk {
     leaving: bool,
     /// The microphone and the speakers, open while the call lasts.
     rig: crate::talk::Rig,
+    /// The tone heard while a call placed here rings on the other side, until it is
+    /// answered or over.
+    tone: Option<crate::speaker::Playing>,
     /// The camera and the other side's pictures, in a call that has them.
     pub sight: Option<crate::sight::Sight>,
 }
@@ -567,6 +580,8 @@ pub struct Model {
     pub pretend_sound: bool,
     /// The sounds of arriving messages, and the one being chosen for a number.
     pub chimes: crate::chime::Player,
+    /// The name of the chat of the sound that plays on, kept while it plays.
+    sound_named: Option<(AccountId, Jid, String)>,
     /// The profile pictures on screen. Whatever draws a chat borrows it for a moment.
     pub faces: std::cell::RefCell<Faces>,
     /// What people posted as their status in the last day, the newest poster first.
@@ -637,6 +652,7 @@ impl Model {
             group_call_asked: None,
             pretend_sound: false,
             chimes: crate::chime::Player::default(),
+            sound_named: None,
             faces: std::cell::RefCell::default(),
             stories: Vec::new(),
             stories_stale: true,
@@ -1426,8 +1442,9 @@ impl Model {
         if wanted == shown {
             return;
         }
-        // What was playing or on show belonged to the chat that is leaving the screen.
-        self.opened.hush();
+        // What was on show belonged to the chat that is leaving the screen. A sound that
+        // is playing plays on: the band at the top says so, and stops it.
+        self.opened.leave_chat();
         self.opened.viewer = None;
         self.opened.stepped = None;
         // A search is about the chat it was made in.
@@ -1987,6 +2004,44 @@ impl Model {
         }
     }
 
+    /// The user clicked a place in the bars of a sound of the chat on screen, `to` of the
+    /// way through it (0 to 1): it goes on from there, or starts there.
+    pub fn seek_media(&mut self, message: &Message, part: MediaPart, to: f32) {
+        let Some(target) = self.attach_target() else {
+            return;
+        };
+        let Some(tab) = self.tabs.iter().find(|tab| tab.handle.id() == target.account) else {
+            return;
+        };
+        let key = MediaKey { account: target.account, chat: target.chat.clone(), id: message.id.clone(), part };
+        if self.opened.ask_at(key, message, to) {
+            tab.handle.fetch_media(&target.chat, &message.id, part);
+        }
+    }
+
+    /// The sound that plays on after its chat left the screen: whose chat it is of, by the
+    /// best name known, and how far it is, from 0 to 1. `None` while its chat is on screen
+    /// (its own bars show it there) and for the sound of a status.
+    pub fn sound_elsewhere(&mut self) -> Option<SoundElsewhere> {
+        let (key, done) = self.opened.playing()?;
+        if key.chat == Jid::new(Jid::STATUS) {
+            return None;
+        }
+        let (account, chat) = (key.account, key.chat.clone());
+        if self
+            .current_chat()
+            .is_some_and(|(tab, on_screen)| self.tabs[tab].handle.id() == account && *on_screen == chat)
+        {
+            return None;
+        }
+        // The name is read from the archive once for each sound, not for each frame.
+        if !self.sound_named.as_ref().is_some_and(|(of, at, _)| *of == account && *at == chat) {
+            self.sound_named = Some((account, chat.clone(), self.caller_name(account, &chat)));
+        }
+        let name = self.sound_named.as_ref().map(|(_, _, name)| name.clone())?;
+        Some(SoundElsewhere { account, chat, name, done })
+    }
+
     /// Where the picture or video on show stands among the ones of its chat (1 is the
     /// oldest) and how many there are.
     pub fn viewed_place(&self) -> Option<(u64, u64)> {
@@ -2515,6 +2570,8 @@ impl Model {
                 if !matches!(talk.stage, TalkStage::Live(_)) {
                     talk.stage = TalkStage::Live(std::time::Instant::now());
                 }
+                // Answered: it rings no more.
+                talk.tone = None;
                 // A microphone closed while it rang is told now that somebody listens.
                 if talk.muted
                     && let Some(id) = talk.id.clone()
@@ -2556,6 +2613,8 @@ impl Model {
             self.notice = Some("Termine a ligação atual antes de começar outra.".to_owned());
             return None;
         }
+        // A sound of a message that was playing gives way to the call.
+        self.opened.stop_sound();
         if self.pretend_sound {
             return Some(crate::talk::Rig::pretend());
         }
@@ -2603,6 +2662,7 @@ impl Model {
             muted: false,
             leaving: false,
             rig,
+            tone: None,
             sight,
         });
     }
@@ -2644,6 +2704,13 @@ impl Model {
         let account = self.tabs[tab].handle.id();
         let name = self.caller_name(account, chat);
         self.tabs[tab].handle.place_call(chat, audio, pictures);
+        // Heard until somebody answers: without it nothing tells that the call is going.
+        let tone = if self.pretend_sound {
+            None
+        } else {
+            let (rate, samples) = crate::chime::ringback();
+            crate::speaker::Playing::tone(rate, samples)
+        };
         self.talk = Some(Talk {
             account,
             id: None,
@@ -2654,6 +2721,7 @@ impl Model {
             muted: false,
             leaving: false,
             rig,
+            tone,
             sight,
         });
     }
@@ -2691,7 +2759,10 @@ impl Model {
             }
             // It has not left yet: it is ended when its id comes. The microphone stays
             // open until then, which is a moment.
-            None => talk.leaving = true,
+            None => {
+                talk.leaving = true;
+                talk.tone = None;
+            }
         }
     }
 

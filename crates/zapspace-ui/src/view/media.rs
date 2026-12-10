@@ -25,7 +25,7 @@ use super::icons::{self, Icon};
 use super::paint::{self, FAILED_RED};
 use crate::fonts;
 use crate::format;
-use crate::open::Busy;
+use crate::open::{Busy, Speed};
 use crate::theme::{Palette, mix, on_color};
 
 /// How far a picture sits from the edge of its bubble.
@@ -244,6 +244,45 @@ impl Plan<'_> {
     /// A sound and nothing else: its time fits at the end of the line that says how long it is.
     pub fn is_sound(&self) -> bool {
         matches!(self.face, Face::Sound { .. })
+    }
+
+    /// Where in the sound a click at `at` on its card in `rect` falls, from 0 to 1 of the
+    /// way through it: `None` outside its bars (on the disc, which plays and stops), and
+    /// for what is not a sound that is all here.
+    pub fn sound_place(&self, rect: Rect, at: Pos2) -> Option<f32> {
+        if !self.is_sound() || self.phase != Phase::Done {
+            return None;
+        }
+        let left = rect.left() + 54.0;
+        let count = (((rect.right() - left).max(0.0) / BAR_STEP) as usize).min(MAX_BARS);
+        let width = count as f32 * BAR_STEP;
+        // The bars only, not the line under them that says how long it is.
+        let inside = count > 0 && (left..=left + width).contains(&at.x) && at.y <= rect.top() + 28.0;
+        inside.then(|| ((at.x - left) / width).clamp(0.0, 1.0))
+    }
+
+    /// Where the button of the speed is on the card of a sound in `rect`: on the line under
+    /// its bars, after how long it is. It is there while the sound plays.
+    pub fn speed_button(&self, rect: Rect) -> Option<Rect> {
+        (self.is_sound() && self.phase == Phase::Done)
+            .then(|| Rect::from_min_size(pos2(rect.left() + 54.0 + 40.0, rect.bottom() - 16.0), vec2(40.0, 17.0)))
+    }
+
+    /// Paints the button of the speed on the card of a sound that plays: how fast, and a
+    /// click makes it faster.
+    pub fn paint_speed(&self, painter: &Painter, palette: &Palette, rect: Rect, accent: Color32, speed: Speed) {
+        let Some(button) = self.speed_button(rect) else {
+            return;
+        };
+        let fast = speed != Speed::One;
+        painter.rect_filled(button, 8.5, if fast { accent } else { palette.text.gamma_multiply(0.12) });
+        painter.text(
+            button.center(),
+            eframe::egui::Align2::CENTER_CENTER,
+            speed.label(),
+            fonts::semibold(11.0),
+            if fast { on_color(accent) } else { palette.text },
+        );
     }
 
     /// Paints the card of a sound or of a file into `rect`. `accent` is the colour of the account, and
@@ -648,6 +687,7 @@ mod tests {
             text: None,
             status: DeliveryStatus::Sent,
             edited: false,
+            forwarded: false,
             media,
             raw: None,
             quote: None,
@@ -690,6 +730,23 @@ mod tests {
         assert_eq!(size_of(MessageKind::Voice, MediaInfo::default(), 260.0), vec2(236.0, 46.0));
         assert_eq!(size_of(MessageKind::Document, MediaInfo::default(), 260.0), vec2(236.0, 58.0));
         assert_eq!(size_of(MessageKind::Audio, MediaInfo::default(), 620.0), SOUND_SIZE);
+
+        // A click in the bars of a sound is a place in it; one on its disc is not.
+        let voice = message(MessageKind::Voice, Some(MediaInfo { duration_ms: 60_000, ..MediaInfo::default() }));
+        let card = plan(&voice, 400.0, 12.0).unwrap();
+        let rect = Rect::from_min_size(pos2(100.0, 50.0), card.size);
+        assert_eq!(card.sound_place(rect, pos2(121.0, 70.0)), None);
+        assert_eq!(card.sound_place(rect, pos2(154.0, 60.0)), Some(0.0));
+        let width = (((rect.right() - 154.0) / BAR_STEP) as usize).min(MAX_BARS) as f32 * BAR_STEP;
+        let middle = card.sound_place(rect, pos2(154.0 + width / 2.0, 60.0)).unwrap();
+        assert!((middle - 0.5).abs() < 0.01, "{middle}");
+        assert_eq!(card.sound_place(rect, pos2(160.0, 92.0)), None, "the line under the bars");
+        // The button of the speed is on that line, clear of the bars and of the disc.
+        let button = card.speed_button(rect).unwrap();
+        assert!(rect.contains_rect(button.shrink(1.0)) && button.left() > 154.0 + 30.0);
+        assert_eq!(card.sound_place(rect, button.center()), None);
+        let file = message(MessageKind::Document, Some(MediaInfo::default()));
+        assert_eq!(plan(&file, 400.0, 12.0).unwrap().sound_place(rect, pos2(160.0, 60.0)), None);
         assert_eq!(size_of(MessageKind::Document, MediaInfo::default(), 620.0), FILE_SIZE);
     }
 
