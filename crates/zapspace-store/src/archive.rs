@@ -630,6 +630,48 @@ impl Archive {
         Ok(())
     }
 
+    /// Calls the groups that have a chat here by these names, and says which of them
+    /// were called something else, or nothing. A group that has no chat is not given
+    /// one: the account may be in groups it never opened.
+    pub fn name_groups(&self, names: &[(Jid, String)]) -> Result<Vec<Jid>, StoreError> {
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut renamed = Vec::new();
+        let mut conn = self.write();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        {
+            let mut rename = tx.prepare_cached(
+                "UPDATE chat SET name = :name WHERE jid = :jid AND is_group = 1 AND name IS NOT :name",
+            )?;
+            for (jid, name) in names {
+                let name = name.trim();
+                if name.is_empty() || !jid.is_group() {
+                    continue;
+                }
+                if rename.execute(named_params! { ":jid": jid.as_str(), ":name": name })? > 0 {
+                    renamed.push(jid.clone());
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(renamed)
+    }
+
+    /// Which of these chats are groups that nothing here says the name of.
+    pub fn unnamed_groups(&self, among: &[Jid]) -> Result<Vec<Jid>, StoreError> {
+        let conn = self.read();
+        let mut named = conn
+            .prepare_cached("SELECT 1 FROM chat WHERE jid = ?1 AND is_group = 1 AND trim(COALESCE(name, '')) = ''")?;
+        let mut unnamed = Vec::new();
+        for jid in among.iter().filter(|jid| jid.is_group()) {
+            if named.exists([jid.as_str()])? {
+                unnamed.push(jid.clone());
+            }
+        }
+        Ok(unnamed)
+    }
+
     /// Moves an outgoing message forward (sent, delivered, read…). Returns
     /// whether anything changed; a status that would go backwards is ignored.
     pub fn set_status(&self, chat: &Jid, id: &MessageId, status: DeliveryStatus) -> Result<bool, StoreError> {
@@ -2011,6 +2053,48 @@ mod tests {
             push_name: push.map(str::to_owned),
             phone: phone.map(str::to_owned),
         }
+    }
+
+    #[test]
+    fn a_group_is_named_once_it_has_a_chat_and_only_then() {
+        let (_dir, archive) = open_temp();
+        let family = Jid::from("120363000000000001@g.us");
+        let work = Jid::from("120363000000000002@g.us");
+        let never_opened = Jid::from("120363000000000003@g.us");
+        let person = Jid::from("5511955556666@s.whatsapp.net");
+        archive
+            .ingest(
+                Origin::Live,
+                &[
+                    text(family.as_str(), "m1", 10, false, "oi"),
+                    text(work.as_str(), "m2", 20, false, "bom dia"),
+                    text(person.as_str(), "m3", 30, false, "olá"),
+                ],
+            )
+            .unwrap();
+        let mut known = ChatMeta::new(work.clone());
+        known.name = Some("Obras".to_owned());
+        archive.upsert_chats(&[known]).unwrap();
+        let everything = [family.clone(), work.clone(), never_opened.clone(), person.clone()];
+        assert_eq!(archive.unnamed_groups(&everything).unwrap(), vec![family.clone()]);
+
+        let names = [
+            (family.clone(), " Asterios ".to_owned()),
+            (work.clone(), "Obras".to_owned()),
+            (never_opened.clone(), "Condomínio".to_owned()),
+            (person.clone(), "não é grupo".to_owned()),
+        ];
+        // Only the one that was called nothing is news.
+        assert_eq!(archive.name_groups(&names).unwrap(), vec![family.clone()]);
+        assert_eq!(archive.chat(&family).unwrap().unwrap().name.as_deref(), Some("Asterios"));
+        assert_eq!(archive.chat(&never_opened).unwrap(), None);
+        assert_eq!(archive.chat(&person).unwrap().unwrap().name, None);
+        assert!(archive.unnamed_groups(&everything).unwrap().is_empty());
+        assert!(archive.name_groups(&names).unwrap().is_empty());
+
+        // Another name later takes the place of the one before.
+        assert_eq!(archive.name_groups(&[(work.clone(), "Obras 2027".to_owned())]).unwrap(), vec![work.clone()]);
+        assert_eq!(archive.chat(&work).unwrap().unwrap().name.as_deref(), Some("Obras 2027"));
     }
 
     #[test]
