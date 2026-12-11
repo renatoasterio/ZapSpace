@@ -81,7 +81,9 @@ pub fn show(ui: &mut Ui, model: &mut Model) -> Option<Action> {
         Stroke::new(1.0, palette.line),
     );
     controls_ui.add_space(8.0);
-    if control(&mut controls_ui, Icon::Plus, "Adicionar", "Adicionar um número", &palette).clicked() {
+    if control(&mut controls_ui, Icon::Plus, "Adicionar", "Adicionar um número ou uma conta do Telegram", &palette)
+        .clicked()
+    {
         action = Some(Action::Add);
     }
     if control(&mut controls_ui, Icon::Sliders, "Contas", "Gerenciar as contas", &palette).clicked() {
@@ -204,7 +206,7 @@ fn account(ui: &mut Ui, model: &Model, index: usize, palette: &Palette) -> (Resp
     let selected = model.scope == Scope::Account(index);
     let color = account_color(tab.profile.color);
     let (response, tile) = item(ui, selected, palette, color);
-    let status = format::status_label(&tab.link);
+    let status = format::status_label(tab.profile.channel, &tab.link);
     response.widget_info(|| {
         let unread = if tab.unread.chats > 0 { format!(", {} não lida(s)", tab.unread.chats) } else { String::new() };
         WidgetInfo::selected(Role::Tab, true, selected, format!("{}, {}{unread}", tab.profile.label, status))
@@ -233,6 +235,12 @@ fn account(ui: &mut Ui, model: &Model, index: usize, palette: &Palette) -> (Resp
         if tab.unread.chats > 0 {
             badge(ui, tile, tab.unread.chats, palette);
         }
+        if model.mixed_channels() {
+            // Which service the account is of, at the corner the state leaves free.
+            let mark = tile.left_bottom() + vec2(2.0, -2.0);
+            ui.painter().circle_filled(mark, 8.5, palette.rail);
+            icons::draw(ui.painter(), mark, 11.0, icons::of_channel(tab.profile.channel), palette.text);
+        }
     }
     let response = response.on_hover_text(hover_text(tab));
     let mut chosen = None;
@@ -247,7 +255,9 @@ fn account(ui: &mut Ui, model: &Model, index: usize, palette: &Palette) -> (Resp
             ui.close();
         }
         menu::rule(ui, palette);
-        if menu::item(ui, palette, Icon::Gear, "Configurações do WhatsApp…") {
+        if tab.profile.channel.caps().remote_settings
+            && menu::item(ui, palette, Icon::Gear, "Configurações do WhatsApp…")
+        {
             chosen = Some(Action::Settings(index));
             ui.close();
         }
@@ -286,6 +296,10 @@ fn badge(ui: &Ui, tile: Rect, count: u32, palette: &Palette) {
 
 fn hover_text(tab: &AccountTab) -> String {
     let mut text = tab.profile.label.clone();
+    if tab.profile.channel != zapspace_model::Channel::WhatsApp {
+        text.push('\n');
+        text.push_str(format::channel_name(tab.profile.channel));
+    }
     if let Some(phone) = tab.profile.phone.as_deref() {
         text.push('\n');
         text.push_str(&format::pretty_digits(phone));
@@ -293,7 +307,7 @@ fn hover_text(tab: &AccountTab) -> String {
     text.push('\n');
     text.push_str(&match tab.history {
         Some(percent) if matches!(tab.link, LinkState::Connecting) => format!("Sincronizando o histórico: {percent}%"),
-        _ => format::status_label(&tab.link).to_owned(),
+        _ => format::status_label(tab.profile.channel, &tab.link).to_owned(),
     });
     if tab.unread.chats > 0 {
         text.push_str(&format!("\n{} conversa(s) não lida(s), {} mensagem(ns)", tab.unread.chats, tab.unread.messages));

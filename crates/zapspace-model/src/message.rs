@@ -144,6 +144,163 @@ pub struct Message {
     /// The message this one answers, when it answers one.
     #[serde(default)]
     pub quote: Option<Quote>,
+    /// What else the service said of it, for the services that say more: how its
+    /// words are dressed, the buttons under it, how many saw it.
+    #[serde(default)]
+    pub extra: Option<Extra>,
+}
+
+/// What a message carries beyond its words and its attachment. Kept as one small
+/// JSON text beside the message; what is empty is not written.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Extra {
+    /// How stretches of the text are dressed, in the order they start.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spans: Vec<Span>,
+    /// The buttons shown under the message, row by row.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub buttons: Vec<Vec<Button>>,
+    /// What the message does to the keyboard of ready answers over the text box.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keyboard: Option<Keyboard>,
+    /// How many times it was seen, for a post of a channel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub views: Option<u32>,
+    /// The topic it belongs to, in a group that has them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic: Option<String>,
+    /// Who signed a post of a channel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
+}
+
+impl Extra {
+    pub fn is_empty(&self) -> bool {
+        self.spans.is_empty()
+            && self.buttons.is_empty()
+            && self.keyboard.is_none()
+            && self.views.is_none()
+            && self.topic.is_none()
+            && self.signature.is_none()
+    }
+
+    /// `None` when there is nothing to keep.
+    pub fn or_none(self) -> Option<Self> {
+        (!self.is_empty()).then_some(self)
+    }
+}
+
+impl fmt::Debug for Extra {
+    // Button labels and link addresses are message content.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Extra")
+            .field("spans", &self.spans.len())
+            .field("button_rows", &self.buttons.len())
+            .field("views", &self.views)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A stretch of a message's text and how it is shown. `start` and `len` count bytes of
+/// the text as it is kept (UTF-8), and both fall between characters.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Span {
+    pub start: u32,
+    pub len: u32,
+    pub style: SpanStyle,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SpanStyle {
+    Bold,
+    Italic,
+    Underline,
+    Strike,
+    /// Fixed-width, inside a line.
+    Code,
+    /// Fixed-width, a block of its own.
+    Pre,
+    /// Hidden until it is clicked.
+    Spoiler,
+    Quote,
+    /// The words open this address, which they do not show.
+    Link(String),
+    /// The words are a name chosen on the service ("@name"), a command for a program
+    /// ("/start") or an address: something to click that is what it says.
+    Mention,
+    Command,
+    Url,
+}
+
+impl fmt::Debug for SpanStyle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Bold => "Bold",
+            Self::Italic => "Italic",
+            Self::Underline => "Underline",
+            Self::Strike => "Strike",
+            Self::Code => "Code",
+            Self::Pre => "Pre",
+            Self::Spoiler => "Spoiler",
+            Self::Quote => "Quote",
+            Self::Link(_) => "Link",
+            Self::Mention => "Mention",
+            Self::Command => "Command",
+            Self::Url => "Url",
+        })
+    }
+}
+
+/// One button of a message, or of the keyboard of ready answers.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Button {
+    pub text: String,
+    pub action: ButtonAction,
+}
+
+impl fmt::Debug for Button {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Button({})", self.action.name())
+    }
+}
+
+/// What pressing a button does.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ButtonAction {
+    /// Tells the program which button it was, with these bytes; the program answers
+    /// with a notice, or by changing the message.
+    Callback(Vec<u8>),
+    /// Opens an address in the browser.
+    Url(String),
+    /// Sends the button's own words as a message.
+    Say,
+    /// Something this app does not do (a mini app, a payment, a game): it is shown
+    /// and cannot be pressed.
+    Unsupported,
+}
+
+impl ButtonAction {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Callback(_) => "callback",
+            Self::Url(_) => "url",
+            Self::Say => "say",
+            Self::Unsupported => "unsupported",
+        }
+    }
+}
+
+/// What a message does to the keyboard of ready answers of its chat.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Keyboard {
+    /// Shows these rows over the text box.
+    Show {
+        rows: Vec<Vec<Button>>,
+        /// It goes away once one of its buttons is pressed.
+        once: bool,
+    },
+    /// Takes away the one that was there.
+    Hide,
 }
 
 /// What a message says of the one it answers: enough to show it above the answer and
@@ -222,6 +379,22 @@ mod tests {
     }
 
     #[test]
+    fn what_comes_with_a_message_is_written_without_what_is_empty() {
+        assert!(Extra::default().is_empty() && Extra::default().or_none().is_none());
+        let seen = Extra { views: Some(1200), ..Extra::default() };
+        assert_eq!(serde_json::to_string(&seen).unwrap(), r#"{"views":1200}"#);
+        let dressed = Extra {
+            spans: vec![Span { start: 0, len: 4, style: SpanStyle::Bold }],
+            buttons: vec![vec![Button { text: "Sim".into(), action: ButtonAction::Callback(vec![1, 2]) }]],
+            keyboard: Some(Keyboard::Hide),
+            ..Extra::default()
+        };
+        let text = serde_json::to_string(&dressed).unwrap();
+        assert_eq!(serde_json::from_str::<Extra>(&text).unwrap(), dressed);
+        assert_eq!(serde_json::from_str::<Extra>("{}").unwrap(), Extra::default());
+    }
+
+    #[test]
     fn codes_round_trip() {
         for kind in [
             MessageKind::Text,
@@ -269,8 +442,14 @@ mod tests {
             media: None,
             raw: None,
             quote: None,
+            extra: Some(Extra {
+                buttons: vec![vec![Button { text: "senha do cofre".into(), action: ButtonAction::Say }]],
+                spans: vec![Span { start: 0, len: 5, style: SpanStyle::Link("https://banco.example/senha".into()) }],
+                ..Extra::default()
+            }),
         };
         let shown = format!("{message:?}");
+        assert!(!shown.contains("cofre") && !shown.contains("banco"));
         assert!(!shown.contains("senha"));
         assert!(!shown.contains("Maria"));
         assert!(shown.contains("text_len"));
@@ -287,6 +466,15 @@ pub enum Change {
     /// Somebody (not necessarily the author) answered it with an emoji, or, with `None`,
     /// took their emoji back. One person has one reaction on a message.
     Reacted(Option<String>),
+    /// The service says what the message is now: its words and what comes with them
+    /// (see [`Extra`]), which replace what was kept. `edited` is whether the author
+    /// changed it; a program moving its own buttons does not count.
+    Rewritten { text: Option<String>, extra: Option<Extra>, edited: bool },
+    /// The service says how the message is answered now, as totals: they replace
+    /// every reaction kept for it.
+    ReactionsSet(Vec<Reaction>),
+    /// The service says how many saw it.
+    Seen(u32),
 }
 
 /// The people who answered a message with the same emoji.
@@ -305,6 +493,9 @@ impl fmt::Debug for Change {
             Self::Edited(_) => "Edited",
             Self::Revoked => "Revoked",
             Self::Reacted(_) => "Reacted",
+            Self::Rewritten { .. } => "Rewritten",
+            Self::ReactionsSet(_) => "ReactionsSet",
+            Self::Seen(_) => "Seen",
         })
     }
 }

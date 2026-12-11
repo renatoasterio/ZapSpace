@@ -17,19 +17,23 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::sleep;
 use zapspace_model::{
-    AccountId, Change, ChatMeta, ContactInfo, DeliveryStatus, FetchError, Jid, LinkPreview, LinkState, MediaInfo,
-    MediaPart, Message, MessageChange, MessageId, MessageKind, Origin, PairingPrompt, Timestamp,
+    AccountId, Change, ChatFlags, ChatMeta, CodeVia, ContactInfo, DeliveryStatus, FetchError, Jid, LinkPreview,
+    LinkState, LoginAsk, LoginInput, LoginProblem, LoginStep, MediaInfo, MediaPart, Message, MessageChange, MessageId,
+    MessageKind, Origin, PairingPrompt, Secret, Timestamp,
 };
 
 use crate::{
-    AccountContext, Backend, CallAudio, CallNotice, CallState, Command, Committed, Event, Profile, Session,
-    StatusAudience,
+    AccountContext, Backend, BotCommand, ButtonAnswer, CallAudio, CallNotice, CallState, Command, Committed, Event,
+    Profile, Session, Sponsored, StatusAudience,
 };
 
 /// The mock [`Backend`]. Cheap to clone; clones share the same servers.
 #[derive(Clone, Default)]
 pub struct MockBackend {
     servers: Arc<Mutex<HashMap<AccountId, Arc<MockServer>>>>,
+    /// When set, every account of this backend is entered step by step, this way,
+    /// and has its messages numbered by the server: the manners of Telegram.
+    stepwise: Option<MockLogin>,
 }
 
 impl MockBackend {
@@ -37,9 +41,25 @@ impl MockBackend {
         Self::default()
     }
 
+    /// A backend whose accounts behave as Telegram's do: entered step by step (see
+    /// [`MockLogin`]), with the messages numbered by the server.
+    pub fn stepwise(login: MockLogin) -> Self {
+        Self { servers: Arc::default(), stepwise: Some(login) }
+    }
+
     /// The fake server of one account, created on first use.
     pub fn server(&self, account: AccountId) -> Arc<MockServer> {
-        lock(&self.servers).entry(account).or_default().clone()
+        lock(&self.servers)
+            .entry(account)
+            .or_insert_with(|| {
+                let server = Arc::new(MockServer::default());
+                if let Some(login) = &self.stepwise {
+                    server.set_login(login.clone());
+                    server.number_messages(1);
+                }
+                server
+            })
+            .clone()
     }
 }
 
@@ -47,6 +67,11 @@ impl Backend for MockBackend {
     fn start(&self, context: AccountContext) -> Session {
         let server = self.server(context.id);
         server.lock().pair_phones.push(context.pair_phone.clone());
+        if let Some(credential) = context.credential.clone() {
+            let mut inner = server.lock();
+            inner.credentials.push(credential.clone());
+            inner.app_credential = Some(credential);
+        }
         let (commands, command_rx) = mpsc::channel(64);
         let (event_tx, events) = mpsc::channel(256);
         let task = tokio::spawn(run(server, command_rx, event_tx));
@@ -145,6 +170,7 @@ struct Inner {
     read: Vec<(Jid, Vec<MessageId>)>,
     logouts: u32,
     pair_phones: Vec<Option<String>>,
+    credentials: Vec<zapspace_model::Secret>,
     /// What the server gives back for a download, by the `raw` of the message
     /// and the part asked for.
     files: HashMap<(Vec<u8>, MediaPart), Arc<[u8]>>,
@@ -170,6 +196,59 @@ struct Inner {
     /// The phone's address book, and how many times it was asked for.
     address_book: Vec<ContactInfo>,
     address_book_asks: u32,
+    /// When set, the account is entered step by step, as on Telegram.
+    login: Option<MockLogin>,
+    /// The application's values the account was last given, as a real backend keeps them.
+    app_credential: Option<Secret>,
+    /// What was typed at each step of a login, in order.
+    login_inputs: Vec<LoginInput>,
+    /// When set, the server numbers what is sent: the next number it gives.
+    next_number: Option<u64>,
+    /// What each chat has from before what was handed over, oldest first.
+    older: HashMap<Jid, Vec<Message>>,
+    history_asks: Vec<(Jid, Option<MessageId>)>,
+    typing: Vec<Jid>,
+    /// Who answers by each name, and how the chat is told.
+    handles: HashMap<String, ChatMeta>,
+    joined: Vec<Jid>,
+    pressed: Vec<(Jid, MessageId, Vec<u8>)>,
+    button_answer: ButtonAnswer,
+    /// What happens to a message when one of its buttons is pressed.
+    on_press: Option<Change>,
+    bot_commands: HashMap<Jid, Vec<BotCommand>>,
+    sponsored: HashMap<Jid, Vec<Sponsored>>,
+    sponsored_seen: Vec<Vec<u8>>,
+    sponsored_clicked: Vec<Vec<u8>>,
+}
+
+/// How an account that is entered step by step answers.
+#[derive(Clone, Debug)]
+pub struct MockLogin {
+    /// The code the server "sends".
+    pub code: String,
+    /// The password asked after the code or the scan, when the account has one, and
+    /// what the user wrote to remember it by.
+    pub password: Option<(String, Option<String>)>,
+    /// The application's values the server does not know.
+    pub bad_credential: Option<String>,
+    /// A phone number the server banned.
+    pub banned_phone: Option<String>,
+    /// After this many wrong codes, nothing is taken for [`MockLogin::wait_secs`].
+    pub tries: u32,
+    pub wait_secs: u32,
+}
+
+impl Default for MockLogin {
+    fn default() -> Self {
+        Self {
+            code: "12345".into(),
+            password: None,
+            bad_credential: None,
+            banned_phone: None,
+            tries: 3,
+            wait_secs: 120,
+        }
+    }
 }
 
 impl Default for Inner {
@@ -205,6 +284,7 @@ impl Default for Inner {
             read: Vec::new(),
             logouts: 0,
             pair_phones: Vec::new(),
+            credentials: Vec::new(),
             files: HashMap::new(),
             fetched: Vec::new(),
             cancelled: std::collections::HashSet::new(),
@@ -221,6 +301,22 @@ impl Default for Inner {
             numbers: HashMap::new(),
             address_book: Vec::new(),
             address_book_asks: 0,
+            login: None,
+            app_credential: None,
+            login_inputs: Vec::new(),
+            next_number: None,
+            older: HashMap::new(),
+            history_asks: Vec::new(),
+            typing: Vec::new(),
+            handles: HashMap::new(),
+            joined: Vec::new(),
+            pressed: Vec::new(),
+            button_answer: ButtonAnswer::default(),
+            on_press: None,
+            bot_commands: HashMap::new(),
+            sponsored: HashMap::new(),
+            sponsored_seen: Vec::new(),
+            sponsored_clicked: Vec::new(),
         }
     }
 }
@@ -239,6 +335,9 @@ enum Inject {
     Kill,
     Panic,
     LogOut,
+    ReadThrough(Jid, MessageId),
+    Gone(Option<Jid>, Vec<MessageId>),
+    Typing(Jid, Option<Jid>, Option<String>),
 }
 
 impl MockServer {
@@ -285,8 +384,17 @@ impl MockServer {
     }
 
     pub fn set_profile(&self, phone: &str, push_name: &str) {
-        self.lock().profile =
-            Profile { phone: Some(phone.to_owned()), push_name: Some(push_name.to_owned()), business: Some(false) };
+        self.lock().profile = Profile {
+            phone: Some(phone.to_owned()),
+            push_name: Some(push_name.to_owned()),
+            business: Some(false),
+            address: None,
+        };
+    }
+
+    /// The address the account writes under, on a service where it is not the phone number's.
+    pub fn set_address(&self, address: &Jid) {
+        self.lock().profile.address = Some(address.clone());
     }
 
     /// How long the fake network takes for each step.
@@ -581,6 +689,109 @@ impl MockServer {
     pub fn pair_phones(&self) -> Vec<Option<String>> {
         self.lock().pair_phones.clone()
     }
+
+    /// Every credential a session was started with, in order. A start without one
+    /// leaves nothing here.
+    pub fn credentials(&self) -> Vec<zapspace_model::Secret> {
+        self.lock().credentials.clone()
+    }
+
+    // -- the manners of a service that is entered step by step ----------------
+
+    /// Makes the account one that is entered step by step: the application's values,
+    /// then a code to scan or the phone number, the code and the password.
+    pub fn set_login(&self, login: MockLogin) {
+        self.lock().login = Some(login);
+    }
+
+    /// The application's values the account holds, as if given in an earlier run.
+    pub fn set_app_credential(&self, credential: &str) {
+        self.lock().app_credential = Some(Secret::new(credential));
+    }
+
+    /// What was typed at each step of a login, in order.
+    pub fn login_inputs(&self) -> Vec<LoginInput> {
+        self.lock().login_inputs.clone()
+    }
+
+    /// From now on the server numbers what is sent, starting here, as Telegram does.
+    pub fn number_messages(&self, from: u64) {
+        self.lock().next_number = Some(from);
+    }
+
+    /// What a chat has from before what was handed over, oldest first: given a page at
+    /// a time when asked for.
+    pub fn set_older(&self, chat: &Jid, messages: Vec<Message>) {
+        self.lock().older.insert(chat.clone(), messages);
+    }
+
+    /// The pages of history asked for: the chat and the message they were to end before.
+    pub fn history_asks(&self) -> Vec<(Jid, Option<MessageId>)> {
+        self.lock().history_asks.clone()
+    }
+
+    /// The chats the app said the user was writing in, once for each time it said so.
+    pub fn typing_log(&self) -> Vec<Jid> {
+        self.lock().typing.clone()
+    }
+
+    /// Makes `handle` (without "@") the name of a chat, told as `meta` when it is found.
+    pub fn set_handle(&self, handle: &str, meta: ChatMeta) {
+        self.lock().handles.insert(handle.to_lowercase(), meta);
+    }
+
+    pub fn joined(&self) -> Vec<Jid> {
+        self.lock().joined.clone()
+    }
+
+    /// The buttons pressed: where, under which message, and what each held.
+    pub fn pressed(&self) -> Vec<(Jid, MessageId, Vec<u8>)> {
+        self.lock().pressed.clone()
+    }
+
+    /// What a program answers to a button, and what it does to the message it is under.
+    pub fn answer_buttons(&self, answer: ButtonAnswer, change: Option<Change>) {
+        let mut inner = self.lock();
+        inner.button_answer = answer;
+        inner.on_press = change;
+    }
+
+    pub fn set_bot_commands(&self, bot: &Jid, commands: Vec<BotCommand>) {
+        self.lock().bot_commands.insert(bot.clone(), commands);
+    }
+
+    pub fn set_sponsored(&self, channel: &Jid, posts: Vec<Sponsored>) {
+        self.lock().sponsored.insert(channel.clone(), posts);
+    }
+
+    /// The sponsored messages the app said were on screen, and the ones it said were clicked.
+    pub fn sponsored_log(&self) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+        let inner = self.lock();
+        (inner.sponsored_seen.clone(), inner.sponsored_clicked.clone())
+    }
+
+    /// The other side read what the account sent, up to this message.
+    pub fn read_through(&self, chat: &Jid, through: &MessageId) {
+        self.inject(Inject::ReadThrough(chat.clone(), through.clone()));
+    }
+
+    /// The service says these messages are no more.
+    pub fn gone(&self, chat: Option<&Jid>, ids: &[MessageId]) {
+        self.inject(Inject::Gone(chat.cloned(), ids.to_vec()));
+    }
+
+    /// Somebody is writing in a chat.
+    pub fn typing(&self, chat: &Jid, who: Option<&Jid>, name: Option<&str>) {
+        self.inject(Inject::Typing(chat.clone(), who.cloned(), name.map(str::to_owned)));
+    }
+
+    /// The id a message sent now would get: the server's number when it numbers them.
+    fn numbered(&self) -> Option<MessageId> {
+        let mut inner = self.lock();
+        let number = inner.next_number?;
+        inner.next_number = Some(number + 1);
+        Some(MessageId::new(number.to_string()))
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -626,7 +837,23 @@ async fn session(
         return None;
     }
 
-    if !server.is_linked() {
+    if !server.is_linked() && server.lock().login.is_some() {
+        if !step_login(server, commands, inject, events).await? {
+            return Some(());
+        }
+        sleep(server.latency()).await;
+        let (profile, history) = {
+            let mut inner = server.lock();
+            inner.linked = true;
+            (inner.profile.clone(), mem::take(&mut inner.history_on_link))
+        };
+        events.send(Event::Profile(profile)).await.ok()?;
+        go_online(server, events).await?;
+        if !history.is_empty() {
+            events.send(Event::Messages { origin: Origin::History, messages: history, committed: None }).await.ok()?;
+            events.send(Event::HistoryProgress(100)).await.ok()?;
+        }
+    } else if !server.is_linked() {
         let attempt = server.starts();
         let qr = PairingPrompt::Qr(format!("mock-qr-{attempt}"));
         events.send(Event::State(LinkState::Pairing(qr))).await.ok()?;
@@ -676,6 +903,143 @@ async fn session(
         };
         if matches!(flow, Flow::Stop) {
             return Some(());
+        }
+    }
+}
+
+/// Where a step-by-step login stands.
+enum Step {
+    Credentials,
+    Qr,
+    Phone,
+    Code(String),
+    Password,
+}
+
+/// Enters an account step by step, as [`MockLogin`] says. `Some(true)` when it is in,
+/// `Some(false)` when the session was told to stop first.
+async fn step_login(
+    server: &Arc<MockServer>,
+    commands: &mut mpsc::Receiver<Command>,
+    inject: &mut mpsc::UnboundedReceiver<Inject>,
+    events: &mpsc::Sender<Event>,
+) -> Option<bool> {
+    let login = server.lock().login.clone()?;
+    let known = |credential: &Secret| login.bad_credential.as_deref() != Some(credential.expose());
+    let after_code = || if login.password.is_some() { Some(Step::Password) } else { None };
+    let (mut step, mut problem) = match server.lock().app_credential.clone() {
+        Some(credential) if known(&credential) => (Step::Qr, None),
+        Some(_) => (Step::Credentials, Some(LoginProblem::BadCredentials)),
+        None => (Step::Credentials, None),
+    };
+    let mut wrong = 0u32;
+    let mut codes = 0u32;
+    loop {
+        let prompt = match &step {
+            Step::Qr => {
+                codes += 1;
+                PairingPrompt::Qr(format!("tg://login?token=mock-{}-{codes}", server.starts()))
+            }
+            Step::Credentials => PairingPrompt::Ask(LoginAsk { step: LoginStep::Credentials, problem, busy: false }),
+            Step::Phone => PairingPrompt::Ask(LoginAsk { step: LoginStep::Phone, problem, busy: false }),
+            Step::Code(phone) => PairingPrompt::Ask(LoginAsk {
+                step: LoginStep::Code {
+                    sent_to: phone.clone(),
+                    via: CodeVia::App,
+                    length: u8::try_from(login.code.len()).ok(),
+                },
+                problem,
+                busy: false,
+            }),
+            Step::Password => PairingPrompt::Ask(LoginAsk {
+                step: LoginStep::Password { hint: login.password.as_ref().and_then(|(_, hint)| hint.clone()) },
+                problem,
+                busy: false,
+            }),
+        };
+        let asked = prompt.clone();
+        events.send(Event::State(LinkState::Pairing(prompt))).await.ok()?;
+        problem = None;
+        let input = loop {
+            tokio::select! {
+                injected = inject.recv() => match injected? {
+                    Inject::Scan if matches!(step, Step::Qr) => break None,
+                    Inject::Kill => return None,
+                    Inject::Panic => panic!("the mock backend was told to panic"),
+                    Inject::Messages(messages) => server.lock().offline.extend(messages),
+                    _ => {}
+                },
+                command = commands.recv() => match command? {
+                    Command::Shutdown | Command::Logout => return Some(false),
+                    Command::Login(input) => break Some(input),
+                    other => other.not_here(),
+                },
+            }
+        };
+        // The answer is on its way: said so, which also makes the next state news even
+        // when it is the same question with the same complaint.
+        if let (Some(_), PairingPrompt::Ask(ask)) = (&input, asked) {
+            let busy = LoginAsk { problem: None, busy: true, ..ask };
+            events.send(Event::State(LinkState::Pairing(PairingPrompt::Ask(busy)))).await.ok()?;
+        }
+        sleep(server.latency()).await;
+        let Some(input) = input else {
+            // The code was scanned.
+            match after_code() {
+                Some(next) => step = next,
+                None => return Some(true),
+            }
+            continue;
+        };
+        server.lock().login_inputs.push(input.clone());
+        match (input, &step) {
+            (LoginInput::Credentials(credential), _) => {
+                if known(&credential) {
+                    server.lock().app_credential = Some(credential);
+                    step = Step::Qr;
+                } else {
+                    server.lock().app_credential = None;
+                    (step, problem) = (Step::Credentials, Some(LoginProblem::BadCredentials));
+                }
+            }
+            (_, Step::Credentials) => {}
+            (LoginInput::UseQr, _) => step = Step::Qr,
+            (LoginInput::UsePhone | LoginInput::StartOver, _) => step = Step::Phone,
+            (LoginInput::Phone(phone), Step::Phone) => {
+                let digits: String = phone.chars().filter(char::is_ascii_digit).collect();
+                if login.banned_phone.as_deref() == Some(digits.as_str()) {
+                    problem = Some(LoginProblem::Banned);
+                } else if digits.len() < 8 {
+                    problem = Some(LoginProblem::BadPhone);
+                } else {
+                    step = Step::Code(digits);
+                }
+            }
+            (LoginInput::Code(code), Step::Code(_)) => {
+                if wrong >= login.tries {
+                    problem = Some(LoginProblem::Wait(login.wait_secs));
+                } else if code.expose() == login.code {
+                    match after_code() {
+                        Some(next) => step = next,
+                        None => return Some(true),
+                    }
+                } else {
+                    wrong += 1;
+                    problem = Some(if wrong >= login.tries {
+                        LoginProblem::Wait(login.wait_secs)
+                    } else {
+                        LoginProblem::WrongCode
+                    });
+                }
+            }
+            (LoginInput::Password(password), Step::Password) => {
+                if login.password.as_ref().is_some_and(|(right, _)| right == password.expose()) {
+                    return Some(true);
+                }
+                problem = Some(LoginProblem::WrongPassword);
+            }
+            // An answer to a step that is not the one being asked: asked again.
+            _ => {}
         }
     }
 }
@@ -772,10 +1136,16 @@ async fn on_inject(server: &Arc<MockServer>, events: &mpsc::Sender<Event>, what:
             events.send(Event::State(LinkState::LoggedOut)).await.ok()?;
             return Some(Flow::Stop);
         }
+        Inject::ReadThrough(chat, through) => events.send(Event::ReadThrough { chat, through }).await.ok()?,
+        Inject::Gone(chat, ids) => events.send(Event::Gone { chat, ids, committed: None }).await.ok()?,
+        Inject::Typing(chat, who, name) => events.send(Event::Typing { chat, who, name }).await.ok()?,
         Inject::Scan => {}
     }
     Some(Flow::Continue)
 }
+
+/// How many messages a page of older history has.
+const MOCK_PAGE: usize = 30;
 
 /// The biggest sent file the mock server keeps to give back.
 const KEEP_SENT_BYTES: u64 = 24 * 1024 * 1024;
@@ -924,7 +1294,7 @@ async fn on_command(
             let reply = if fail {
                 Event::Rejected { chat, id }
             } else {
-                Event::Accepted { chat, id, timestamp: Timestamp::now(), raw: None }
+                Event::Accepted { chat, id, timestamp: Timestamp::now(), raw: None, server_id: server.numbered() }
             };
             events.send(reply).await.ok()?;
         }
@@ -946,7 +1316,7 @@ async fn on_command(
             let reply = if fail {
                 Event::Rejected { chat, id }
             } else {
-                Event::Accepted { chat, id, timestamp: Timestamp::now(), raw: None }
+                Event::Accepted { chat, id, timestamp: Timestamp::now(), raw: None, server_id: server.numbered() }
             };
             events.send(reply).await.ok()?;
         }
@@ -961,7 +1331,7 @@ async fn on_command(
             let reply = if fail {
                 Event::Rejected { chat, id }
             } else {
-                Event::Accepted { chat, id, timestamp: Timestamp::now(), raw }
+                Event::Accepted { chat, id, timestamp: Timestamp::now(), raw, server_id: server.numbered() }
             };
             events.send(reply).await.ok()?;
         }
@@ -1002,7 +1372,7 @@ async fn on_command(
                     server.lock().files.insert((raw.clone(), MediaPart::StickerSound), bytes.into());
                 }
                 let raw = Some(raw);
-                Event::Accepted { chat, id, timestamp: Timestamp::now(), raw }
+                Event::Accepted { chat, id, timestamp: Timestamp::now(), raw, server_id: server.numbered() }
             };
             events.send(reply).await.ok()?;
         }
@@ -1227,6 +1597,88 @@ async fn on_command(
             server.lock().read.push((chat, ids));
         }
         Command::SetPresence { online } => server.lock().presence.push(online),
+        // Nothing is being asked: the account is in.
+        Command::Login(input) => server.lock().login_inputs.push(input),
+        Command::History { chat, before, reply } => {
+            let (page, more, latency) = {
+                let mut inner = server.lock();
+                inner.history_asks.push((chat.clone(), before.clone()));
+                let latency = inner.latency;
+                let kept = inner.older.entry(chat.clone()).or_default();
+                // What is left is what is older than everything given so far.
+                let from = kept.len().saturating_sub(MOCK_PAGE);
+                let page: Vec<Message> = kept.drain(from..).collect();
+                (page, !kept.is_empty(), latency)
+            };
+            sleep(latency).await;
+            if server.lock().fail_sends {
+                let _ = reply.send(Err(()));
+            } else if page.is_empty() {
+                let _ = reply.send(Ok(more));
+            } else {
+                // The answer waits until the page is stored: whoever hears it finds the messages.
+                let (committed, stored) = Committed::channel();
+                let event = Event::Messages { origin: Origin::History, messages: page, committed: Some(committed) };
+                events.send(event).await.ok()?;
+                tokio::spawn(async move {
+                    let _ = reply.send(stored.await.map(|()| more).map_err(|_| ()));
+                });
+            }
+        }
+        Command::Typing { chat } => server.lock().typing.push(chat),
+        Command::FindHandle { handle, reply } => {
+            let (found, fail) = {
+                let inner = server.lock();
+                (inner.handles.get(&handle.trim_start_matches('@').to_lowercase()).cloned(), inner.fail_sends)
+            };
+            let _ = reply.send(if fail { Err(()) } else { Ok(found) });
+        }
+        Command::Join { chat, reply } => {
+            let fail = {
+                let mut inner = server.lock();
+                if !inner.fail_sends {
+                    inner.joined.push(chat.clone());
+                }
+                inner.fail_sends
+            };
+            if !fail {
+                let flags = if chat.is_channel() { ChatFlags::READ_ONLY } else { ChatFlags::NONE };
+                events.send(Event::Chats(vec![ChatMeta { flags: Some(flags), ..ChatMeta::new(chat) }])).await.ok()?;
+            }
+            let _ = reply.send(!fail);
+        }
+        Command::PressButton { chat, id, data, reply } => {
+            let (answer, change, latency) = {
+                let mut inner = server.lock();
+                inner.pressed.push((chat.clone(), id.clone(), data));
+                let answer = if inner.fail_sends { Err(()) } else { Ok(inner.button_answer.clone()) };
+                (answer, inner.on_press.clone(), inner.latency)
+            };
+            sleep(latency).await;
+            if let (Ok(_), Some(change)) = (&answer, change) {
+                let change = MessageChange { chat: chat.clone(), id, by: chat, by_me: false, change };
+                events.send(Event::Changes { changes: vec![change], committed: None }).await.ok()?;
+            }
+            let _ = reply.send(answer);
+        }
+        Command::BotCommands { chat, reply } => {
+            let inner = server.lock();
+            let _ = reply.send(if inner.fail_sends {
+                Err(())
+            } else {
+                Ok(inner.bot_commands.get(&chat).cloned().unwrap_or_default())
+            });
+        }
+        Command::Sponsored { chat, reply } => {
+            let inner = server.lock();
+            let _ = reply.send(if inner.fail_sends {
+                Err(())
+            } else {
+                Ok(inner.sponsored.get(&chat).cloned().unwrap_or_default())
+            });
+        }
+        Command::SponsoredSeen { token, .. } => server.lock().sponsored_seen.push(token),
+        Command::SponsoredClicked { token, .. } => server.lock().sponsored_clicked.push(token),
         Command::Logout => {
             {
                 let mut inner = server.lock();
@@ -1282,6 +1734,7 @@ pub fn fake_incoming(contact: &Jid, name: &str, age: Duration) -> Message {
         media: None,
         raw: None,
         quote: None,
+        extra: None,
     }
 }
 
@@ -1379,6 +1832,7 @@ mod tests {
             dirs: zapspace_model::AccountDirs::new(std::env::temp_dir().join("zapspace-mock-unused")),
             device_key: zapspace_model::SecretKey::from_bytes([1; 32]),
             pair_phone: None,
+            credential: None,
         }
     }
 

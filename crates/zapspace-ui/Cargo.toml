@@ -18,6 +18,8 @@ zapspace-store.workspace = true
 zapspace-media.workspace = true
 zapspace-editor.workspace = true
 zapspace-wa = { workspace = true, features = ["whatsapp"] }
+zapspace-tg.workspace = true
+zeroize.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

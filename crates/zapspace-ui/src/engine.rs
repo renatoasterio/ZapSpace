@@ -2,9 +2,9 @@
 //! that carries engine events to the window's thread.
 //!
 //! Two kinds of workspace can be started. The real one opens the user's data
-//! folder with the WhatsApp backend and the Keychain; the demo one runs the
-//! in-memory WhatsApp in a throwaway folder, with pretend accounts and chats,
-//! so the window can be tried (and measured) with no account and no network.
+//! folder with the WhatsApp and the Telegram backends and the Keychain; the demo
+//! one runs the in-memory server in a throwaway folder, with pretend accounts and
+//! chats, so the window can be tried (and measured) with no account and no network.
 
 use std::error::Error;
 use std::path::PathBuf;
@@ -18,10 +18,12 @@ use tokio::time::{sleep, timeout};
 use zapspace_core::{AccountHandle, StaticKeys, Workspace, WorkspaceConfig};
 use zapspace_media::image::{DynamicImage, Rgb as Pixel, RgbImage};
 use zapspace_model::{
-    AccountId, Change, ChatMeta, DeliveryStatus, Jid, LinkState, MediaInfo, MediaPart, Message, MessageChange,
-    MessageKind, Rgb, Timestamp,
+    AccountId, Button, ButtonAction, Change, ChatFlags, ChatMeta, DeliveryStatus, Extra, Jid, Keyboard, LinkState,
+    LoginAsk, LoginInput, LoginStep, MediaInfo, MediaPart, Message, MessageChange, MessageId, MessageKind,
+    PairingPrompt, Reaction, Rgb, Secret, Span, SpanStyle, Timestamp,
 };
-use zapspace_wa::mock::{MockBackend, MockServer, fake_history, fake_incoming, spawn_chatter};
+use zapspace_wa::mock::{MockBackend, MockLogin, MockServer, fake_history, fake_incoming, spawn_chatter};
+use zapspace_wa::{BotCommand, ButtonAnswer, Sponsored};
 
 use crate::state::Msg;
 
@@ -41,10 +43,46 @@ pub enum Scene {
     /// Three linked accounts, each with its chats.
     #[default]
     Linked,
-    /// The three, plus a fourth that still waits for its QR code to be read.
+    /// The same, plus a number that still waits for its QR code to be read.
     Pairing,
+    /// The same, plus a Telegram account stopped at one of the steps of its entry.
+    Telegram(TelegramStep),
     /// No account at all, as on the very first run.
     Empty,
+}
+
+/// Where the demo leaves the Telegram account that is still being entered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TelegramStep {
+    /// Asked for the application's values.
+    Credentials,
+    /// Showing the code to scan.
+    Qr,
+    /// Asked for the phone number.
+    Phone,
+    /// Asked for the code the service sent.
+    Code,
+    /// The same, after a wrong code.
+    WrongCode,
+    /// The same, after too many wrong codes: it must wait.
+    Wait,
+    /// Asked for the password.
+    Password,
+}
+
+impl TelegramStep {
+    pub fn from_word(word: &str) -> Option<Self> {
+        match word.trim() {
+            "dados" => Some(Self::Credentials),
+            "qr" => Some(Self::Qr),
+            "telefone" => Some(Self::Phone),
+            "codigo" => Some(Self::Code),
+            "codigo-errado" => Some(Self::WrongCode),
+            "espera" => Some(Self::Wait),
+            "senha" => Some(Self::Password),
+            _ => None,
+        }
+    }
 }
 
 /// Colours handed to new accounts in turn.
@@ -66,6 +104,8 @@ pub struct Engine {
     _temp: Option<tempfile::TempDir>,
     notices: Sender<Msg>,
     wake: Wake,
+    /// The pretend server of the demo's Telegram accounts.
+    pretend_telegram: Option<MockBackend>,
 }
 
 /// What the window needs to ask the engine for things without owning it.
@@ -75,6 +115,7 @@ pub struct Control {
     workspace: Workspace,
     notices: Sender<Msg>,
     wake: Wake,
+    pretend_telegram: Option<MockBackend>,
 }
 
 impl Engine {
@@ -91,18 +132,19 @@ impl Engine {
             .enable_all()
             .build()?;
 
-        let (workspace, temp) = match mode {
-            Mode::Real { data } => (runtime.block_on(open_real(data))?, None),
+        let (workspace, temp, pretend_telegram) = match mode {
+            Mode::Real { data } => (runtime.block_on(open_real(data))?, None, None),
             Mode::Demo { chatter, scene, history } => {
                 let dir = tempfile::tempdir()?;
-                let workspace = runtime.block_on(open_demo(dir.path().to_owned(), chatter, scene, history))?;
-                (workspace, Some(dir))
+                let (workspace, telegram) =
+                    runtime.block_on(open_demo(dir.path().to_owned(), chatter, scene, history))?;
+                (workspace, Some(dir), Some(telegram))
             }
         };
 
         let (notices, inbox) = mpsc::channel();
         runtime.spawn(pump(workspace.clone(), notices.clone(), wake.clone()));
-        let engine = Self { runtime, workspace: workspace.clone(), _temp: temp, notices, wake };
+        let engine = Self { runtime, workspace: workspace.clone(), _temp: temp, notices, wake, pretend_telegram };
         Ok((engine, workspace, inbox))
     }
 
@@ -112,6 +154,7 @@ impl Engine {
             workspace: self.workspace.clone(),
             notices: self.notices.clone(),
             wake: self.wake.clone(),
+            pretend_telegram: self.pretend_telegram.clone(),
         }
     }
 
@@ -156,7 +199,43 @@ impl Control {
             }
         });
     }
+
+    /// Adds a Telegram account and starts entering it: what to type next, or the code to scan,
+    /// arrives as events. `credential` is `id:hash`, or `None` to use what another Telegram
+    /// account of this run was given.
+    pub fn add_telegram_account(&self, label: String, color: Rgb, credential: Option<Secret>) {
+        let (workspace, notices, wake) = (self.workspace.clone(), self.notices.clone(), self.wake.clone());
+        self.handle.spawn(async move {
+            let said = match workspace.add_telegram_account(&label, color, credential).await {
+                Ok(_) => return,
+                Err(zapspace_core::CoreError::NoSuchChannel) => NO_TELEGRAM.to_owned(),
+                Err(error) => format!("Não foi possível adicionar a conta: {error}"),
+            };
+            let _ = notices.send(Msg::Notice(said));
+            wake();
+        });
+    }
+
+    /// In the demo, the pretend phone reads the code a Telegram account shows, as the user
+    /// would with the real one. Says whether there was a pretend phone to do it.
+    pub fn pretend_scan(&self, account: AccountId) -> bool {
+        match &self.pretend_telegram {
+            Some(backend) => {
+                backend.server(account).scan();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Whether this is the demo, where a pretend phone stands for the real one.
+    pub fn pretends(&self) -> bool {
+        self.pretend_telegram.is_some()
+    }
 }
+
+/// What is said when a Telegram account is asked for and this build has no way to run one.
+const NO_TELEGRAM: &str = "Esta versão do ZapSpace ainda não conecta contas do Telegram. A conta não foi adicionada.";
 
 /// Carries engine events to the window, and wakes it for each one.
 async fn pump(workspace: Workspace, to_window: Sender<Msg>, wake: Wake) {
@@ -176,12 +255,13 @@ async fn pump(workspace: Workspace, to_window: Sender<Msg>, wake: Wake) {
 
 #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 async fn open_real(data: Option<PathBuf>) -> Result<Workspace, Box<dyn Error>> {
-    use zapspace_core::{SystemKeys, default_data_dir};
+    use zapspace_core::{Backends, SystemKeys, default_data_dir};
     use zapspace_wa::whatsapp::WhatsAppBackend;
 
     let root = data.unwrap_or_else(default_data_dir);
-    let workspace =
-        Workspace::open(WorkspaceConfig::new(root), Arc::new(WhatsAppBackend::new()), &SystemKeys::for_app()).await?;
+    let backends =
+        Backends::new(Arc::new(WhatsAppBackend::new())).with_telegram(Arc::new(zapspace_tg::TelegramBackend::new()));
+    let workspace = Workspace::open(WorkspaceConfig::new(root), backends, &SystemKeys::for_app()).await?;
     Ok(workspace)
 }
 
@@ -652,12 +732,17 @@ async fn open_demo(
     chatter: Option<Duration>,
     scene: Scene,
     history: usize,
-) -> Result<Workspace, Box<dyn Error>> {
+) -> Result<(Workspace, MockBackend), Box<dyn Error>> {
+    use zapspace_core::Backends;
+
     let backend = MockBackend::new();
-    let workspace =
-        Workspace::open(WorkspaceConfig::new(root), Arc::new(backend.clone()), &StaticKeys::ephemeral()).await?;
+    // Telegram's accounts are entered step by step and have their messages numbered by the
+    // server: a pretend server of their own, with those manners.
+    let telegram = MockBackend::stepwise(pretend_login());
+    let backends = Backends::new(Arc::new(backend.clone())).with_telegram(Arc::new(telegram.clone()));
+    let workspace = Workspace::open(WorkspaceConfig::new(root), backends, &StaticKeys::ephemeral()).await?;
     if scene == Scene::Empty {
-        return Ok(workspace);
+        return Ok((workspace, telegram));
     }
     let library = workspace.clone();
     tokio::task::spawn_blocking(move || pretend_stickers(&library)).await?;
@@ -843,7 +928,484 @@ async fn open_demo(
         let handle = workspace.add_account("Novo número", ACCOUNT_COLORS[3], None).await?;
         wait_for(&handle, |state| matches!(state, LinkState::Pairing(_))).await?;
     }
-    Ok(workspace)
+    pretend_telegram(&workspace, &telegram, &files).await?;
+    if let Scene::Telegram(step) = scene {
+        pretend_entry(&workspace, step).await?;
+    }
+    Ok((workspace, telegram))
+}
+
+// ---------------------------------------------------------------------------
+// The demo's Telegram
+// ---------------------------------------------------------------------------
+
+/// The colour of the demo's Telegram account.
+const TELEGRAM_COLOR: Rgb = Rgb(0x3d, 0x8b, 0xfd);
+/// What the demo's pretend Telegram takes. Made up: they open nothing anywhere.
+pub const DEMO_APP: &str = "123456:0123456789abcdef0123456789abcdef";
+pub const DEMO_CODE: &str = "12345";
+pub const DEMO_PASSWORD: &str = "zapspace";
+
+/// The chats of the demo's Telegram account.
+const TG_FRIEND: i64 = 7001;
+const TG_GROUP: i64 = 7100;
+const TG_NEWS: i64 = 7200;
+const TG_TRAILS: i64 = 7201;
+const TG_ORDERS: i64 = 7300;
+const TG_WEATHER: i64 = 7301;
+const TG_PEOPLE: [(i64, &str); 3] = [(TG_FRIEND, "Marina Lopes"), (7002, "Bruno Lima"), (7003, "Carla Dias")];
+
+/// How the demo's Telegram accounts are entered: the code and the password its pretend
+/// server takes, the values it refuses and the number it banned.
+fn pretend_login() -> MockLogin {
+    MockLogin {
+        code: DEMO_CODE.to_owned(),
+        password: Some((DEMO_PASSWORD.to_owned(), Some("nome do aplicativo, em minúsculas".to_owned()))),
+        bad_credential: Some(format!("111111:{}", "0".repeat(32))),
+        banned_phone: Some("5511900000000".to_owned()),
+        ..MockLogin::default()
+    }
+}
+
+/// A text with some of its stretches dressed: the pieces in order, each with how it is shown.
+fn dressed(pieces: &[(&str, Option<SpanStyle>)]) -> (String, Vec<Span>) {
+    let mut text = String::new();
+    let mut spans = Vec::new();
+    for (piece, style) in pieces {
+        if let Some(style) = style {
+            spans.push(Span { start: text.len() as u32, len: piece.len() as u32, style: style.clone() });
+        }
+        text.push_str(piece);
+    }
+    (text, spans)
+}
+
+/// Writes the messages of the demo's Telegram, numbering them as the service does.
+struct Teller {
+    number: u64,
+}
+
+impl Teller {
+    /// A message of `chat`, written `ago` seconds ago: by the account with no `from`.
+    fn tell(&mut self, chat: &Jid, from: Option<(i64, &str)>, ago: u64, text: &str) -> Message {
+        self.number += 1;
+        let mut message = fake_incoming(chat, "", Duration::from_secs(ago));
+        message.id = MessageId::new(self.number.to_string());
+        message.text = Some(text.to_owned());
+        match from {
+            Some((id, name)) => {
+                message.sender = Jid::tg_user(id);
+                message.sender_name = Some(name.to_owned());
+            }
+            None => (message.from_me, message.sender_name, message.status) = (true, None, DeliveryStatus::Read),
+        }
+        message
+    }
+
+    /// The same, with stretches of the text dressed.
+    fn dress(
+        &mut self,
+        chat: &Jid,
+        from: Option<(i64, &str)>,
+        ago: u64,
+        pieces: &[(&str, Option<SpanStyle>)],
+    ) -> Message {
+        let (text, spans) = dressed(pieces);
+        let mut message = self.tell(chat, from, ago, &text);
+        message.extra = Some(Extra { spans, ..Extra::default() });
+        message
+    }
+}
+
+fn button(text: &str, action: ButtonAction) -> Button {
+    Button { text: text.to_owned(), action }
+}
+
+/// The demo's Telegram account: a friend who writes with formatting, a group with topics, a
+/// channel with a sponsored message, one that was not joined, and two programs.
+async fn pretend_telegram(
+    workspace: &Workspace,
+    backend: &MockBackend,
+    files: &[(usize, Vec<u8>)],
+) -> Result<(), Box<dyn Error>> {
+    use SpanStyle::{Bold, Code, Command, Italic, Link, Mention, Pre, Quote, Spoiler, Strike, Underline, Url};
+
+    let handle = workspace.add_telegram_account("Telegram", TELEGRAM_COLOR, Some(Secret::new(DEMO_APP))).await?;
+    let server = backend.server(handle.id());
+    server.set_profile("5511940000004", "Você");
+    server.set_address(&Jid::tg_user(7000));
+    for (place, bytes) in files {
+        server.host_file(&pretend_raw(*place), MediaPart::Main, bytes.clone());
+    }
+    let mut teller = Teller { number: 400 };
+    let mut history = Vec::new();
+
+    // A friend, who dresses what she writes.
+    let friend = Jid::tg_user(TG_FRIEND);
+    let marina = Some(TG_PEOPLE[0]);
+    history.extend([
+        teller.tell(&friend, marina, 5400, "Oi! Saiu a ata da reunião de hoje, segue o que ficou decidido:"),
+        teller.dress(
+            &friend,
+            marina,
+            5340,
+            &[
+                ("Decisões", Some(Bold)),
+                ("\n1. Lançamento ", None),
+                ("na quarta", Some(Strike)),
+                (" confirmado para ", None),
+                ("sexta", Some(Underline)),
+                ("\n2. ", None),
+                ("Revisar", Some(Italic)),
+                (" o texto da página inicial\n3. Rodar ", None),
+                ("cargo test", Some(Code)),
+                (" antes de publicar", None),
+            ],
+        ),
+        teller.tell(&friend, None, 5100, "Perfeito. Onde está o documento?"),
+        teller.dress(
+            &friend,
+            marina,
+            5040,
+            &[
+                ("Aqui: ", None),
+                ("documento do lançamento", Some(Link("https://example.com/lancamento".to_owned()))),
+                (". Fala com ", None),
+                ("@brunolima", Some(Mention)),
+                (" sobre o orçamento; a pauta está em ", None),
+                ("https://example.com/pauta", Some(Url)),
+            ],
+        ),
+        teller.dress(
+            &friend,
+            marina,
+            4200,
+            &[("O ajuste que faltava era este:\n", None), ("fn main() {\n    println!(\"pronto\");\n}", Some(Pre))],
+        ),
+        teller.dress(
+            &friend,
+            marina,
+            3600,
+            &[
+                ("O cliente escreveu assim:\n", None),
+                ("Precisamos disso até o fim do mês, sem falta.", Some(Quote)),
+                ("\nEntão virou prioridade.", None),
+            ],
+        ),
+        teller.dress(
+            &friend,
+            marina,
+            1800,
+            &[("O valor aprovado foi ", None), ("R$ 48.000", Some(Spoiler)), (". Ainda não é para espalhar.", None)],
+        ),
+        teller.tell(&friend, None, 1500, "Combinado, fica entre nós. 🎉"),
+    ]);
+    let praised = history[1].id.clone();
+
+    // A group whose messages are sorted into topics.
+    let group = Jid::tg_super(TG_GROUP);
+    let [_, bruno, carla] = TG_PEOPLE.map(Some);
+    let in_topic = |mut message: Message, topic: &str| {
+        let mut extra = message.extra.take().unwrap_or_default();
+        extra.topic = Some(topic.to_owned());
+        message.extra = Some(extra);
+        message
+    };
+    history.extend([
+        in_topic(teller.tell(&group, bruno, 9000, "A versão nova já está no ambiente de testes."), "Lançamento"),
+        in_topic(teller.tell(&group, carla, 8700, "Testei o cadastro e o pagamento, tudo certo."), "Lançamento"),
+        in_topic(
+            teller.dress(
+                &group,
+                marina,
+                8400,
+                &[("Falta só o ", None), ("texto da página", Some(Bold)), (", que eu mando hoje.", None)],
+            ),
+            "Lançamento",
+        ),
+        in_topic(teller.tell(&group, None, 8100, "Ótimo. Fechamos a data na sexta, então."), "Lançamento"),
+        in_topic(teller.tell(&group, carla, 2400, "Chegaram três chamados sobre a senha desde cedo."), "Suporte"),
+        in_topic(teller.tell(&group, bruno, 2100, "É o e-mail de confirmação que está atrasando. Já olho."), "Suporte"),
+    ]);
+    let cheered = history[history.len() - 3].id.clone();
+
+    // A channel the account follows: its owners write, everybody else reads.
+    let news = Jid::tg_channel(TG_NEWS);
+    let posted = |mut message: Message, views: u32, signature: Option<&str>| {
+        let mut extra = message.extra.take().unwrap_or_default();
+        (extra.views, extra.signature) = (Some(views), signature.map(str::to_owned));
+        message.extra = Some(extra);
+        message.sender = news.clone();
+        message.sender_name = None;
+        message
+    };
+    let mut photo = teller.tell(&news, Some((TG_NEWS, "")), 86_400, "");
+    pretend_attachment(8, &mut photo);
+    (photo.from_me, photo.text) = (false, Some("A torra da semana chegou: notas de caramelo e laranja.".to_owned()));
+    history.extend([
+        posted(
+            teller.dress(
+                &news,
+                Some((TG_NEWS, "")),
+                3 * 86_400,
+                &[
+                    ("Como moer em casa", Some(Bold)),
+                    ("\nA moagem certa muda tudo. Para o coador, o ponto é o de ", None),
+                    ("areia média", Some(Italic)),
+                    (". O guia completo está em ", None),
+                    ("https://example.com/moagem", Some(Url)),
+                ],
+            ),
+            12_480,
+            Some("Ana"),
+        ),
+        posted(photo, 3051, None),
+        posted(
+            teller.tell(&news, Some((TG_NEWS, "")), 7200, "Sábado tem degustação aberta na loja, das 10h às 13h."),
+            1284,
+            Some("Ana"),
+        ),
+    ]);
+
+    // One the account only looks at: it was never joined.
+    let trails = Jid::tg_channel(TG_TRAILS);
+    for (ago, views, text) in [
+        (4 * 86_400, 8200, "Serra do Cipó em dois dias: o roteiro que cabe num fim de semana."),
+        (86_400, 4630, "Checklist de mochila para trilha de um dia. Salve para a próxima saída."),
+    ] {
+        let mut post = teller.tell(&trails, Some((TG_TRAILS, "")), ago, text);
+        post.sender = trails.clone();
+        post.sender_name = None;
+        post.extra = Some(Extra { views: Some(views), ..Extra::default() });
+        history.push(post);
+    }
+
+    // A program that takes orders: buttons under what it says, ready answers over the text box.
+    let orders = Jid::tg_user(TG_ORDERS);
+    let robot = Some((TG_ORDERS, "Pedidos da Padaria"));
+    let mut greeting =
+        teller.tell(&orders, robot, 900, "Olá! Sou o atendimento de pedidos da padaria. Como posso ajudar?");
+    greeting.extra = Some(Extra {
+        buttons: vec![
+            vec![
+                button("Meus pedidos", ButtonAction::Callback(b"orders".to_vec())),
+                button("Novo pedido", ButtonAction::Callback(b"new".to_vec())),
+            ],
+            vec![button("Abrir o cardápio no site", ButtonAction::Url("https://example.com/cardapio".to_owned()))],
+            vec![button("Pagar no aplicativo", ButtonAction::Unsupported)],
+        ],
+        ..Extra::default()
+    });
+    let mut tips = teller.dress(
+        &orders,
+        robot,
+        880,
+        &[
+            ("Use ", None),
+            ("/pedidos", Some(Command)),
+            (" para ver o que está a caminho, ou ", None),
+            ("/ajuda", Some(Command)),
+            (" para falar com alguém.", None),
+        ],
+    );
+    if let Some(extra) = &mut tips.extra {
+        extra.keyboard = Some(Keyboard::Show {
+            rows: vec![
+                vec![button("Cardápio de hoje", ButtonAction::Say), button("Horários", ButtonAction::Say)],
+                vec![button("Falar com atendente", ButtonAction::Say)],
+            ],
+            once: false,
+        });
+    }
+    history.extend([teller.tell(&orders, None, 960, "/start"), greeting, tips]);
+
+    let expected = history.len() as u64;
+    server.queue_history(history);
+
+    // The pretend phone reads the code, and the password is typed.
+    wait_for(&handle, |state| matches!(state, LinkState::Pairing(PairingPrompt::Qr(_)))).await?;
+    server.scan();
+    wait_for(&handle, |state| asks(state, |ask| matches!(ask.step, LoginStep::Password { .. }))).await?;
+    handle.login(LoginInput::Password(Secret::new(DEMO_PASSWORD)));
+    wait_for(&handle, LinkState::is_online).await?;
+    let filled = async {
+        while handle.archive().stats().map_or(0, |stats| stats.messages) < expected {
+            sleep(Duration::from_millis(30)).await;
+        }
+    };
+    timeout(Duration::from_secs(30), filled)
+        .await
+        .map_err(|_| "o histórico simulado do Telegram não chegou a tempo")?;
+
+    // What the service says of each chat.
+    let meta = |jid: &Jid, name: &str, flags: ChatFlags| ChatMeta {
+        name: Some(name.to_owned()),
+        flags: Some(flags),
+        ..ChatMeta::new(jid.clone())
+    };
+    let mut friend_meta = meta(&friend, TG_PEOPLE[0].1, ChatFlags::NONE);
+    friend_meta.pinned = Some(true);
+    let mut group_meta = meta(&group, "Equipe de Produto", ChatFlags::FORUM);
+    group_meta.unread = Some(2);
+    let weather = meta(&Jid::tg_user(TG_WEATHER), "Clima Agora", ChatFlags::BOT.with(ChatFlags::NOT_STARTED));
+    server.update_chats(vec![
+        friend_meta,
+        group_meta,
+        meta(&news, "Rota do Café", ChatFlags::READ_ONLY),
+        meta(&trails, "Trilhas do Brasil", ChatFlags::READ_ONLY.with(ChatFlags::NOT_JOINED)),
+        meta(&orders, "Pedidos da Padaria", ChatFlags::BOT),
+    ]);
+    server.tell_contacts(
+        TG_PEOPLE
+            .iter()
+            .map(|(id, name)| zapspace_model::ContactInfo {
+                name: Some((*name).to_owned()),
+                ..zapspace_model::ContactInfo::new(Jid::tg_user(*id))
+            })
+            .collect(),
+    );
+    server.set_avatar(&friend, pretend_face(5));
+    server.set_avatar(&news, pretend_face(9));
+
+    // What is older than what was handed over, given a page at a time when the top is reached.
+    let mut older = Vec::new();
+    for index in 0..70u64 {
+        let ago = 86_400 * 2 + (70 - index) * 5400;
+        let from = if index % 3 == 2 { None } else { marina };
+        teller.number = index + 100;
+        older.push(teller.tell(&friend, from, ago, OLDER_PHRASES[index as usize % OLDER_PHRASES.len()]));
+    }
+    server.set_older(&friend, older);
+
+    // The programs: what they take, what they answer, and the one that was never started.
+    let command = |command: &str, description: &str| BotCommand {
+        command: command.to_owned(),
+        description: description.to_owned(),
+    };
+    server.set_bot_commands(
+        &orders,
+        vec![
+            command("start", "Começar de novo"),
+            command("pedidos", "Ver os pedidos a caminho"),
+            command("cardapio", "Ver o cardápio de hoje"),
+            command("ajuda", "Falar com uma pessoa"),
+        ],
+    );
+    server.set_bot_commands(
+        &Jid::tg_user(TG_WEATHER),
+        vec![command("start", "Começar"), command("hoje", "O tempo hoje")],
+    );
+    server.answer_buttons(
+        ButtonAnswer { text: Some("Você não tem pedidos a caminho.".to_owned()), alert: false, url: None },
+        None,
+    );
+    server.set_handle("climaagora", weather);
+    let (text, spans) = dressed(&[
+        ("Grãos selecionados direto do produtor, com ", None),
+        ("frete grátis", Some(Bold)),
+        (" na primeira compra.", None),
+    ]);
+    server.set_sponsored(
+        &news,
+        vec![Sponsored {
+            token: b"demo-sponsored".to_vec(),
+            title: "Torra Clara Cafés".to_owned(),
+            text,
+            spans,
+            url: "https://example.com/torra-clara".to_owned(),
+            button: "Conhecer a loja".to_owned(),
+            recommended: false,
+            sponsor: Some("Torra Clara Cafés Ltda.".to_owned()),
+        }],
+    );
+
+    // How some of it was answered: totals, as the service gives them.
+    let answered = |chat: &Jid, id: MessageId, reactions: &[(&str, u32, bool)]| MessageChange {
+        chat: chat.clone(),
+        id,
+        by: chat.clone(),
+        by_me: false,
+        change: Change::ReactionsSet(
+            reactions
+                .iter()
+                .map(|(emoji, count, mine)| Reaction { emoji: (*emoji).to_owned(), count: *count, mine: *mine })
+                .collect(),
+        ),
+    };
+    server.change(vec![
+        answered(&friend, praised, &[("👍", 1, true)]),
+        answered(&group, cheered, &[("🔥", 12, false), ("👍", 5, true)]),
+    ]);
+    sleep(Duration::from_millis(200)).await;
+
+    // For looking at "digitando…": `ZAPSPACE_DEMO_TYPING=1`.
+    if std::env::var_os("ZAPSPACE_DEMO_TYPING").is_some() {
+        tokio::spawn(async move {
+            loop {
+                sleep(Duration::from_secs(2)).await;
+                server.typing(&friend, None, None);
+                server.typing(&group, Some(&Jid::tg_user(TG_PEOPLE[1].0)), Some(TG_PEOPLE[1].1));
+                sleep(Duration::from_secs(2)).await;
+            }
+        });
+    }
+    Ok(())
+}
+
+/// What the friend of the demo's Telegram said long ago.
+const OLDER_PHRASES: [&str; 6] = [
+    "Bom dia! Conseguiu ver o que mandei ontem?",
+    "Vi sim, respondo até o almoço.",
+    "Fechei com o fornecedor, chega na semana que vem.",
+    "A reunião passou para as 15h, pode ser?",
+    "Pode. Levo a planilha atualizada.",
+    "Obrigada! Qualquer coisa me chama.",
+];
+
+/// Whether an account is asked something, and the question is as `wanted` says and still unanswered.
+fn asks(state: &LinkState, wanted: impl Fn(&LoginAsk) -> bool) -> bool {
+    matches!(state, LinkState::Pairing(PairingPrompt::Ask(ask)) if !ask.busy && wanted(ask))
+}
+
+/// A second Telegram account, left at one of the steps of its entry.
+async fn pretend_entry(workspace: &Workspace, step: TelegramStep) -> Result<(), Box<dyn Error>> {
+    use zapspace_model::LoginProblem;
+
+    let credential = (step != TelegramStep::Credentials).then(|| Secret::new(DEMO_APP));
+    let handle = workspace.add_telegram_account("Telegram pessoal", ACCOUNT_COLORS[3], credential).await?;
+    if step == TelegramStep::Credentials {
+        return Ok(wait_for(&handle, |state| asks(state, |ask| ask.step == LoginStep::Credentials)).await?);
+    }
+    wait_for(&handle, |state| matches!(state, LinkState::Pairing(PairingPrompt::Qr(_)))).await?;
+    if step == TelegramStep::Qr {
+        return Ok(());
+    }
+    handle.login(LoginInput::UsePhone);
+    wait_for(&handle, |state| asks(state, |ask| ask.step == LoginStep::Phone)).await?;
+    if step == TelegramStep::Phone {
+        return Ok(());
+    }
+    handle.login(LoginInput::Phone("+55 11 98888-7777".to_owned()));
+    let code = |ask: &LoginAsk| matches!(ask.step, LoginStep::Code { .. });
+    wait_for(&handle, |state| asks(state, code)).await?;
+    match step {
+        TelegramStep::WrongCode => {
+            handle.login(LoginInput::Code(Secret::new("00000")));
+            wait_for(&handle, |state| asks(state, |ask| ask.problem == Some(LoginProblem::WrongCode))).await?;
+        }
+        TelegramStep::Wait => {
+            for _ in 0..3 {
+                handle.login(LoginInput::Code(Secret::new("00000")));
+                wait_for(&handle, |state| asks(state, |ask| ask.problem.is_some())).await?;
+            }
+        }
+        TelegramStep::Password => {
+            handle.login(LoginInput::Code(Secret::new(DEMO_CODE)));
+            wait_for(&handle, |state| asks(state, |ask| matches!(ask.step, LoginStep::Password { .. }))).await?;
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 async fn wait_for(handle: &AccountHandle, wanted: impl Fn(&LinkState) -> bool) -> Result<(), String> {

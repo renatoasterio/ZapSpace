@@ -8,7 +8,9 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tracing::{error, info, warn};
-use zapspace_model::{AccountDirs, AccountId, AccountProfile, BlockReason, LinkState, Rgb, SecretKey, Unread};
+use zapspace_model::{
+    AccountDirs, AccountId, AccountProfile, BlockReason, Channel, LinkState, Rgb, Secret, SecretKey, Unread,
+};
 use zapspace_store::{Archive, StickerVault};
 use zapspace_wa::Backend;
 
@@ -42,6 +44,41 @@ pub struct Failed {
     pub reason: String,
 }
 
+/// What connects the accounts of each channel.
+#[derive(Clone)]
+pub struct Backends {
+    whatsapp: Arc<dyn Backend>,
+    telegram: Option<Arc<dyn Backend>>,
+}
+
+impl Backends {
+    /// Only WhatsApp: an account of another channel is listed as one that could not be
+    /// opened, and its files are left alone.
+    pub fn new(whatsapp: Arc<dyn Backend>) -> Self {
+        Self { whatsapp, telegram: None }
+    }
+
+    pub fn with_telegram(mut self, telegram: Arc<dyn Backend>) -> Self {
+        self.telegram = Some(telegram);
+        self
+    }
+
+    fn of(&self, channel: Channel) -> Option<Arc<dyn Backend>> {
+        match channel {
+            Channel::WhatsApp => Some(self.whatsapp.clone()),
+            Channel::Telegram => self.telegram.clone(),
+        }
+    }
+}
+
+/// One backend for every channel: what a mock that plays them all is given as.
+impl<B: Backend> From<Arc<B>> for Backends {
+    fn from(backend: Arc<B>) -> Self {
+        let backend: Arc<dyn Backend> = backend;
+        Self { whatsapp: backend.clone(), telegram: Some(backend) }
+    }
+}
+
 /// All the accounts. Cheap to clone; clones are the same workspace.
 #[derive(Clone)]
 pub struct Workspace {
@@ -50,7 +87,7 @@ pub struct Workspace {
 
 struct Inner {
     config: WorkspaceConfig,
-    backend: Arc<dyn Backend>,
+    backends: Backends,
     master: SecretKey,
     events: broadcast::Sender<Event>,
     focus: watch::Sender<Focus>,
@@ -80,7 +117,7 @@ impl Workspace {
     /// Tokio runtime, which it uses for all the accounts together.
     pub async fn open(
         config: WorkspaceConfig,
-        backend: Arc<dyn Backend>,
+        backends: impl Into<Backends>,
         keys: &dyn KeyProvider,
     ) -> Result<Self, CoreError> {
         for dir in [config.root.clone(), config.root.join("accounts")] {
@@ -93,7 +130,7 @@ impl Workspace {
         let (focus, _) = watch::channel(Focus::default());
         let inner = Arc::new(Inner {
             config,
-            backend,
+            backends: backends.into(),
             master,
             events,
             focus,
@@ -102,7 +139,7 @@ impl Workspace {
         });
 
         for record in records {
-            match inner.build(&record, None) {
+            match inner.build(&record, None, None) {
                 Ok((handle, actor)) => {
                     let running = inner.start(handle, actor);
                     lock(&inner.state).accounts.push(running);
@@ -164,10 +201,40 @@ impl Workspace {
         color: Rgb,
         pair_phone: Option<String>,
     ) -> Result<AccountHandle, CoreError> {
-        let record = AccountRecord { id: AccountId::new(), label: label.trim().to_owned(), color, sound: None };
+        self.add(Channel::WhatsApp, label, color, pair_phone, None)
+    }
+
+    /// Adds a Telegram account and starts entering it. `credential` is what says which
+    /// application is asking (`id:hash`, as the user got them from Telegram): it is
+    /// handed to the backend, which keeps it encrypted in the account's folder.
+    /// Without one the backend uses what another Telegram account of this run was
+    /// given, or asks for it. Watch [`Event::LinkChanged`] for what to type next, or
+    /// for the code to scan; answer with [`AccountHandle::login`].
+    pub async fn add_telegram_account(
+        &self,
+        label: &str,
+        color: Rgb,
+        credential: Option<Secret>,
+    ) -> Result<AccountHandle, CoreError> {
+        self.add(Channel::Telegram, label, color, None, credential)
+    }
+
+    fn add(
+        &self,
+        channel: Channel,
+        label: &str,
+        color: Rgb,
+        pair_phone: Option<String>,
+        credential: Option<Secret>,
+    ) -> Result<AccountHandle, CoreError> {
+        if self.inner.backends.of(channel).is_none() {
+            return Err(CoreError::NoSuchChannel);
+        }
+        let record =
+            AccountRecord { id: AccountId::new(), label: label.trim().to_owned(), color, channel, sound: None };
         lock(&self.inner.state).registry.add(record.clone())?;
 
-        let (handle, actor) = match self.inner.build(&record, pair_phone) {
+        let (handle, actor) = match self.inner.build(&record, pair_phone, credential) {
             Ok(built) => built,
             Err(error) => {
                 let _ = lock(&self.inner.state).registry.remove(record.id);
@@ -310,13 +377,22 @@ impl Inner {
     }
 
     /// Opens an account's files and prepares its actor, without starting it.
-    fn build(&self, record: &AccountRecord, pair_phone: Option<String>) -> Result<(AccountHandle, Actor), CoreError> {
+    fn build(
+        &self,
+        record: &AccountRecord,
+        pair_phone: Option<String>,
+        credential: Option<Secret>,
+    ) -> Result<(AccountHandle, Actor), CoreError> {
         let id = record.id;
+        // Before anything is created on disk: an account this build cannot run is left as it is.
+        let backend = self.backends.of(record.channel).ok_or(CoreError::NoSuchChannel)?;
         let dirs = AccountDirs::new(self.account_dir(id));
         dirs.ensure().map_err(|error| CoreError::io("create the account folder", error))?;
         let archive = Arc::new(Archive::open(&dirs.archive_db(), &derive(&self.master, id, Purpose::Archive))?);
         // The messages kept before "sent on" was: told once, from the records kept with them.
-        if let Some(reads) = zapspace_wa::forwarded_reader()
+        // Only WhatsApp's records are read: another channel keeps something else there.
+        if record.channel.is_whatsapp()
+            && let Some(reads) = zapspace_wa::forwarded_reader()
             && let Err(error) = archive.fill_forwarded(reads)
         {
             tracing::warn!(%error, "could not tell which of the old messages were sent on");
@@ -327,11 +403,12 @@ impl Inner {
         let timing = self.config.timing;
         let actor = Actor {
             shared: shared.clone(),
-            backend: self.backend.clone(),
+            backend,
             focus: self.focus.subscribe(),
             commands: receiver,
             device_key: derive(&self.master, id, Purpose::Device),
             pair_phone,
+            credential,
             timing,
             backoff: Backoff::new(timing.backoff),
             fetching: Arc::default(),
@@ -365,11 +442,13 @@ fn load_profile(record: &AccountRecord, archive: &Archive) -> AccountProfile {
     let meta = |key: &str| archive.meta(key).ok().flatten();
     AccountProfile {
         id: record.id,
+        channel: record.channel,
         label: record.label.clone(),
         color: record.color,
         phone: meta("profile.phone"),
         push_name: meta("profile.push_name"),
         business: meta("profile.business").as_deref() == Some("1"),
         sound: record.sound.clone(),
+        address: meta("profile.address").map(zapspace_model::Jid::from),
     }
 }

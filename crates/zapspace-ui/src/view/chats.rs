@@ -123,6 +123,11 @@ fn stories(ui: &mut Ui, model: &mut Model, palette: &Palette) -> Option<(Account
     if model.tabs.is_empty() || (searching && shown.is_empty()) {
         return None;
     }
+    // Whose status could be posted from here: none where no account on screen has one.
+    let posting: Vec<&AccountTab> = model.scope_tab().map_or_else(|| model.tabs.iter().collect(), |tab| vec![tab]);
+    if shown.is_empty() && !posting.iter().any(|tab| tab.profile.channel.caps().status) {
+        return None;
+    }
     let mut post = None;
     let (outer, _) = ui.allocate_exact_size(vec2(ui.available_width(), STORIES_HEIGHT), Sense::hover());
     let mut strip = ui.new_child(egui::UiBuilder::new().max_rect(outer.shrink2(vec2(8.0, 0.0))));
@@ -130,7 +135,7 @@ fn stories(ui: &mut Ui, model: &mut Model, palette: &Palette) -> Option<(Account
     egui::ScrollArea::horizontal().id_salt("stories").auto_shrink([false, false]).show(&mut strip, |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
-            if !searching {
+            if !searching && posting.iter().any(|tab| tab.profile.channel.caps().status) {
                 post = post_button(ui, model, palette);
             }
             for index in shown {
@@ -196,8 +201,9 @@ fn post_button(ui: &mut Ui, model: &Model, palette: &Palette) -> Option<(Account
     let response = response
         .on_hover_text("Publicar uma foto, um vídeo ou um texto no seu status")
         .on_hover_cursor(egui::CursorIcon::PointingHand);
-    let one = model.scope_tab().or(match model.tabs.as_slice() {
-        [only] => Some(only),
+    let with_status: Vec<&AccountTab> = model.tabs.iter().filter(|tab| tab.profile.channel.caps().status).collect();
+    let one = model.scope_tab().or(match with_status.as_slice() {
+        [only] => Some(*only),
         _ => None,
     });
     let mut chosen = None;
@@ -216,7 +222,7 @@ fn post_button(ui: &mut Ui, model: &Model, palette: &Palette) -> Option<(Account
                 kinds(ui, tab.handle.id());
             }
             None => {
-                for (index, tab) in model.tabs.iter().enumerate() {
+                for (index, tab) in with_status.iter().enumerate() {
                     if index > 0 {
                         menu::rule(ui, palette);
                     }
@@ -263,20 +269,24 @@ fn header(ui: &mut Ui, model: &Model, palette: &Palette) -> (Option<Action>, boo
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEADER_HEIGHT), Sense::hover());
     let button = Rect::from_center_size(pos2(rect.right() - 30.0, rect.top() + 33.0), vec2(34.0, 34.0));
     let start = button.translate(vec2(-38.0, 0.0));
-    let started = ui.interact(start, ui.make_persistent_id("new_chat"), Sense::click());
-    started.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Nova conversa"));
-    if started.hovered() {
-        ui.painter().rect_filled(start, 10.0, palette.hover);
-    }
-    icons::draw(
-        ui.painter(),
-        start.center(),
-        17.0,
-        Icon::Plus,
-        if started.hovered() { palette.text } else { palette.weak },
-    );
-    let started =
-        started.on_hover_text("Nova conversa com um número").on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
+    let started = {
+        let started = ui.interact(start, ui.make_persistent_id("new_chat"), Sense::click());
+        started.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Nova conversa"));
+        if started.hovered() {
+            ui.painter().rect_filled(start, 10.0, palette.hover);
+        }
+        icons::draw(
+            ui.painter(),
+            start.center(),
+            17.0,
+            Icon::Plus,
+            if started.hovered() { palette.text } else { palette.weak },
+        );
+        // Where people go by a name they chose, a conversation starts from the name too.
+        let by_name = model.scope_tab().is_some_and(|tab| tab.profile.channel.caps().start_by_handle);
+        let hint = if by_name { "Nova conversa com um @nome ou um número" } else { "Nova conversa com um número" };
+        started.on_hover_text(hint).on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+    };
     let narrow = start.translate(vec2(-38.0, 0.0));
     let narrowed = ui.interact(narrow, ui.make_persistent_id("narrow_list"), Sense::click());
     narrowed.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Encolher a lista de conversas"));
@@ -355,7 +365,7 @@ fn account_status(tab: &AccountTab, palette: &Palette) -> (Color32, String) {
         Some(percent) if matches!(tab.link, zapspace_model::LinkState::Connecting) => {
             format!("Sincronizando o histórico: {percent}%")
         }
-        _ => format::status_label(&tab.link).to_owned(),
+        _ => format::status_label(tab.profile.channel, &tab.link).to_owned(),
     };
     (dot, text)
 }
@@ -388,7 +398,7 @@ fn attention(ui: &mut Ui, model: &mut Model, palette: &Palette) {
         let (outer, _) = ui.allocate_exact_size(vec2(ui.available_width(), 56.0), Sense::hover());
         let strip = outer.shrink2(vec2(14.0, 3.0));
         let response = ui.interact(strip, ui.make_persistent_id(("attention", index)), Sense::click());
-        let status = format::status_label(&tab.link);
+        let status = format::status_label(tab.profile.channel, &tab.link);
         response.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("{}: {status}", tab.profile.label)));
         let painter = ui.painter();
         let fill = if response.hovered() { mix(palette.warning, palette.warning_text, 0.12) } else { palette.warning };
@@ -542,7 +552,8 @@ fn rows(ui: &mut Ui, model: &mut Model, palette: &Palette, narrow: bool) -> Opti
                         if mixed { format!("{} · {}", row.title, tab.profile.label) } else { row.title.clone() };
                     paint_face_row(ui, tab, row, face, selected, mixed, palette).on_hover_text(named)
                 } else {
-                    paint_row(ui, tab, row, face, selected, mixed, palette)
+                    let typing = model.typing_in(tab.handle.id(), &row.chat.jid);
+                    paint_row(ui, tab, row, face, selected, mixed, typing.as_deref(), palette)
                 };
                 if response.clicked() {
                     open = Some((entry.tab, row.chat.jid.clone()));
@@ -595,7 +606,12 @@ fn row_menu(
     if menu::item(ui, palette, Icon::Pin, pin_label) {
         act = Some(RowAct::Pin(pinned));
     }
-    let details = if group { "Dados do grupo" } else { "Dados do contato" };
+    let details = match format::chat_kind(chat) {
+        Some("Canal") => "Dados do canal",
+        Some("Bot") => "Dados do bot",
+        _ if group => "Dados do grupo",
+        _ => "Dados do contato",
+    };
     if menu::item(ui, palette, Icon::Info, details) {
         act = Some(RowAct::Details);
     }
@@ -613,7 +629,9 @@ fn row_menu(
         act = Some(RowAct::Delete);
     }
     // Leaving, closing and deleting a group, in one go: asked first too.
-    if group && menu::danger(ui, palette, Icon::Close, "Sair e excluir grupo…") {
+    // Where the service has no such thing, deleting the conversation is what leaves the group.
+    let ends = group && tab.profile.channel != zapspace_model::Channel::Telegram;
+    if ends && menu::danger(ui, palette, Icon::Close, "Sair e excluir grupo…") {
         act = Some(RowAct::EndGroup);
     }
     act
@@ -687,6 +705,12 @@ fn empty(ui: &mut Ui, model: &Model, palette: &Palette) {
         ("Nenhum grupo".to_owned(), "Os grupos dos seus números aparecem aqui.".to_owned())
     } else if let Some(percent) = waiting.and_then(|tab| tab.history) {
         (format!("Sincronizando o histórico: {percent}%"), "As conversas aparecem aqui conforme chegam.".to_owned())
+    } else if let Some(tab) = waiting.filter(|tab| tab.profile.channel == zapspace_model::Channel::Telegram) {
+        if tab.link.needs_attention() || matches!(tab.link, zapspace_model::LinkState::Pairing(_)) {
+            ("Conta ainda não conectada".to_owned(), "As conversas aparecem aqui depois de entrar na conta.".to_owned())
+        } else {
+            ("Nenhuma conversa ainda".to_owned(), "As conversas do Telegram aparecem aqui conforme chegam.".to_owned())
+        }
     } else if waiting.is_some_and(|tab| tab.link.needs_attention()) {
         ("Conta ainda não vinculada".to_owned(), "As conversas aparecem aqui depois de vincular o celular.".to_owned())
     } else {
@@ -752,6 +776,7 @@ fn paint_face_row(
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_row(
     ui: &mut Ui,
     tab: &AccountTab,
@@ -759,6 +784,7 @@ fn paint_row(
     face: Option<egui::TextureId>,
     selected: bool,
     mixed: bool,
+    typing: Option<&str>,
     palette: &Palette,
 ) -> Response {
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::click());
@@ -840,21 +866,47 @@ fn paint_row(
             paint::pill(painter, pos2(right, second_line), &format::badge_text(chat.unread), fill, on_color(fill));
         right = taken.left() - 8.0;
     }
-    for (shown, icon) in [(chat.pinned, Icon::Pin), (muted, Icon::Muted)] {
+    // In the list of every account, a chat that is not of WhatsApp says which service it is of.
+    let foreign = mixed && tab.profile.channel != zapspace_model::Channel::WhatsApp;
+    // What kind of chat it is, where the service has more kinds than people and groups.
+    let channel = chat.jid.is_channel();
+    let program = !channel && chat.flags.has(zapspace_model::ChatFlags::BOT);
+    for (shown, icon) in [
+        (foreign, icons::of_channel(tab.profile.channel)),
+        (chat.pinned, Icon::Pin),
+        (muted, Icon::Muted),
+        (channel, Icon::Megaphone),
+        (program, Icon::Robot),
+    ] {
         if shown {
             icons::draw(painter, pos2(right - 6.0, second_line), 13.0, icon, palette.weak);
             right -= 20.0;
         }
     }
     let preview_color = if unread { mix(palette.weak, palette.text, 0.55) } else { palette.weak };
-    paint::ellipsized(
-        painter,
-        pos2(left, second_line),
-        &row.preview,
-        fonts::regular(13.5),
-        preview_color,
-        right - left,
-    );
+    match typing {
+        // Somebody is writing there: said in the place of the last message, for as long as it lasts.
+        Some(typing) => {
+            paint::ellipsized(
+                painter,
+                pos2(left, second_line),
+                typing,
+                fonts::medium(13.5),
+                palette.link(),
+                right - left,
+            );
+        }
+        None => {
+            paint::ellipsized(
+                painter,
+                pos2(left, second_line),
+                &row.preview,
+                fonts::regular(13.5),
+                preview_color,
+                right - left,
+            );
+        }
+    }
 
     painter.line_segment(
         [pos2(left, rect.bottom() - 0.5), pos2(rect.right(), rect.bottom() - 0.5)],

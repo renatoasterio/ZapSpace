@@ -1,4 +1,4 @@
-//! `zapspace link`, `zapspace run` and `zapspace send-file`: the real WhatsApp.
+//! `zapspace link`, `zapspace run` and `zapspace send-file`: the real services.
 //!
 //! Linking is always done by the user, with their own phone. Nothing here
 //! sends anything on its own: `run` only listens, and `send-file` sends the one
@@ -11,9 +11,13 @@ use std::time::Duration;
 
 use tokio::sync::broadcast;
 use tokio::time::{Instant, sleep_until, timeout_at};
-use zapspace_core::{AccountHandle, Event, KeyProvider, StaticKeys, Workspace, WorkspaceConfig};
+use zapspace_core::{AccountHandle, Backends, Event, KeyProvider, StaticKeys, Workspace, WorkspaceConfig};
 use zapspace_media::{Cancel, Intent};
-use zapspace_model::{ChatFilter, DeliveryStatus, Jid, LinkState, MessageKind, OutgoingMedia, PairingPrompt};
+use zapspace_model::{
+    ChatFilter, CodeVia, DeliveryStatus, Jid, LinkState, LoginAsk, LoginInput, LoginStep, MessageKind, OutgoingMedia,
+    PairingPrompt, Secret,
+};
+use zapspace_tg::TelegramBackend;
 use zapspace_wa::whatsapp::WhatsAppBackend;
 
 use crate::term::{self, PALETTE};
@@ -36,6 +40,11 @@ fn target(data: Option<PathBuf>, ephemeral: bool) -> Result<Target, Box<dyn Erro
     }
 }
 
+/// Each account by the service it is of: a Telegram account is never started as a number.
+fn backends() -> Backends {
+    Backends::new(Arc::new(WhatsAppBackend::new())).with_telegram(Arc::new(TelegramBackend::new()))
+}
+
 fn announce(target: &Target) {
     println!("Dados em {}", target.root.display());
     println!("Na primeira vez o macOS cria o item \"ZapSpace\" no Chaveiro e pode pedir permissão.");
@@ -50,6 +59,8 @@ pub struct LinkOptions {
     /// Throwaway data and keys. Only checks that WhatsApp hands out a QR code;
     /// the code is neither shown nor scanned, so nothing gets linked.
     pub ephemeral: bool,
+    /// An account of Telegram instead of a number of WhatsApp.
+    pub telegram: bool,
     pub light_background: bool,
     /// How long to wait for the user, in seconds.
     pub wait: u64,
@@ -60,22 +71,33 @@ pub async fn link(options: LinkOptions) -> Result<bool, Box<dyn Error>> {
     if !options.ephemeral {
         announce(&target);
     }
-    let workspace =
-        Workspace::open(WorkspaceConfig::new(&target.root), Arc::new(WhatsAppBackend::new()), &*target.keys).await?;
+    let workspace = Workspace::open(WorkspaceConfig::new(&target.root), backends(), &*target.keys).await?;
 
     let existing = workspace.accounts().len();
     let label = options.label.unwrap_or_else(|| format!("Conta {}", existing + 1));
     let mut events = workspace.subscribe();
-    let handle = workspace.add_account(&label, PALETTE[existing % PALETTE.len()], options.phone).await?;
-
-    let linked = wait_for_link(&handle, options.ephemeral, options.light_background, options.wait).await;
+    let color = PALETTE[existing % PALETTE.len()];
+    let (handle, linked) = if options.telegram {
+        let handle = workspace.add_telegram_account(&label, color, None).await?;
+        let linked = wait_for_login(&handle, options.phone, options.light_background, options.wait).await;
+        (handle, linked)
+    } else {
+        let handle = workspace.add_account(&label, color, options.phone).await?;
+        let linked = wait_for_link(&handle, options.ephemeral, options.light_background, options.wait).await;
+        (handle, linked)
+    };
     let mut ok = linked;
     if linked && !options.ephemeral {
         let profile = handle.profile();
         println!(
-            "Vinculada: {} (+{}). Agora o celular manda o histórico recente.",
+            "Vinculada: {} (+{}). {}",
             profile.push_name.as_deref().unwrap_or("sem nome"),
             profile.phone.as_deref().unwrap_or("?"),
+            if options.telegram {
+                "Agora o Telegram manda a lista de conversas."
+            } else {
+                "Agora o celular manda o histórico recente."
+            },
         );
         ok = wait_for_history(&handle, &mut events).await;
     }
@@ -117,6 +139,118 @@ async fn wait_for_link(handle: &AccountHandle, ephemeral: bool, light_background
                 println!("            Conectar com número de telefone. Digite este código:");
                 println!();
                 println!("    {code}");
+            }
+            LinkState::Online => return true,
+            LinkState::NotLinked | LinkState::LoggedOut | LinkState::Blocked(_) | LinkState::Stopped => {
+                println!("A conta parou: {}.", term::link_text(&state));
+                return false;
+            }
+            _ => {}
+        }
+        match timeout_at(deadline, watch.changed()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => return false,
+            Err(_) => {
+                println!("Tempo esgotado ({wait} s) sem terminar a vinculação.");
+                return false;
+            }
+        }
+    }
+}
+
+/// What the person typed at a step of entering an account, off the thread that
+/// talks to the service: reading the terminal waits for as long as they take.
+async fn typed(label: &'static str, hidden: bool) -> Option<zeroize::Zeroizing<String>> {
+    let read = move || if hidden { term::ask_hidden(label) } else { term::ask(label) };
+    tokio::task::spawn_blocking(read).await.ok()?.ok().filter(|answer| !answer.is_empty())
+}
+
+/// Where the service says it sent the code.
+fn code_place(via: CodeVia, sent_to: &str) -> String {
+    match via {
+        CodeVia::App => "O Telegram mandou um código para o aplicativo, em outro aparelho desta conta.".to_owned(),
+        CodeVia::Sms => format!("O Telegram mandou um código por SMS para {sent_to}."),
+        CodeVia::Call => format!("O Telegram vai ligar para {sent_to} com o código."),
+        CodeVia::Email => format!("O Telegram mandou um código para o e-mail {sent_to}."),
+        CodeVia::Other => "O Telegram mandou um código.".to_owned(),
+    }
+}
+
+/// The answer to one question of the service, typed on the terminal. `None` when the
+/// person typed nothing, or the terminal is gone: the link is given up.
+async fn answer(ask: &LoginAsk, phone: Option<&str>) -> Option<LoginInput> {
+    match &ask.step {
+        LoginStep::Credentials => {
+            println!();
+            println!("O Telegram pede os valores do seu próprio aplicativo, criados em https://my.telegram.org");
+            println!("(API development tools). Eles ficam guardados, cifrados, só neste computador.");
+            let id = typed("api_id", false).await?;
+            let hash = typed("api_hash (não aparece na tela)", true).await?;
+            Some(LoginInput::Credentials(Secret::new(format!("{}:{}", id.as_str(), hash.as_str()))))
+        }
+        LoginStep::Phone => match phone {
+            // Given on the command line: used once, and asked again if it was not taken.
+            Some(phone) if ask.problem.is_none() => Some(LoginInput::Phone(phone.to_owned())),
+            _ => Some(LoginInput::Phone(typed("Número de telefone, com o código do país", false).await?.to_string())),
+        },
+        LoginStep::Code { sent_to, via, .. } => {
+            println!();
+            println!("{}", code_place(*via, sent_to));
+            Some(LoginInput::Code(Secret::new(typed("Código (não aparece na tela)", true).await?.to_string())))
+        }
+        LoginStep::Password { hint } => {
+            println!();
+            println!("Esta conta tem verificação em duas etapas.");
+            if let Some(hint) = hint {
+                println!("Dica da senha: {hint}");
+            }
+            Some(LoginInput::Password(Secret::new(typed("Senha (não aparece na tela)", true).await?.to_string())))
+        }
+    }
+}
+
+/// Takes an account of Telegram through the steps of entering it, asking on the
+/// terminal what the service asks, and waits until the account is online.
+async fn wait_for_login(handle: &AccountHandle, phone: Option<String>, light_background: bool, wait: u64) -> bool {
+    let patience = Duration::from_secs(wait);
+    let mut deadline = Instant::now() + patience;
+    let mut watch = handle.watch_link_state();
+    let mut shown: Option<String> = None;
+    let mut asked_for_phone = false;
+    loop {
+        let state = watch.borrow_and_update().clone();
+        match &state {
+            // The code comes first; whoever gave a number wants the other way.
+            LinkState::Pairing(PairingPrompt::Qr(_)) if phone.is_some() && !asked_for_phone => {
+                asked_for_phone = true;
+                handle.login(LoginInput::UsePhone);
+            }
+            LinkState::Pairing(PairingPrompt::Qr(data)) if shown.as_deref() != Some(data) => {
+                shown = Some(data.clone());
+                println!();
+                println!("No celular: Telegram > Configurações > Dispositivos > Conectar dispositivo desktop.");
+                match term::qr_text(data, !light_background) {
+                    Some(qr) => println!("{qr}"),
+                    None => println!("(não consegui desenhar o QR code)"),
+                }
+                println!("O código troca sozinho; este terminal mostra o novo.");
+            }
+            LinkState::Pairing(PairingPrompt::Ask(ask)) if !ask.busy => {
+                if let Some(problem) = ask.problem {
+                    println!("{}", term::login_problem_text(problem));
+                }
+                let Some(input) = answer(ask, phone.as_deref()).await else {
+                    println!("Nada foi digitado: a vinculação foi deixada de lado.");
+                    return false;
+                };
+                handle.login(input);
+                // The time given is for each step, not for all of them.
+                deadline = Instant::now() + patience;
+                // What is on screen is still the question just answered: wait for the next.
+                if watch.changed().await.is_err() {
+                    return false;
+                }
+                continue;
             }
             LinkState::Online => return true,
             LinkState::NotLinked | LinkState::LoggedOut | LinkState::Blocked(_) | LinkState::Stopped => {
@@ -190,8 +324,7 @@ pub struct RunOptions {
 pub async fn run(options: RunOptions) -> Result<bool, Box<dyn Error>> {
     let target = target(options.data, false)?;
     announce(&target);
-    let workspace =
-        Workspace::open(WorkspaceConfig::new(&target.root), Arc::new(WhatsAppBackend::new()), &*target.keys).await?;
+    let workspace = Workspace::open(WorkspaceConfig::new(&target.root), backends(), &*target.keys).await?;
     let mut events = workspace.subscribe();
 
     for failed in workspace.failed() {
@@ -267,8 +400,7 @@ pub async fn send_file(options: SendFileOptions) -> Result<bool, Box<dyn Error>>
     let chat = chat_jid(&options.to)?;
     let target = target(options.data.clone(), false)?;
     announce(&target);
-    let workspace =
-        Workspace::open(WorkspaceConfig::new(&target.root), Arc::new(WhatsAppBackend::new()), &*target.keys).await?;
+    let workspace = Workspace::open(WorkspaceConfig::new(&target.root), backends(), &*target.keys).await?;
     let outcome = send_file_with(&workspace, &options, &chat).await;
     workspace.shutdown().await;
     outcome
@@ -357,7 +489,9 @@ fn discard(media: &OutgoingMedia) {
 }
 
 fn pick_account(workspace: &Workspace, wanted: Option<&str>) -> Result<AccountHandle, String> {
-    let accounts = workspace.accounts();
+    // Files go out to a phone number, which is how a WhatsApp chat is addressed.
+    let accounts: Vec<AccountHandle> =
+        workspace.accounts().into_iter().filter(|account| account.channel().is_whatsapp()).collect();
     match wanted {
         None if accounts.len() == 1 => Ok(accounts[0].clone()),
         None if accounts.is_empty() => Err("nenhuma conta vinculada. Use `zapspace link` primeiro.".into()),

@@ -2,9 +2,10 @@
 //! the window that lists them all.
 
 use eframe::egui::{self, Color32, Context, Key, Rect, RichText, Sense, Stroke, Ui, pos2, vec2};
-use zapspace_model::{Cursor, LinkState, MediaPart, Message, MessageKind, Rgb, StoredMessage};
+use zapspace_model::{Channel, Cursor, LinkState, MediaPart, Message, MessageKind, Rgb, Secret, StoredMessage};
 use zapspace_store::MediaShelf;
 use zapspace_wa::{PrivacyKind, PrivacyRule, SettingChange};
+use zeroize::Zeroizing;
 
 use super::icons::{self, Icon};
 use super::media::Thumbs;
@@ -113,6 +114,14 @@ pub struct Dialogs {
     own_filled: Option<(Option<String>, Option<String>)>,
     /// The user asked for a newer version to be looked for.
     update_asked: bool,
+    /// What kind of account is being added.
+    channel: Channel,
+    /// The two values of a Telegram application being typed. The second is wiped when the
+    /// window is done with it.
+    app_id: String,
+    app_hash: Zeroizing<String>,
+    /// The new Telegram account uses the values another one was given.
+    app_shared: bool,
 }
 
 /// What the user chose in a window this frame.
@@ -120,6 +129,9 @@ enum Outcome {
     Stay,
     Close,
     Add,
+    /// Add a Telegram account, with the values of the application typed, or with the ones
+    /// another account was given.
+    AddTelegram,
     Save(usize),
     Remove(usize),
     /// Remove the account at this position among the ones that did not open.
@@ -176,6 +188,10 @@ impl Default for Dialogs {
             own_about: String::new(),
             own_filled: None,
             update_asked: false,
+            channel: Channel::WhatsApp,
+            app_id: String::new(),
+            app_hash: Zeroizing::new(String::new()),
+            app_shared: true,
         }
     }
 }
@@ -200,8 +216,17 @@ impl Dialogs {
         }
     }
 
+    /// Forgets the values of a Telegram application being typed.
+    fn forget_typed(&mut self) {
+        self.app_id.clear();
+        self.app_hash = Zeroizing::new(String::new());
+        self.app_shared = true;
+    }
+
     /// Opens the window that adds a number, with the next free name and colour.
     pub fn add(&mut self, existing: usize) {
+        self.forget_typed();
+        self.channel = Channel::WhatsApp;
         self.open = Open::Add;
         self.label = format!("Conta {}", existing + 1);
         self.phone.clear();
@@ -277,6 +302,7 @@ impl Dialogs {
         // Who is blocked is asked once per account, the first time somebody's card is opened.
         if let Some(card) = &self.card
             && !card.group
+            && model.tabs[card.tab].profile.channel.caps().remote_settings
             && model.tabs[card.tab].settings_state == SettingsState::Unasked
         {
             model.ask_settings(card.tab);
@@ -338,7 +364,7 @@ impl Dialogs {
             ui.set_width(width);
             ui.spacing_mut().item_spacing.y = 6.0;
             outcome = match self.open {
-                Open::Add => self.add_form(ui, &palette),
+                Open::Add => self.add_form(ui, model, &palette),
                 Open::Edit(tab) => self.edit_form(ui, model, tab, &palette),
                 Open::Remove(tab) => self.remove_form(ui, model, tab, &palette),
                 Open::Broken(index) => self.broken_form(ui, model, index, &palette),
@@ -355,7 +381,22 @@ impl Dialogs {
 
         match outcome {
             Outcome::Stay => {}
-            Outcome::Close => self.open = Open::Nothing,
+            Outcome::Close => {
+                self.forget_typed();
+                self.open = Open::Nothing;
+            }
+            Outcome::AddTelegram => {
+                // With the values of another account, none are sent: the engine has them.
+                let credential = if self.app_shared && telegram_account(model).is_some() {
+                    None
+                } else {
+                    format::telegram_app(&self.app_id, &self.app_hash).ok().map(|app| Secret::new(app.as_str()))
+                };
+                model.follow_next_account();
+                control.add_telegram_account(self.label.trim().to_owned(), self.color, credential);
+                self.forget_typed();
+                self.open = Open::Nothing;
+            }
             Outcome::Open(Open::Add) => self.add(model.tabs.len()),
             Outcome::Open(Open::Edit(tab)) => self.edit(model, tab),
             Outcome::Open(Open::Remove(tab)) => self.remove(model, tab),
@@ -418,8 +459,122 @@ impl Dialogs {
 
     // -- the forms -----------------------------------------------------------
 
-    fn add_form(&mut self, ui: &mut Ui, palette: &Palette) -> Outcome {
-        heading(ui, palette, "Adicionar número");
+    fn add_form(&mut self, ui: &mut Ui, model: &Model, palette: &Palette) -> Outcome {
+        heading(ui, palette, "Adicionar conta");
+        ui.add_space(6.0);
+        let accent = account_color(self.color);
+        let gap = 8.0;
+        let kinds = [Channel::WhatsApp, Channel::Telegram];
+        let width = (ui.available_width() - gap * (kinds.len() as f32 - 1.0)) / kinds.len() as f32;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for channel in kinds {
+                let chosen = self.channel == channel;
+                let name = format::channel_name(channel);
+                if channel_tile(ui, palette, width, icons::of_channel(channel), name, accent, chosen).clicked()
+                    && !chosen
+                {
+                    self.channel = channel;
+                    self.focus_name = true;
+                }
+            }
+        });
+        ui.add_space(10.0);
+        match self.channel {
+            Channel::WhatsApp => self.add_number(ui, palette),
+            Channel::Telegram => self.add_telegram(ui, model, palette),
+        }
+    }
+
+    /// A Telegram account, entered with the values of an application the user registered
+    /// with Telegram: typed here, or the ones another account of this window was given.
+    fn add_telegram(&mut self, ui: &mut Ui, model: &Model, palette: &Palette) -> Outcome {
+        hint(
+            ui,
+            palette,
+            "Conecta uma conta do Telegram pela API do Telegram. O ZapSpace é um aplicativo independente: não é \
+             o Telegram oficial.",
+        );
+        ui.add_space(10.0);
+        let name = self.name_field(ui, palette);
+        self.color_field(ui, palette);
+
+        let other = telegram_account(model);
+        if let Some(other) = other {
+            ui.checkbox(
+                &mut self.app_shared,
+                RichText::new(format!("Usar os mesmos dados de \"{}\"", other.profile.label)).size(13.5),
+            );
+            hint(ui, palette, "Desmarque para informar o api_id e o api_hash de outro aplicativo.");
+        }
+        let typed = other.is_none() || !self.app_shared;
+        let mut wrong = None;
+        let mut left = false;
+        if typed {
+            ui.label(RichText::new("Dados do aplicativo").font(fonts::medium(12.5)).color(palette.weak));
+            for step in [
+                "1. Abra my.telegram.org e entre com o número da conta.",
+                "2. Em \"API development tools\", crie um aplicativo com qualquer nome.",
+                "3. Copie para cá o api_id e o api_hash que aparecem.",
+            ] {
+                ui.label(RichText::new(step).font(fonts::regular(12.5)).color(palette.text));
+            }
+            ui.add_space(4.0);
+            let id = ui.add(
+                egui::TextEdit::singleline(&mut self.app_id)
+                    .font(fonts::regular(14.5))
+                    .hint_text("api_id")
+                    .char_limit(12)
+                    .desired_width(f32::INFINITY)
+                    .margin(vec2(12.0, 9.0)),
+            );
+            let hash = ui.add(
+                egui::TextEdit::singleline(&mut *self.app_hash)
+                    .font(fonts::regular(14.5))
+                    .password(true)
+                    .hint_text("api_hash")
+                    .char_limit(40)
+                    .desired_width(f32::INFINITY)
+                    .margin(vec2(12.0, 9.0)),
+            );
+            left = id.lost_focus() || hash.lost_focus();
+            hint(
+                ui,
+                palette,
+                "São pedidos uma vez só e ficam cifrados neste computador. Só são enviados ao Telegram. O número, \
+                 o código e a senha são pedidos no passo seguinte.",
+            );
+            // Said only of what was written: an empty field is not a mistake yet.
+            wrong = match format::telegram_app(&self.app_id, &self.app_hash) {
+                Err(format::AppDataProblem::Id) if !self.app_id.trim().is_empty() => Some(format::AppDataProblem::Id),
+                Err(format::AppDataProblem::Hash) if !self.app_hash.trim().is_empty() => {
+                    Some(format::AppDataProblem::Hash)
+                }
+                _ => None,
+            };
+            if let Some(problem) = wrong {
+                ui.label(RichText::new(format::app_data_text(problem)).color(palette.warning_text).size(12.0));
+            }
+        }
+        ui.add_space(14.0);
+
+        let filled = !typed || format::telegram_app(&self.app_id, &self.app_hash).is_ok();
+        let ready = !self.label.trim().is_empty() && filled && wrong.is_none();
+        let enter = ui.input(|input| input.key_pressed(Key::Enter)) && (name.lost_focus() || left);
+        let mut outcome = Outcome::Stay;
+        ui.horizontal(|ui| {
+            let accent = account_color(self.color);
+            if primary(ui, "Continuar", accent, ready).clicked() || (enter && ready) {
+                outcome = Outcome::AddTelegram;
+            }
+            if secondary(ui, "Cancelar").clicked() {
+                outcome = Outcome::Close;
+            }
+        });
+        outcome
+    }
+
+    fn add_number(&mut self, ui: &mut Ui, palette: &Palette) -> Outcome {
         hint(
             ui,
             palette,
@@ -467,7 +622,18 @@ impl Dialogs {
             return Outcome::Close;
         };
         heading(ui, palette, "Nova conversa");
-        hint(ui, palette, "Digite o número com o código do país e o DDD. Espaços, traços e o + são ignorados.");
+        // Where people go by a name they chose, the name finds them, and so does the number.
+        let by_name = account.profile.channel.caps().start_by_handle;
+        if by_name {
+            hint(
+                ui,
+                palette,
+                "Digite o @nome de quem você procura (também serve um endereço t.me/nome), ou o número com o \
+                 código do país e o DDD.",
+            );
+        } else {
+            hint(ui, palette, "Digite o número com o código do país e o DDD. Espaços, traços e o + são ignorados.");
+        }
         ui.add_space(10.0);
         let mut outcome = Outcome::Stay;
         if model.tabs.len() > 1 {
@@ -489,14 +655,15 @@ impl Dialogs {
             });
             ui.add_space(6.0);
         }
-        ui.label(RichText::new("Número do celular").font(fonts::medium(12.5)).color(palette.weak));
+        let title = if by_name { "Nome de usuário ou número" } else { "Número do celular" };
+        ui.label(RichText::new(title).font(fonts::medium(12.5)).color(palette.weak));
         let phone = ui.add(
             egui::TextEdit::singleline(&mut self.phone)
                 .font(fonts::regular(14.5))
-                .hint_text("+55 11 91234-1235")
+                .hint_text(if by_name { "@nome" } else { "+55 11 91234-1235" })
                 .desired_width(f32::INFINITY)
                 .margin(vec2(12.0, 9.0))
-                .char_limit(24),
+                .char_limit(if by_name { 64 } else { 24 }),
         );
         if std::mem::take(&mut self.focus_name) {
             phone.request_focus();
@@ -508,11 +675,16 @@ impl Dialogs {
                     .color(palette.warning_text)
                     .size(12.0),
             );
-        } else if self.phone_incomplete() {
+        } else if by_name && self.phone_incomplete() && format::handle_typed(&self.phone).is_none() {
+            let text =
+                "Um nome tem de 4 a 32 letras, números ou _, e começa por letra. Um número leva o código do país.";
+            ui.label(RichText::new(text).color(palette.warning_text).size(12.0));
+        } else if !by_name && self.phone_incomplete() {
             ui.label(RichText::new("O número parece incompleto.").color(palette.warning_text).size(12.0));
         }
         ui.add_space(14.0);
-        let digits = self.phone_digits();
+        // A name is looked for as it is; anything else has to be a number.
+        let digits = by_name.then(|| format::handle_typed(&self.phone)).flatten().or_else(|| self.phone_digits());
         let ready = online && digits.is_some();
         let enter = ui.input(|input| input.key_pressed(Key::Enter)) && phone.lost_focus();
         ui.horizontal(|ui| {
@@ -576,7 +748,13 @@ impl Dialogs {
         }
         ui.vertical_centered(|ui| {
             ui.label(RichText::new(&card.title).font(fonts::bold(22.0)).color(palette.text));
-            let under = if card.group { Some("Grupo".to_owned()) } else { card.phone.clone() };
+            // A channel and a program say what they are, as a group does.
+            let kind = model.current_row().and_then(|row| format::chat_kind(&row.chat));
+            let under = if card.group {
+                Some(kind.unwrap_or("Grupo").to_owned())
+            } else {
+                kind.map(str::to_owned).or(card.phone.clone())
+            };
             if let Some(under) = under.filter(|under| *under != card.title) {
                 ui.label(RichText::new(under).font(fonts::regular(15.0)).color(palette.weak));
             }
@@ -689,9 +867,12 @@ impl Dialogs {
                 let line = Line {
                     icon: Some(Icon::Lock),
                     title: "Criptografia",
-                    under: Some(
-                        "O WhatsApp protege as mensagens de ponta a ponta. Neste Mac elas ficam guardadas cifradas.",
-                    ),
+                    under: Some(if tab.profile.channel == Channel::Telegram {
+                        "As conversas passam pelos servidores do Telegram e não são protegidas de ponta a ponta. \
+                         Neste computador ficam guardadas cifradas."
+                    } else {
+                        "O WhatsApp protege as mensagens de ponta a ponta. Neste Mac elas ficam guardadas cifradas."
+                    }),
                     ..Line::default()
                 };
                 row(ui, palette, &line, None);
@@ -702,13 +883,20 @@ impl Dialogs {
                 let line = Line {
                     icon: Some(Icon::Trash),
                     title: "Apagar conversa",
-                    under: Some("Apaga a conversa no WhatsApp (celular incluído) e os arquivos dela neste Mac."),
+                    under: Some(if tab.profile.channel == Channel::Telegram && !card.jid.is_person() {
+                        "Sai daqui no Telegram e apaga a conversa e os arquivos dela deste computador."
+                    } else if tab.profile.channel == Channel::Telegram {
+                        "Apaga a conversa no Telegram, só para você, e os arquivos dela neste computador."
+                    } else {
+                        "Apaga a conversa no WhatsApp (celular incluído) e os arquivos dela neste Mac."
+                    }),
                     ..Line::default()
                 };
                 if row(ui, palette, &line, Some(Icon::ChevronRight)).clicked() {
                     outcome = Outcome::Page(Page::Delete);
                 }
-                if card.group {
+                // Where the service has no such thing, deleting the conversation is what leaves the group.
+                if card.group && tab.profile.channel != Channel::Telegram {
                     divider(ui, palette);
                     let line = Line {
                         icon: Some(Icon::Trash),
@@ -722,7 +910,7 @@ impl Dialogs {
                         outcome = Outcome::Page(Page::EndGroup);
                     }
                 }
-                if !card.group {
+                if !card.group && tab.profile.channel.caps().remote_settings {
                     divider(ui, palette);
                     let listed = model.blocked_as(card.tab, &card.jid);
                     let (title, under, change) = match &listed {
@@ -1052,6 +1240,14 @@ impl Dialogs {
         let counts = card.counts;
         let files = counts.pictures + counts.sounds + counts.documents;
         let holds = match files {
+            _ if tab.profile.channel == Channel::Telegram && !card.jid.is_person() => {
+                "Você sai daqui no Telegram, e a conversa e os arquivos dela são apagados deste computador.".to_owned()
+            }
+            _ if tab.profile.channel == Channel::Telegram => {
+                "A conversa será apagada no Telegram, só para você, em todos os seus aparelhos, e neste computador, \
+                 com os arquivos que ela tem."
+                    .to_owned()
+            }
             0 => "A conversa será apagada no WhatsApp, em todos os seus aparelhos, e neste Mac.".to_owned(),
             1 => "A conversa será apagada no WhatsApp, em todos os seus aparelhos, e neste Mac, com o arquivo que ela tem.".to_owned(),
             many => format!(
@@ -1223,7 +1419,11 @@ impl Dialogs {
             return Outcome::Close;
         }
         heading(ui, palette, "Editar conta");
-        hint(ui, palette, "O nome, a cor e o som só existem aqui, no ZapSpace. O WhatsApp não é avisado.");
+        if model.tabs[tab].profile.channel == Channel::Telegram {
+            hint(ui, palette, "O nome, a cor e o som só existem aqui, no ZapSpace. O Telegram não é avisado.");
+        } else {
+            hint(ui, palette, "O nome, a cor e o som só existem aqui, no ZapSpace. O WhatsApp não é avisado.");
+        }
         ui.add_space(10.0);
         let name = self.name_field(ui, palette);
         self.color_field(ui, palette);
@@ -1253,21 +1453,26 @@ impl Dialogs {
         };
         heading(ui, palette, &format!("Remover \"{}\"?", account.profile.label));
         ui.add_space(4.0);
-        ui.label(
-            RichText::new(
+        // An account of Telegram is not a phone's: what stays behind is a session, in Telegram.
+        let (gone, also, needs) = if account.profile.channel == Channel::Telegram {
+            (
+                "As conversas desta conta guardadas neste computador serão apagadas. Elas continuam no Telegram.",
+                "Encerrar também a sessão deste aplicativo no Telegram",
+                "Precisa que a conta esteja conectada agora. Sem isso, a sessão continua na lista de dispositivos \
+                 do Telegram.",
+            )
+        } else {
+            (
                 "As conversas deste número guardadas neste computador serão apagadas. \
                  As conversas continuam no celular.",
+                "Desconectar também este aparelho no celular",
+                "Precisa que o número esteja conectado agora. Sem isso, o aparelho continua na lista do celular.",
             )
-            .font(fonts::regular(13.5))
-            .color(palette.text),
-        );
+        };
+        ui.label(RichText::new(gone).font(fonts::regular(13.5)).color(palette.text));
         ui.add_space(8.0);
-        ui.checkbox(&mut self.unlink, RichText::new("Desconectar também este aparelho no celular").size(13.5));
-        hint(
-            ui,
-            palette,
-            "Precisa que o número esteja conectado agora. Sem isso, o aparelho continua na lista do celular.",
-        );
+        ui.checkbox(&mut self.unlink, RichText::new(also).size(13.5));
+        hint(ui, palette, needs);
         ui.add_space(14.0);
         let mut outcome = Outcome::Stay;
         ui.horizontal(|ui| {
@@ -1472,6 +1677,41 @@ fn field(
     });
     ui.add_space(8.0);
     asked
+}
+
+/// A Telegram account of this window, whose application's values a new one can use.
+fn telegram_account(model: &Model) -> Option<&AccountTab> {
+    model.tabs.iter().find(|tab| tab.profile.channel == Channel::Telegram)
+}
+
+/// One of the kinds of account to add: the chosen one is ringed in the account's colour.
+fn channel_tile(
+    ui: &mut Ui,
+    palette: &Palette,
+    width: f32,
+    icon: Icon,
+    label: &str,
+    accent: Color32,
+    chosen: bool,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 64.0), Sense::click());
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, chosen, label));
+    let fill = if chosen {
+        palette.chip_fill(accent)
+    } else if response.hovered() {
+        palette.hover
+    } else {
+        palette.raised
+    };
+    ui.painter().rect_filled(rect, 14.0, fill);
+    if chosen {
+        ui.painter().rect_stroke(rect, 14.0, Stroke::new(1.5, accent), egui::StrokeKind::Inside);
+    }
+    let ink = if chosen { palette.chip_text(accent) } else { palette.weak };
+    icons::draw(ui.painter(), pos2(rect.center().x, rect.top() + 23.0), 19.0, icon, ink);
+    let at = pos2(rect.center().x, rect.top() + 46.0);
+    paint::centered_line(ui.painter(), at, label, fonts::medium(12.5), palette.text, width - 10.0);
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 fn kind_title(kind: PrivacyKind) -> &'static str {
@@ -1714,7 +1954,7 @@ fn account_line(ui: &mut Ui, index: usize, tab: &AccountTab, palette: &Palette) 
     );
     let status_y = rect.center().y + 10.0;
     painter.circle_filled(pos2(text_left + 3.5, status_y), 3.5, rail::state_color(&tab.link, palette));
-    let mut status = format::status_label(&tab.link).to_owned();
+    let mut status = format::status_label(tab.profile.channel, &tab.link).to_owned();
     if let Some(phone) = tab.profile.phone.as_deref() {
         status.push_str("   ");
         status.push_str(&format::pretty_digits(phone));

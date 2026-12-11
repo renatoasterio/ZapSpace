@@ -56,6 +56,14 @@ pub enum Event {
         message: MessageId,
         percent: u8,
     },
+    /// The service refused a message, for a reason the user can do something about. The
+    /// message is marked failed as any other that did not go.
+    SendRefused {
+        account: AccountId,
+        chat: Jid,
+        message: MessageId,
+        reason: zapspace_wa::SendRefusal,
+    },
     /// A message could not be sent on to other chats: the account is away, or the
     /// message is of a kind that does not go on (taken back, or an attachment of which
     /// nothing but the notice was kept).
@@ -164,6 +172,56 @@ pub enum Event {
     Problem {
         account: AccountId,
         problem: Problem,
+    },
+    /// The service gave a message sent from here an id of its own: it is known by
+    /// `to` from now on. [`Event::MessagesChanged`] comes with it.
+    MessageRenamed {
+        account: AccountId,
+        chat: Jid,
+        from: MessageId,
+        to: MessageId,
+    },
+    /// Somebody is writing in a chat, right now: `who` in a group, with the name they
+    /// go by when it is known. It holds for a few seconds, or until their message comes.
+    Typing {
+        account: AccountId,
+        chat: Jid,
+        who: Option<Jid>,
+        name: Option<String>,
+    },
+    /// What came of [`crate::AccountHandle::load_older`]: whether the service may have
+    /// more from before what is kept now, or `Err` when it could not be asked. The
+    /// messages are in the archive by now.
+    OlderLoaded {
+        account: AccountId,
+        chat: Jid,
+        more: Result<bool, ()>,
+    },
+    /// What came of [`crate::AccountHandle::join`].
+    Joined {
+        account: AccountId,
+        chat: Jid,
+        joined: bool,
+    },
+    /// What a program answered to a button, or `Err` when it could not be pressed.
+    ButtonAnswered {
+        account: AccountId,
+        chat: Jid,
+        message: MessageId,
+        answer: Result<zapspace_wa::ButtonAnswer, ()>,
+    },
+    /// The commands a program takes; `None` when it could not be asked.
+    BotCommands {
+        account: AccountId,
+        chat: Jid,
+        commands: Option<Vec<zapspace_wa::BotCommand>>,
+    },
+    /// The sponsored messages to show in a channel now; none when there are none, or
+    /// when the service could not be asked.
+    Sponsored {
+        account: AccountId,
+        chat: Jid,
+        posts: Vec<zapspace_wa::Sponsored>,
     },
 }
 

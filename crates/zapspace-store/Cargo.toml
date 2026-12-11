@@ -1,6 +1,6 @@
 [package]
 name = "zapspace-store"
-description = "Encrypted, searchable message archive of one WhatsApp account"
+description = "Encrypted, searchable message archive of one account"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 zapspace-model.workspace = true
 rusqlite.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 zeroize.workspace = true
 

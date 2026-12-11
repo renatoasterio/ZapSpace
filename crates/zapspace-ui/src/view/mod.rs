@@ -7,6 +7,7 @@ mod conversation;
 mod dialogs;
 mod editor;
 mod emoji;
+mod extras;
 mod forward;
 mod icons;
 mod media;
@@ -82,6 +83,8 @@ pub struct ZapApp {
     conversation: conversation::View,
     chats: chats::Request,
     qr: pairing::QrCache,
+    /// What is being typed to enter a Telegram account.
+    login: pairing::Login,
     dialogs: dialogs::Dialogs,
     /// The sheet that shows what is about to be sent.
     sheet: attach::State,
@@ -143,6 +146,7 @@ impl ZapApp {
             conversation: conversation::View::new(pretend_microphone),
             chats: chats::Request { narrow: crate::theme::narrow_list(), ..chats::Request::default() },
             qr: pairing::QrCache::default(),
+            login: pairing::Login::default(),
             dialogs,
             sheet: attach::State::default(),
             editor: editor::State::default(),
@@ -327,6 +331,8 @@ impl ZapApp {
             || self.model.picked.is_some()
             || self.model.revoke_asked.is_some()
             || self.model.reached.is_some()
+            || self.model.service.alert.is_some()
+            || self.model.service.open_asked.is_some()
             || self.model.replying.is_some()
             || self.model.editing.is_some();
         if !typing && !covered && ctx.input(|input| input.key_pressed(Key::Escape)) {
@@ -419,6 +425,10 @@ impl eframe::App for ZapApp {
         if let Some(play) = self.options.play.as_mut() {
             play.drawn();
         }
+        // What passes by itself ("digitando…", a passing notice) is taken off the screen when its time comes.
+        if let Some(wait) = self.model.service_wakes_in() {
+            ctx.request_repaint_after(wait + std::time::Duration::from_millis(20));
+        }
 
         self.model.faces.get_mut().begin_frame();
 
@@ -497,7 +507,7 @@ impl eframe::App for ZapApp {
             if !has_accounts {
                 self.welcome(ui, &palette);
             } else if pairing::applies(&self.model) {
-                pairing::show(ui, &self.model, &mut self.qr);
+                pairing::show(ui, &self.model, &mut self.qr, &mut self.login, &self.control);
             } else {
                 action = conversation::show(ui, &mut self.model, &mut self.conversation);
             }
@@ -1118,21 +1128,21 @@ impl ZapApp {
         painter.text(
             pos2(center.x, center.y - 6.0),
             Align2::CENTER_CENTER,
-            "Todos os seus números de WhatsApp em uma só janela.",
+            "Seus números de WhatsApp e suas contas do Telegram em uma só janela.",
             fonts::regular(15.0),
             palette.weak,
         );
         painter.text(
             pos2(center.x, center.y + 16.0),
             Align2::CENTER_CENTER,
-            "Veja as conversas de todos juntas, ou de um número por vez.",
+            "Veja as conversas de todas as contas juntas, ou de uma por vez.",
             fonts::regular(15.0),
             palette.weak,
         );
         let accent = account_color(ACCOUNT_COLORS[0]);
         let button = egui::Rect::from_center_size(pos2(center.x, center.y + 74.0), vec2(250.0, 44.0));
         let widget = egui::Button::new(
-            egui::RichText::new("Vincular o primeiro número").font(fonts::semibold(14.5)).color(on_color(accent)),
+            egui::RichText::new("Adicionar a primeira conta").font(fonts::semibold(14.5)).color(on_color(accent)),
         )
         .fill(accent)
         .corner_radius(22)
@@ -1144,7 +1154,7 @@ impl ZapApp {
         ui.painter().text(
             pos2(center.x, center.y + 126.0),
             Align2::CENTER_CENTER,
-            "Aplicativo independente: não é o WhatsApp oficial. Use com cuidado e comece pelo seu número pessoal.",
+            "Aplicativo independente: não é o WhatsApp nem o Telegram oficial. Use com cuidado e comece pelo seu número pessoal.",
             fonts::regular(12.0),
             palette.weak,
         );

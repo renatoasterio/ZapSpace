@@ -91,6 +91,28 @@ pub enum Icon {
     Gear,
     /// A head over its shoulders: a person, a contact.
     Person,
+    /// An "at" sign: an account of Telegram, where people go by the name they chose.
+    At,
+    /// A megaphone: a channel, where one writes and many read.
+    Megaphone,
+    /// A square head with two eyes and an antenna: a program that answers.
+    Robot,
+    /// An eye: how many saw a post.
+    Eye,
+}
+
+/// The mark of a channel, for where accounts of more than one kind are side by side.
+pub fn of_channel(channel: zapspace_model::Channel) -> Icon {
+    match channel {
+        zapspace_model::Channel::WhatsApp => Icon::Phone,
+        zapspace_model::Channel::Telegram => Icon::At,
+    }
+}
+
+/// Draws `icon` as a thing of its own in a layout, `size` points tall.
+pub fn draw_at(ui: &mut eframe::egui::Ui, size: f32, icon: Icon, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(eframe::egui::vec2(size, size), eframe::egui::Sense::hover());
+    draw(ui.painter(), rect.center(), size, icon, color);
 }
 
 /// Draws `icon` centred on `center`, `size` points tall.
@@ -247,6 +269,38 @@ pub fn draw(painter: &Painter, center: Pos2, size: f32, icon: Icon, color: Color
             (-0.36, -0.10),
             (-0.34, -0.28),
         ]),
+        Icon::At => {
+            // The "a" in the middle, and the ring that leaves its stem and goes around.
+            painter.circle_stroke(at(0.0, 0.0), size * 0.15, stroke);
+            let mut ring = vec![(0.15, -0.15), (0.15, 0.06)];
+            ring.extend(arc((0.255, 0.06), 0.105, PI, 0.0));
+            ring.extend(arc((0.0, 0.0), 0.36, 0.17, -PI * 0.75));
+            ring.extend(arc((0.0, 0.0), 0.36, -PI * 0.75, -PI * 1.6));
+            line(&ring);
+        }
+        Icon::Megaphone => {
+            let horn = [(-0.38, -0.10), (-0.16, -0.10), (0.26, -0.34), (0.26, 0.34), (-0.16, 0.10), (-0.38, 0.10)];
+            line(&horn);
+            line(&[horn[5], horn[0]]);
+            line(&[(-0.26, 0.10), (-0.18, 0.36), (-0.04, 0.36), (-0.10, 0.14)]);
+            line(&[(0.38, -0.10), (0.38, 0.10)]);
+        }
+        Icon::Robot => {
+            line(&[(-0.30, -0.14), (0.30, -0.14), (0.30, 0.32), (-0.30, 0.32), (-0.30, -0.14)]);
+            line(&[(0.0, -0.14), (0.0, -0.32)]);
+            painter.circle_filled(at(0.0, -0.36), size * 0.05, color);
+            painter.circle_filled(at(-0.13, 0.06), size * 0.055, color);
+            painter.circle_filled(at(0.13, 0.06), size * 0.055, color);
+            line(&[(-0.40, 0.02), (-0.40, 0.18)]);
+            line(&[(0.40, 0.02), (0.40, 0.18)]);
+        }
+        Icon::Eye => {
+            let mut lid = arc((0.0, 0.26), 0.48, PI * 1.20, PI * 1.80);
+            lid.extend(arc((0.0, -0.26), 0.48, PI * 0.20, PI * 0.80));
+            lid.push(lid[0]);
+            line(&lid);
+            painter.circle_filled(at(0.0, 0.0), size * 0.09, color);
+        }
         Icon::Camera => {
             line(&[(-0.40, -0.24), (0.12, -0.24), (0.12, 0.24), (-0.40, 0.24), (-0.40, -0.24)]);
             line(&[(0.12, -0.06), (0.40, -0.22), (0.40, 0.22), (0.12, 0.06)]);

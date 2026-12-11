@@ -76,6 +76,11 @@ pub fn bold(size: f32) -> FontId {
     FontId::new(size, BOLD_FAMILY.clone())
 }
 
+/// Letters of one width: a piece of code inside a message.
+pub fn mono(size: f32) -> FontId {
+    FontId::monospace(size)
+}
+
 /// Maps the system font into memory. `None` when the file is not there.
 fn map_system_font() -> Option<Bytes> {
     let mut cache = SourceCache::new(SourceCacheOptions::default());

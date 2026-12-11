@@ -4,11 +4,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, Row, TransactionBehavior, named_params};
+use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, Row, TransactionBehavior, named_params, params};
 use zapspace_model::{
-    Change, Chat, ChatFilter, ChatMeta, ContactInfo, Cursor, DeliveryStatus, Jid, MediaInfo, Message, MessageChange,
-    MessageId, MessageKind, MessagePage, Origin, OutgoingMedia, Quote, Reaction, ReadTarget, SearchHit, SecretKey,
-    StoredMessage, Timestamp, Unread,
+    Change, Chat, ChatFilter, ChatFlags, ChatMeta, ContactInfo, Cursor, DeliveryStatus, Extra, Jid, MediaInfo, Message,
+    MessageChange, MessageId, MessageKind, MessagePage, Origin, OutgoingMedia, Quote, Reaction, ReadTarget, SearchHit,
+    SecretKey, StoredMessage, Timestamp, Unread,
 };
 use zeroize::Zeroizing;
 
@@ -71,8 +71,8 @@ fn join_split_chats(tx: &rusqlite::Transaction<'_>) -> Result<usize, StoreError>
 // ---------------------------------------------------------------------------
 
 const INSERT_MESSAGE: &str = "
-    INSERT INTO message (chat, id, sender, sender_name, from_me, ts, kind, status, body, edited, quote, forwarded)
-    VALUES (:chat, :id, :sender, :sender_name, :from_me, :ts, :kind, :status, :body, :edited, :quote, :forwarded)
+    INSERT INTO message (chat, id, sender, sender_name, from_me, ts, kind, status, body, edited, quote, forwarded, extra)
+    VALUES (:chat, :id, :sender, :sender_name, :from_me, :ts, :kind, :status, :body, :edited, :quote, :forwarded, :extra)
     ON CONFLICT (chat, id) DO NOTHING";
 
 const INSERT_RAW: &str = "INSERT INTO message_raw (seq, data) VALUES (?1, ?2)";
@@ -101,10 +101,11 @@ const UPSERT_CHAT_FROM_MESSAGES: &str = "
 /// Applies a partial update: a `NULL` parameter means "leave as it is", except
 /// for the mute, which is told apart by `:mute_set`.
 const UPSERT_CHAT_META: &str = "
-    INSERT INTO chat (jid, name, is_group, pinned, archived, muted_until, unread)
+    INSERT INTO chat (jid, name, is_group, pinned, archived, muted_until, unread, flags)
     VALUES (:jid, :name, :is_group, COALESCE(:pinned, 0), COALESCE(:archived, 0),
-            CASE WHEN :mute_set THEN :muted ELSE NULL END, COALESCE(:unread, 0))
+            CASE WHEN :mute_set THEN :muted ELSE NULL END, COALESCE(:unread, 0), COALESCE(:flags, 0))
     ON CONFLICT (jid) DO UPDATE SET
+        flags       = COALESCE(:flags, chat.flags),
         name        = COALESCE(:name, chat.name),
         pinned      = COALESCE(:pinned, chat.pinned),
         archived    = COALESCE(:archived, chat.archived),
@@ -136,19 +137,25 @@ const SET_STATUS: &str = "
 ///
 /// A chat kept under a phone number also takes what was told under the address that
 /// hides that number (`other`), which is where the names people give themselves arrive.
+///
+/// A Telegram address starts with a number too, which is not a phone number: it is
+/// never looked up as one, or a chat would take the name of a stranger whose phone
+/// happens to have the same digits.
 const CHATS: &str = "
     SELECT c.jid,
            COALESCE(k.name, p.name,
                     (SELECT o.name FROM contact AS o
-                     WHERE c.is_group = 0 AND o.phone = substr(c.jid, 1, instr(c.jid, '@') - 1)
+                     WHERE c.is_group = 0 AND c.jid NOT LIKE '%.tg'
+                       AND o.phone = substr(c.jid, 1, instr(c.jid, '@') - 1)
                        AND o.name IS NOT NULL LIMIT 1),
                     c.name, k.push_name, p.push_name,
                     (SELECT o.push_name FROM contact AS o
-                     WHERE c.is_group = 0 AND o.phone = substr(c.jid, 1, instr(c.jid, '@') - 1)
+                     WHERE c.is_group = 0 AND c.jid NOT LIKE '%.tg'
+                       AND o.phone = substr(c.jid, 1, instr(c.jid, '@') - 1)
                        AND o.push_name IS NOT NULL LIMIT 1)),
            c.is_group, c.last_ts,
            c.last_kind, c.last_text, c.last_from_me, c.unread, (c.pinned OR c.pinned_here), c.archived,
-           c.muted_until, k.phone
+           c.muted_until, k.phone, c.flags
     FROM chat AS c
         LEFT JOIN contact AS k ON k.jid = c.jid AND c.is_group = 0
         LEFT JOIN contact AS p ON p.jid = k.phone || '@s.whatsapp.net'";
@@ -200,7 +207,9 @@ const PAGE: &str = "
     SELECT m.seq, m.id, m.sender, COALESCE(k.name, p.name, m.sender_name, k.push_name, p.push_name),
            m.from_me, m.ts, m.kind, m.status, m.body,
            d.mime, d.file_name, d.size, d.width, d.height, d.duration, d.animated, d.waveform, m.edited, m.quote, COALESCE(m.forwarded, 0),
-           (SELECT group_concat(r.emoji || char(31) || (r.sender = ''), char(30)) FROM reaction AS r WHERE r.seq = m.seq)
+           (SELECT group_concat(r.emoji || char(31) || (r.sender = '') || char(31) || r.count, char(30))
+            FROM reaction AS r WHERE r.seq = m.seq),
+           m.extra
     FROM message AS m
         LEFT JOIN media AS d ON d.seq = m.seq
         LEFT JOIN contact AS k ON k.jid = m.sender AND m.from_me = 0
@@ -214,7 +223,7 @@ const STORIES: &str = "
     SELECT m.seq, m.id, m.sender, COALESCE(k.name, p.name, m.sender_name, k.push_name, p.push_name),
            m.from_me, m.ts, m.kind, m.status, m.body,
            d.mime, d.file_name, d.size, d.width, d.height, d.duration, d.animated, d.waveform, m.edited, m.quote, COALESCE(m.forwarded, 0),
-           NULL
+           NULL, m.extra
     FROM message AS m
         LEFT JOIN media AS d ON d.seq = m.seq
         LEFT JOIN contact AS k ON k.jid = m.sender AND m.from_me = 0
@@ -233,7 +242,9 @@ const GET_MESSAGE: &str = "
     SELECT m.seq, m.id, m.sender, COALESCE(k.name, p.name, m.sender_name, k.push_name, p.push_name),
            m.from_me, m.ts, m.kind, m.status, m.body,
            d.mime, d.file_name, d.size, d.width, d.height, d.duration, d.animated, d.waveform, m.edited, m.quote, COALESCE(m.forwarded, 0),
-           (SELECT group_concat(e.emoji || char(31) || (e.sender = ''), char(30)) FROM reaction AS e WHERE e.seq = m.seq), r.data
+           (SELECT group_concat(e.emoji || char(31) || (e.sender = '') || char(31) || e.count, char(30))
+            FROM reaction AS e WHERE e.seq = m.seq),
+           m.extra, r.data
     FROM message AS m
         LEFT JOIN media AS d ON d.seq = m.seq
         LEFT JOIN message_raw AS r ON r.seq = m.seq
@@ -269,6 +280,13 @@ const SEARCH: &str = "
     )
     ORDER BY ts DESC, seq DESC
     LIMIT :limit";
+
+/// A message known by its id alone, among the chats of a Telegram account that share
+/// one numbering. The first term is the one the partial index is made for.
+const GONE_ANYWHERE: &str = "
+    SELECT seq, chat FROM message
+    WHERE id = ?1 AND length(id) < 12 AND kind <> ?2
+      AND (chat LIKE '%@user.tg' OR chat LIKE '%@chat.tg')";
 
 const UNREAD: &str = "
     SELECT count(*), COALESCE(sum(unread), 0) FROM chat
@@ -493,6 +511,7 @@ impl Archive {
                     ":edited": message.edited,
                     ":quote": message.quote.as_ref().map(quote_column),
                     ":forwarded": message.forwarded,
+                    ":extra": message.extra.as_ref().and_then(extra_column),
                 })?;
                 if inserted == 0 {
                     continue;
@@ -619,6 +638,7 @@ impl Archive {
                     ":mute_set": meta.muted_until.is_some(),
                     ":muted": meta.muted_until.flatten().map(Timestamp::as_millis),
                     ":unread": meta.unread,
+                    ":flags": meta.flags.map(|flags| flags.0),
                 })?;
                 if let Some(until) = meta.read_until {
                     tx.prepare_cached(READ_UNTIL)?
@@ -896,15 +916,50 @@ impl Archive {
     pub fn apply_change(&self, change: &MessageChange) -> Result<bool, StoreError> {
         let mut conn = self.write();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let found: Option<(i64, String, bool, u8, Option<String>)> = tx
-            .prepare_cached("SELECT seq, sender, from_me, kind, body FROM message WHERE chat = ?1 AND id = ?2")?
+        type Found = (i64, String, bool, u8, Option<String>, Option<String>, bool);
+        let found: Option<Found> = tx
+            .prepare_cached(
+                "SELECT seq, sender, from_me, kind, body, extra, edited FROM message WHERE chat = ?1 AND id = ?2",
+            )?
             .query_row([change.chat.as_str(), change.id.as_str()], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?))
             })
             .optional()?;
-        let Some((seq, sender, from_me, kind, body)) = found else {
+        let Some((seq, sender, from_me, kind, body, extra, was_edited)) = found else {
             return Ok(false);
         };
+        // The service's own totals: they replace what was kept, whoever is told to have asked.
+        if let Change::ReactionsSet(totals) = &change.change {
+            if reactions_from(packed_reactions(&tx, seq)?.as_deref()) == sorted(totals) {
+                return Ok(false);
+            }
+            tx.prepare_cached("DELETE FROM reaction WHERE seq = ?1")?.execute([seq])?;
+            let mut insert = tx.prepare_cached(
+                "INSERT OR REPLACE INTO reaction (seq, sender, emoji, count) VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for total in totals.iter().filter(|total| total.count > 0 && !total.emoji.is_empty()) {
+                let others = total.count - u32::from(total.mine);
+                if total.mine {
+                    insert.execute((seq, "", &total.emoji, 1))?;
+                }
+                if others > 0 {
+                    insert.execute((seq, total_sender(&total.emoji), &total.emoji, others))?;
+                }
+            }
+            drop(insert);
+            tx.commit()?;
+            return Ok(true);
+        }
+        if let Change::Seen(views) = &change.change {
+            let mut kept = extra.as_deref().and_then(extra_from).unwrap_or_default();
+            if kept.views == Some(*views) {
+                return Ok(false);
+            }
+            kept.views = Some(*views);
+            tx.prepare_cached("UPDATE message SET extra = ?2 WHERE seq = ?1")?.execute((seq, extra_column(&kept)))?;
+            tx.commit()?;
+            return Ok(true);
+        }
         // Anybody in the chat may answer a message with an emoji.
         if let Change::Reacted(emoji) = &change.change {
             let who = if change.by_me { "" } else { change.by.as_str() };
@@ -937,18 +992,143 @@ impl Archive {
                 let text = Some(text.as_str()).filter(|text| !text.is_empty());
                 tx.prepare_cached("UPDATE message SET body = ?2, edited = 1 WHERE seq = ?1")?.execute((seq, text))?;
             }
-            Change::Reacted(_) => return Ok(false),
-            Change::Revoked => {
-                tx.prepare_cached("UPDATE message SET body = NULL, edited = 0, kind = ?2 WHERE seq = ?1")?
-                    .execute((seq, MessageKind::Revoked.code()))?;
-                tx.prepare_cached("DELETE FROM reaction WHERE seq = ?1")?.execute([seq])?;
-                tx.prepare_cached("DELETE FROM media WHERE seq = ?1")?.execute([seq])?;
-                tx.prepare_cached("DELETE FROM message_raw WHERE seq = ?1")?.execute([seq])?;
+            Change::Rewritten { text, extra: now, edited } => {
+                let text = text.as_deref().filter(|text| !text.is_empty());
+                let now = now.as_ref().and_then(extra_column);
+                let edited = was_edited || *edited;
+                if body.as_deref() == text && extra == now && edited == was_edited {
+                    return Ok(false);
+                }
+                tx.prepare_cached("UPDATE message SET body = ?2, extra = ?3, edited = ?4 WHERE seq = ?1")?
+                    .execute((seq, text, now, edited))?;
             }
+            Change::Reacted(_) | Change::ReactionsSet(_) | Change::Seen(_) => return Ok(false),
+            Change::Revoked => erase(&tx, seq)?,
         }
         summarize_chat(&tx, &change.chat)?;
         tx.commit()?;
         Ok(true)
+    }
+
+    /// The service took a message sent from here and gave it an id of its own: the
+    /// message is kept under that id from now on, and counts as sent. When the same
+    /// message already got here under the service's id (its echo came first), the
+    /// one that was waiting gives its place to it. Returns whether anything changed.
+    pub fn accept_sent(&self, chat: &Jid, id: &MessageId, server_id: &MessageId) -> Result<bool, StoreError> {
+        if id == server_id {
+            return Ok(false);
+        }
+        let mut conn = self.write();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let seq_of = |id: &MessageId| -> Result<Option<i64>, StoreError> {
+            Ok(tx
+                .prepare_cached("SELECT seq FROM message WHERE chat = ?1 AND id = ?2")?
+                .query_row([chat.as_str(), id.as_str()], |row| row.get(0))
+                .optional()?)
+        };
+        let Some(waiting) = seq_of(id)? else {
+            return Ok(false);
+        };
+        match seq_of(server_id)? {
+            Some(echo) => {
+                // The echo has no file to show and no place in the outbox: it takes them over.
+                tx.prepare_cached("UPDATE OR IGNORE media SET seq = ?2 WHERE seq = ?1")?.execute((waiting, echo))?;
+                tx.prepare_cached("UPDATE message SET ts = (SELECT ts FROM message WHERE seq = ?1) WHERE seq = ?2")?
+                    .execute((waiting, echo))?;
+                tx.prepare_cached("DELETE FROM message WHERE seq = ?1")?.execute([waiting])?;
+            }
+            None => {
+                tx.prepare_cached("UPDATE message SET id = ?2, status = max(status, ?3) WHERE seq = ?1")?.execute((
+                    waiting,
+                    server_id.as_str(),
+                    DeliveryStatus::Sent.code(),
+                ))?;
+            }
+        }
+        // What answers it, here, knows it by the new id too.
+        tx.prepare_cached(
+            "UPDATE message SET quote = ?3 || substr(quote, length(?2) + 1)
+             WHERE chat = ?1 AND quote IS NOT NULL AND substr(quote, 1, length(?2) + 1) = ?2 || char(31)",
+        )?
+        .execute([chat.as_str(), id.as_str(), server_id.as_str()])?;
+        summarize_chat(&tx, chat)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// The other side read everything this account sent to `chat` up to the message
+    /// `through`, for a service that numbers the messages of a chat in order and tells
+    /// only the last one read. Returns how many messages that was news for.
+    pub fn read_through(&self, chat: &Jid, through: &MessageId) -> Result<usize, StoreError> {
+        let Ok(through) = through.as_str().parse::<i64>() else {
+            return Ok(0);
+        };
+        let conn = self.write();
+        let changed = conn
+            .prepare_cached(
+                "UPDATE message SET status = :read
+                 WHERE chat = :chat AND from_me = 1 AND status IN (:sent, :delivered)
+                   AND length(id) < 12 AND id NOT GLOB '*[^0-9]*' AND CAST(id AS INTEGER) <= :through",
+            )?
+            .execute(named_params! {
+                ":chat": chat.as_str(),
+                ":read": DeliveryStatus::Read.code(),
+                ":sent": DeliveryStatus::Sent.code(),
+                ":delivered": DeliveryStatus::Delivered.code(),
+                ":through": through,
+            })?;
+        Ok(changed)
+    }
+
+    /// The service says these messages are no more, whoever deleted them: each leaves
+    /// only a mark, as one taken back does. With no `chat`, they are looked for by id in
+    /// the chats that share one numbering (see `schema`): the conversations with people
+    /// and the small groups of a service that numbers the big ones apart. Returns the
+    /// chats where something was erased.
+    pub fn gone(&self, chat: Option<&Jid>, ids: &[MessageId]) -> Result<Vec<Jid>, StoreError> {
+        let mut conn = self.write();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut touched: Vec<Jid> = Vec::new();
+        for id in ids {
+            let found: Vec<(i64, String)> = match chat {
+                Some(chat) => tx
+                    .prepare_cached("SELECT seq, chat FROM message WHERE chat = ?1 AND id = ?2 AND kind <> ?3")?
+                    .query_map(params![chat.as_str(), id.as_str(), MessageKind::Revoked.code()], |row| {
+                        Ok((row.get(0)?, row.get(1)?))
+                    })?
+                    .collect::<Result<_, _>>()?,
+                None => tx
+                    .prepare_cached(GONE_ANYWHERE)?
+                    .query_map(params![id.as_str(), MessageKind::Revoked.code()], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect::<Result<_, _>>()?,
+            };
+            for (seq, chat) in found {
+                erase(&tx, seq)?;
+                let chat = Jid::from(chat);
+                if !touched.contains(&chat) {
+                    touched.push(chat);
+                }
+            }
+        }
+        for chat in &touched {
+            summarize_chat(&tx, chat)?;
+        }
+        tx.commit()?;
+        Ok(touched)
+    }
+
+    /// The oldest message of a chat that the service numbered, to ask it for what
+    /// came before: `None` when nothing of the chat is kept.
+    pub fn oldest_numbered(&self, chat: &Jid) -> Result<Option<MessageId>, StoreError> {
+        let conn = self.read();
+        let found: Option<String> = conn
+            .prepare_cached(
+                "SELECT id FROM message WHERE chat = ?1 AND length(id) < 12 AND id NOT GLOB '*[^0-9]*'
+                 ORDER BY CAST(id AS INTEGER) LIMIT 1",
+            )?
+            .query_row([chat.as_str()], |row| row.get(0))
+            .optional()?;
+        Ok(found.map(MessageId::from))
     }
 
     /// Every outbox file the archive still refers to, so that a sweep of the
@@ -1470,6 +1650,16 @@ impl Archive {
         Ok(MessagePage { messages, older })
     }
 
+    /// When the other side last wrote in a chat, if it ever did: what a channel that
+    /// only lets an account answer for a while counts from.
+    pub fn last_incoming(&self, chat: &Jid) -> Result<Option<Timestamp>, StoreError> {
+        let newest: Option<i64> = self
+            .read()
+            .prepare_cached("SELECT max(ts) FROM message WHERE chat = ?1 AND from_me = 0 AND kind <> ?2")?
+            .query_row(params![chat.as_str(), MessageKind::System.code()], |row| row.get(0))?;
+        Ok(newest.map(Timestamp::from_millis))
+    }
+
     /// One message with its original protobuf, which is needed to download its
     /// attachment.
     pub fn message(&self, chat: &Jid, id: &MessageId) -> Result<Option<StoredMessage>, StoreError> {
@@ -1478,7 +1668,7 @@ impl Archive {
             .prepare_cached(GET_MESSAGE)?
             .query_row(named_params! { ":chat": chat.as_str(), ":id": id.as_str() }, |row| {
                 let mut stored = message_from_row(row, chat)?;
-                stored.message.raw = row.get(21)?;
+                stored.message.raw = row.get(22)?;
                 Ok(stored)
             })
             .optional()?;
@@ -1652,6 +1842,7 @@ fn chat_from_row(row: &Row<'_>) -> rusqlite::Result<Chat> {
         archived: row.get(9)?,
         muted_until: row.get::<_, Option<i64>>(10)?.map(Timestamp::from_millis),
         phone: row.get(11)?,
+        flags: ChatFlags(row.get(12)?),
     })
 }
 
@@ -1709,28 +1900,73 @@ fn message_from_row(row: &Row<'_>, chat: &Jid) -> rusqlite::Result<StoredMessage
             media: media_from_row(row)?,
             raw: None,
             quote: row.get::<_, Option<String>>(18)?.as_deref().and_then(quote_from),
+            extra: row.get::<_, Option<String>>(21)?.as_deref().and_then(extra_from),
         },
         reactions: reactions_from(row.get::<_, Option<String>>(20)?.as_deref()),
     })
 }
 
-/// The reactions of a message out of the one column they are read in: `emoji␟mine`
-/// for each person, with `␞` between two.
+/// What comes with a message, in the one column it is kept in; nothing when it is empty.
+fn extra_column(extra: &Extra) -> Option<String> {
+    if extra.is_empty() { None } else { serde_json::to_string(extra).ok() }
+}
+
+/// A column written by a newer version that this one cannot read is as good as none.
+fn extra_from(column: &str) -> Option<Extra> {
+    serde_json::from_str(column).ok()
+}
+
+/// The sender a row of totals is kept under: no address starts with `#`.
+fn total_sender(emoji: &str) -> String {
+    format!("#{emoji}")
+}
+
+/// Takes a message back in place: nothing of what it was is left, only the mark.
+fn erase(tx: &rusqlite::Transaction<'_>, seq: i64) -> Result<(), StoreError> {
+    tx.prepare_cached("UPDATE message SET body = NULL, edited = 0, extra = NULL, kind = ?2 WHERE seq = ?1")?
+        .execute((seq, MessageKind::Revoked.code()))?;
+    tx.prepare_cached("DELETE FROM reaction WHERE seq = ?1")?.execute([seq])?;
+    tx.prepare_cached("DELETE FROM media WHERE seq = ?1")?.execute([seq])?;
+    tx.prepare_cached("DELETE FROM message_raw WHERE seq = ?1")?.execute([seq])?;
+    Ok(())
+}
+
+/// The reactions of a message out of the one column they are read in:
+/// `emoji␟mine␟count` for each row, with `␞` between two.
 fn reactions_from(packed: Option<&str>) -> Vec<Reaction> {
     let mut found: Vec<Reaction> = Vec::new();
     for one in packed.unwrap_or_default().split('\u{1e}').filter(|one| !one.is_empty()) {
-        let (emoji, mine) = one.split_once('\u{1f}').unwrap_or((one, "0"));
-        let mine = mine == "1";
+        let mut parts = one.split('\u{1f}');
+        let emoji = parts.next().unwrap_or(one);
+        let mine = parts.next() == Some("1");
+        let count = parts.next().and_then(|count| count.parse::<u32>().ok()).unwrap_or(1);
         match found.iter_mut().find(|reaction| reaction.emoji == emoji) {
             Some(reaction) => {
-                reaction.count += 1;
+                reaction.count = reaction.count.saturating_add(count);
                 reaction.mine |= mine;
             }
-            None => found.push(Reaction { emoji: emoji.to_owned(), count: 1, mine }),
+            None => found.push(Reaction { emoji: emoji.to_owned(), count, mine }),
         }
     }
-    found.sort_by_key(|a| std::cmp::Reverse(a.count));
+    found.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.emoji.cmp(&b.emoji)));
     found
+}
+
+/// The reactions kept for a message, as the queries read them.
+fn packed_reactions(tx: &rusqlite::Transaction<'_>, seq: i64) -> Result<Option<String>, StoreError> {
+    Ok(tx
+        .prepare_cached(
+            "SELECT group_concat(emoji || char(31) || (sender = '') || char(31) || count, char(30))
+             FROM reaction WHERE seq = ?1",
+        )?
+        .query_row([seq], |row| row.get(0))?)
+}
+
+/// Totals in the order [`reactions_from`] gives them, to tell whether anything changed.
+fn sorted(totals: &[Reaction]) -> Vec<Reaction> {
+    let mut totals: Vec<Reaction> = totals.iter().filter(|total| total.count > 0).cloned().collect();
+    totals.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.emoji.cmp(&b.emoji)));
+    totals
 }
 
 #[cfg(test)]
@@ -1749,6 +1985,28 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let archive = Archive::open(&dir.path().join("archive.db"), &key()).unwrap();
         (dir, archive)
+    }
+
+    #[test]
+    fn the_last_time_the_other_side_wrote_is_told_apart_from_what_the_account_wrote() {
+        let (_dir, archive) = open_temp();
+        let client = "777000@user.tg";
+        assert_eq!(archive.last_incoming(&Jid::new(client)).unwrap(), None);
+        archive
+            .ingest(
+                Origin::Live,
+                &[
+                    text(client, "m1", 100, false, "oi"),
+                    text(client, "m2", 200, false, "tem o produto?"),
+                    text(client, "m3", 300, true, "temos sim"),
+                    text(ALICE, "m4", 900, false, "outra conversa"),
+                ],
+            )
+            .unwrap();
+        assert_eq!(archive.last_incoming(&Jid::new(client)).unwrap(), Some(Timestamp::from_secs(200)));
+        // A chat the account only ever wrote in has no such time.
+        archive.ingest(Origin::Live, &[text(BOB, "m5", 400, true, "olá")]).unwrap();
+        assert_eq!(archive.last_incoming(&Jid::new(BOB)).unwrap(), None);
     }
 
     #[test]
@@ -1781,7 +2039,286 @@ mod tests {
             media: None,
             raw: None,
             quote: None,
+            extra: None,
         }
+    }
+
+    const TG_ANA: &str = "5511911112222@user.tg";
+    const TG_BOT: &str = "93372553@user.tg";
+    const TG_SMALL: &str = "4001@chat.tg";
+    const TG_BIG: &str = "1500000001@super.tg";
+    const TG_NEWS: &str = "1005640892@channel.tg";
+
+    #[test]
+    fn a_telegram_chat_never_takes_the_name_of_whoever_has_its_number_as_a_phone() {
+        let (_dir, archive) = open_temp();
+        // The id of this Telegram person is, digit for digit, the phone of somebody else.
+        archive.learn_contacts(&[named(BOB, Some("Bruno do banco"), Some("Bruno"), Some("5511911112222"))]).unwrap();
+        archive.ingest(Origin::Live, &[text(TG_ANA, "10", 10, false, "oi")]).unwrap();
+        archive.ingest(Origin::Live, &[text(ALICE, "W1", 11, false, "oi")]).unwrap();
+        let chats = archive.chats(ChatFilter::default(), 10).unwrap();
+        let name_of = |jid: &str| chats.iter().find(|chat| chat.jid.as_str() == jid).unwrap().name.clone();
+        assert_eq!(name_of(TG_ANA), None);
+        // The same digits in a WhatsApp address are a phone number, and are still looked up.
+        assert_eq!(name_of(ALICE).as_deref(), Some("Bruno do banco"));
+        // A name told for the Telegram address itself is used.
+        archive.learn_contacts(&[named(TG_ANA, Some("Ana Lima"), None, None)]).unwrap();
+        assert_eq!(archive.chat(&Jid::new(TG_ANA)).unwrap().unwrap().name.as_deref(), Some("Ana Lima"));
+    }
+
+    #[test]
+    fn telegram_groups_are_groups_and_a_chat_keeps_its_flags() {
+        let (_dir, archive) = open_temp();
+        archive
+            .ingest(
+                Origin::Live,
+                &[
+                    text(TG_SMALL, "1", 1, false, "a"),
+                    text(TG_BIG, "1", 2, false, "b"),
+                    text(TG_NEWS, "1", 3, false, "c"),
+                ],
+            )
+            .unwrap();
+        let flags = ChatFlags::READ_ONLY.with(ChatFlags::NOT_JOINED);
+        archive
+            .upsert_chats(&[
+                ChatMeta { flags: Some(flags), ..ChatMeta::new(Jid::new(TG_NEWS)) },
+                ChatMeta { flags: Some(ChatFlags::BOT), ..ChatMeta::new(Jid::new(TG_BOT)) },
+            ])
+            .unwrap();
+        let chat = |jid: &str| archive.chat(&Jid::new(jid)).unwrap().unwrap();
+        assert!(chat(TG_SMALL).is_group && chat(TG_BIG).is_group && !chat(TG_NEWS).is_group);
+        assert_eq!(chat(TG_NEWS).flags, flags);
+        assert!(chat(TG_BOT).flags.has(ChatFlags::BOT) && !chat(TG_BOT).flags.has(ChatFlags::READ_ONLY));
+        // An update that does not tell the flags leaves them.
+        archive.upsert_chats(&[ChatMeta { unread: Some(2), ..ChatMeta::new(Jid::new(TG_NEWS)) }]).unwrap();
+        assert_eq!(chat(TG_NEWS).flags, flags);
+        archive
+            .upsert_chats(&[ChatMeta { flags: Some(ChatFlags::READ_ONLY), ..ChatMeta::new(Jid::new(TG_NEWS)) }])
+            .unwrap();
+        assert_eq!(chat(TG_NEWS).flags, ChatFlags::READ_ONLY);
+        assert_eq!(chat(TG_SMALL).flags, ChatFlags::NONE);
+    }
+
+    fn dressed() -> Extra {
+        use zapspace_model::{Button, ButtonAction, Span, SpanStyle};
+        Extra {
+            spans: vec![Span { start: 0, len: 3, style: SpanStyle::Bold }],
+            buttons: vec![vec![Button { text: "Sim".into(), action: ButtonAction::Callback(vec![7]) }]],
+            views: Some(10),
+            ..Extra::default()
+        }
+    }
+
+    #[test]
+    fn what_comes_with_a_message_is_kept_and_rewritten_by_the_service() {
+        let (_dir, archive) = open_temp();
+        let bot = Jid::new(TG_BOT);
+        let mut asked = text(TG_BOT, "20", 10, false, "Pão ou bolo?");
+        asked.extra = Some(dressed());
+        archive.ingest(Origin::Live, &[asked, text(TG_BOT, "21", 11, false, "sem nada")]).unwrap();
+        let page = archive.page(&bot, None, 10).unwrap();
+        assert_eq!(page.messages[1].message.extra, Some(dressed()));
+        assert_eq!(page.messages[0].message.extra, None);
+        assert_eq!(archive.message(&bot, &MessageId::new("20")).unwrap().unwrap().message.extra, Some(dressed()));
+
+        // The program takes its buttons away: not an edit by its author's hand.
+        let plain = Change::Rewritten { text: Some("Você escolheu pão".into()), extra: None, edited: false };
+        assert!(archive.apply_change(&change(TG_BOT, "20", TG_BOT, false, plain.clone())).unwrap());
+        let now = archive.message(&bot, &MessageId::new("20")).unwrap().unwrap().message;
+        assert_eq!((now.text.as_deref(), now.extra, now.edited), (Some("Você escolheu pão"), None, false));
+        assert!(!archive.apply_change(&change(TG_BOT, "20", TG_BOT, false, plain)).unwrap(), "nothing new");
+        assert_eq!(archive.search("escolheu", None, 10).unwrap().len(), 1);
+        assert!(archive.search("bolo", None, 10).unwrap().is_empty());
+
+        // An edit stays an edit, even when a later rewrite does not say so.
+        let edit = |edited| Change::Rewritten { text: Some("pão, então".into()), extra: None, edited };
+        assert!(archive.apply_change(&change(TG_BOT, "20", TG_BOT, false, edit(true))).unwrap());
+        assert!(!archive.apply_change(&change(TG_BOT, "20", TG_BOT, false, edit(false))).unwrap());
+        assert!(archive.message(&bot, &MessageId::new("20")).unwrap().unwrap().message.edited);
+        // Only the author is obeyed.
+        assert!(!archive.apply_change(&change(TG_BOT, "20", TG_ANA, false, edit(true))).unwrap());
+
+        // How many saw it changes alone, and keeps the rest.
+        let mut post = text(TG_NEWS, "5", 20, false, "novidade");
+        post.extra = Some(dressed());
+        archive.ingest(Origin::Live, &[post]).unwrap();
+        assert!(archive.apply_change(&change(TG_NEWS, "5", TG_NEWS, false, Change::Seen(1200))).unwrap());
+        assert!(!archive.apply_change(&change(TG_NEWS, "5", TG_NEWS, false, Change::Seen(1200))).unwrap());
+        let extra = archive.message(&Jid::new(TG_NEWS), &MessageId::new("5")).unwrap().unwrap().message.extra.unwrap();
+        assert_eq!(extra, Extra { views: Some(1200), ..dressed() });
+    }
+
+    #[test]
+    fn the_totals_the_service_tells_replace_the_reactions_kept() {
+        let (_dir, archive) = open_temp();
+        let news = Jid::new(TG_NEWS);
+        archive.ingest(Origin::Live, &[text(TG_NEWS, "5", 20, false, "novidade")]).unwrap();
+        let react = |emoji: &str, count, mine| Reaction { emoji: emoji.into(), count, mine };
+        let set = |totals: Vec<Reaction>| change(TG_NEWS, "5", TG_NEWS, false, Change::ReactionsSet(totals));
+        let kept = || archive.message(&news, &MessageId::new("5")).unwrap().unwrap().reactions;
+
+        assert!(archive.apply_change(&set(vec![react("👍", 340, true), react("🔥", 12, false)])).unwrap());
+        assert_eq!(kept(), vec![react("👍", 340, true), react("🔥", 12, false)]);
+        assert_eq!(archive.page(&news, None, 5).unwrap().messages[0].reactions, kept());
+        assert!(!archive.apply_change(&set(vec![react("🔥", 12, false), react("👍", 340, true)])).unwrap());
+
+        // The account takes its own back here, before the service tells the new totals.
+        assert!(archive.apply_change(&change(TG_NEWS, "5", TG_NEWS, true, Change::Reacted(None))).unwrap());
+        assert_eq!(kept(), vec![react("👍", 339, false), react("🔥", 12, false)]);
+        assert!(archive.apply_change(&set(vec![react("🔥", 13, true)])).unwrap());
+        assert_eq!(kept(), vec![react("🔥", 13, true)]);
+        assert!(archive.apply_change(&set(Vec::new())).unwrap());
+        assert!(kept().is_empty());
+    }
+
+    #[test]
+    fn a_sent_message_takes_the_id_the_service_gave_it() {
+        let (_dir, archive) = open_temp();
+        let ana = Jid::new(TG_ANA);
+        let (waiting, server) = (MessageId::new("3EB0AAAAAAAAAAAAAAAAAA"), MessageId::new("1586"));
+        let mut answer = text(TG_ANA, "3EB0BBBBBBBBBBBBBBBBBB", 12, true, "e mais isto");
+        answer.quote = Some(Quote::of(&text(TG_ANA, waiting.as_str(), 10, true, "olá")));
+        archive.ingest(Origin::Live, &[text(TG_ANA, waiting.as_str(), 10, true, "olá"), answer]).unwrap();
+
+        assert!(archive.accept_sent(&ana, &waiting, &server).unwrap());
+        assert!(archive.message(&ana, &waiting).unwrap().is_none());
+        let sent = archive.message(&ana, &server).unwrap().unwrap().message;
+        assert_eq!((sent.status, sent.text.as_deref()), (DeliveryStatus::Sent, Some("olá")));
+        // It left the outbox, and what answers it follows it.
+        assert_eq!(archive.pending_outgoing(10).unwrap().len(), 1);
+        let answer = archive.message(&ana, &MessageId::new("3EB0BBBBBBBBBBBBBBBBBB")).unwrap().unwrap().message;
+        assert_eq!(answer.quote.map(|quote| (quote.id, quote.text)), Some((server.clone(), "olá".to_owned())));
+        // Told twice, or about a message that is not there: nothing to do.
+        assert!(!archive.accept_sent(&ana, &waiting, &server).unwrap());
+        assert!(!archive.accept_sent(&ana, &server, &server).unwrap());
+    }
+
+    #[test]
+    fn a_sent_message_whose_echo_came_first_is_kept_once() {
+        let (_dir, archive) = open_temp();
+        let ana = Jid::new(TG_ANA);
+        let (waiting, server) = (MessageId::new("3EB0AAAAAAAAAAAAAAAAAA"), MessageId::new("1586"));
+        archive
+            .queue_media(&outgoing_photo(TG_ANA, waiting.as_str(), 10, Some("a foto")), Path::new("/tmp/a.jpg"))
+            .unwrap();
+        let mut echo = text(TG_ANA, "1586", 11, true, "a foto");
+        echo.status = DeliveryStatus::Sent;
+        archive.ingest(Origin::Live, &[echo]).unwrap();
+        assert_eq!(archive.page(&ana, None, 10).unwrap().messages.len(), 2);
+
+        assert!(archive.accept_sent(&ana, &waiting, &server).unwrap());
+        let page = archive.page(&ana, None, 10).unwrap();
+        assert_eq!(page.messages.len(), 1);
+        assert_eq!(page.messages[0].message.id, server);
+        // The echo has the file that was being sent, to let go of or to show.
+        assert_eq!(archive.finish_outbox(&ana, &server).unwrap(), Some(PathBuf::from("/tmp/a.jpg")));
+        assert!(archive.pending_media(10).unwrap().is_empty());
+        assert_eq!(archive.chat(&ana).unwrap().unwrap().last_text.as_deref(), Some("a foto"));
+    }
+
+    #[test]
+    fn what_was_sent_is_read_up_to_the_message_the_service_names() {
+        let (_dir, archive) = open_temp();
+        let ana = Jid::new(TG_ANA);
+        let sent = |id: &str, secs| Message { status: DeliveryStatus::Sent, ..text(TG_ANA, id, secs, true, "x") };
+        archive
+            .ingest(
+                Origin::Live,
+                &[
+                    sent("98", 1),
+                    sent("100", 2),
+                    sent("101", 3),
+                    text(TG_ANA, "99", 2, false, "dela"),
+                    text(TG_ANA, "3EB0AAAAAAAAAAAAAAAAAA", 4, true, "ainda saindo"),
+                    sent("100", 9),
+                ],
+            )
+            .unwrap();
+        archive
+            .ingest(Origin::Live, &[Message { status: DeliveryStatus::Sent, ..text(TG_BIG, "50", 1, true, "y") }])
+            .unwrap();
+
+        assert_eq!(archive.read_through(&ana, &MessageId::new("100")).unwrap(), 2);
+        let status = |chat: &str, id: &str| {
+            archive.message(&Jid::new(chat), &MessageId::new(id)).unwrap().unwrap().message.status
+        };
+        assert_eq!((status(TG_ANA, "98"), status(TG_ANA, "100")), (DeliveryStatus::Read, DeliveryStatus::Read));
+        assert_eq!(status(TG_ANA, "101"), DeliveryStatus::Sent);
+        // What has not gone out has no number yet, whatever its id starts with.
+        assert_eq!(status(TG_ANA, "3EB0AAAAAAAAAAAAAAAAAA"), DeliveryStatus::Pending);
+        assert_eq!(status(TG_BIG, "50"), DeliveryStatus::Sent, "another chat has its own numbering");
+        assert_eq!(archive.read_through(&ana, &MessageId::new("100")).unwrap(), 0);
+        assert_eq!(archive.read_through(&ana, &MessageId::new("not a number")).unwrap(), 0);
+    }
+
+    #[test]
+    fn messages_the_service_says_are_gone_leave_a_mark_wherever_they_were() {
+        let (_dir, archive) = open_temp();
+        archive
+            .ingest(
+                Origin::Live,
+                &[
+                    text(TG_ANA, "700", 1, false, "segredo da ana"),
+                    text(TG_SMALL, "701", 2, false, "segredo do grupo"),
+                    // The big groups and the channels number their own messages.
+                    text(TG_BIG, "700", 3, false, "outra numeração"),
+                    text(TG_NEWS, "701", 4, false, "postagem"),
+                    text(TG_ANA, "702", 5, false, "fica"),
+                    // An id as long as WhatsApp's is not looked for without its chat.
+                    text(ALICE, "3EB0CCCCCCCCCCCCCCCCCC", 6, false, "zap"),
+                ],
+            )
+            .unwrap();
+        let kind =
+            |chat: &str, id: &str| archive.message(&Jid::new(chat), &MessageId::new(id)).unwrap().unwrap().message.kind;
+
+        let ids = [MessageId::new("700"), MessageId::new("701"), MessageId::new("999")];
+        let mut touched = archive.gone(None, &ids).unwrap();
+        touched.sort();
+        assert_eq!(touched, vec![Jid::new(TG_SMALL), Jid::new(TG_ANA)]);
+        assert_eq!((kind(TG_ANA, "700"), kind(TG_SMALL, "701")), (MessageKind::Revoked, MessageKind::Revoked));
+        assert_eq!((kind(TG_BIG, "700"), kind(TG_NEWS, "701")), (MessageKind::Text, MessageKind::Text));
+        assert!(archive.search("segredo", None, 10).unwrap().is_empty());
+        assert_eq!(archive.chat(&Jid::new(TG_ANA)).unwrap().unwrap().last_text.as_deref(), Some("fica"));
+        assert!(archive.gone(None, &ids).unwrap().is_empty(), "already gone");
+
+        // With the chat told, only that chat.
+        assert_eq!(archive.gone(Some(&Jid::new(TG_BIG)), &[MessageId::new("700")]).unwrap(), vec![Jid::new(TG_BIG)]);
+        assert_eq!((kind(TG_BIG, "700"), kind(TG_NEWS, "701")), (MessageKind::Revoked, MessageKind::Text));
+        assert!(archive.gone(None, &[MessageId::new("3EB0CCCCCCCCCCCCCCCCCC")]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_message_is_found_by_its_id_alone_through_the_index_of_short_ids() {
+        let (_dir, archive) = open_temp();
+        let conn = archive.read();
+        let plan: Vec<String> = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {GONE_ANYWHERE}"))
+            .unwrap()
+            .query_map(params!["700", 11], |row| row.get(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(plan.iter().any(|step| step.contains("message_short_id")), "{plan:?}");
+    }
+
+    #[test]
+    fn the_oldest_numbered_message_is_where_older_history_is_asked_from() {
+        let (_dir, archive) = open_temp();
+        let ana = Jid::new(TG_ANA);
+        assert_eq!(archive.oldest_numbered(&ana).unwrap(), None);
+        archive
+            .ingest(
+                Origin::Live,
+                &[
+                    text(TG_ANA, "1000", 5, false, "a"),
+                    text(TG_ANA, "998", 9, false, "b"),
+                    text(TG_ANA, "3EB0AAAAAAAAAAAAAAAAAA", 1, true, "c"),
+                ],
+            )
+            .unwrap();
+        assert_eq!(archive.oldest_numbered(&ana).unwrap(), Some(MessageId::new("998")));
     }
 
     #[test]
@@ -2747,6 +3284,7 @@ mod tests {
             }),
             raw: None,
             quote: None,
+            extra: None,
         }
     }
 

@@ -18,9 +18,9 @@ use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep_until, timeout};
 use tracing::{debug, error, info, warn};
 use zapspace_model::{
-    AccountDirs, AccountId, AccountProfile, Change, ChatMeta, ContactInfo, DeliveryStatus, FetchError, Jid, LinkState,
-    MediaPart, Message, MessageChange, MessageId, MessageKind, Origin, OutgoingMedia, Quote, ReadTarget, SecretKey,
-    Timestamp, Unread, sticker_sound_path,
+    AccountDirs, AccountId, AccountProfile, Change, Channel, ChatMeta, ContactInfo, DeliveryStatus, FetchError, Jid,
+    LinkState, LoginInput, MediaPart, Message, MessageChange, MessageId, MessageKind, Origin, OutgoingMedia, Quote,
+    ReadTarget, Secret, SecretKey, Timestamp, Unread, sticker_sound_path,
 };
 use zapspace_store::{Archive, IngestOutcome, PendingMedia, PendingText, StoreError};
 use zapspace_wa::{AccountContext, Backend, Command, Committed, Event as WaEvent, FetchOf, Profile, Reply, Session};
@@ -96,6 +96,8 @@ pub(crate) struct Avatars {
 /// What the UI and the actor both see of an account.
 pub(crate) struct Shared {
     pub(crate) id: AccountId,
+    /// The service the account talks to. It never changes.
+    pub(crate) channel: Channel,
     pub(crate) dirs: AccountDirs,
     pub(crate) archive: Arc<Archive>,
     events: broadcast::Sender<Event>,
@@ -129,6 +131,7 @@ impl Shared {
     ) -> Self {
         Self {
             id: profile.id,
+            channel: profile.channel,
             dirs,
             archive,
             events,
@@ -277,7 +280,13 @@ pub(crate) enum Cmd {
     },
     Start {
         pair_phone: Option<String>,
+        /// What the user typed to link the account again, for a channel linked that way.
+        credential: Option<Secret>,
     },
+    /// What the user typed at a step of entering the account.
+    Login(LoginInput),
+    /// Something only a session that is running can answer.
+    Ask(Ask),
     Stop,
     /// Stop and exit; the files stay.
     Shutdown {
@@ -288,6 +297,41 @@ pub(crate) enum Cmd {
     Remove {
         unlink: bool,
         done: oneshot::Sender<()>,
+    },
+}
+
+/// What is asked of the service itself, on the side, for the services that have it.
+/// With the account away each is answered at once as something that could not be asked.
+pub(crate) enum Ask {
+    /// A page of what the chat has from before what is kept.
+    Older {
+        chat: Jid,
+    },
+    /// The user is writing in the chat.
+    Typing {
+        chat: Jid,
+    },
+    Join {
+        chat: Jid,
+    },
+    PressButton {
+        chat: Jid,
+        id: MessageId,
+        data: Vec<u8>,
+    },
+    BotCommands {
+        chat: Jid,
+    },
+    Sponsored {
+        chat: Jid,
+    },
+    SponsoredSeen {
+        chat: Jid,
+        token: Vec<u8>,
+    },
+    SponsoredClicked {
+        chat: Jid,
+        token: Vec<u8>,
     },
 }
 
@@ -527,6 +571,10 @@ impl AccountHandle {
     /// Starts a conversation with a phone number (digits only, with the country code).
     /// The server is asked whether the number is on WhatsApp and under which address;
     /// [`Event::NumberFound`] brings the answer, and the chat exists by then.
+    ///
+    /// On a service where people are found by the name they chose
+    /// (`Capabilities::start_by_handle`), `phone` is that name, with or without "@",
+    /// and what is found may be a person, a program, a group or a channel.
     pub fn start_chat(&self, phone: &str) {
         let _ = self.commands.send(Cmd::FindNumber { phone: phone.to_owned() });
     }
@@ -631,7 +679,72 @@ impl AccountHandle {
     /// an unlinked account asks for a code to type on the phone instead of
     /// showing a QR code.
     pub fn start(&self, pair_phone: Option<String>) {
-        let _ = self.commands.send(Cmd::Start { pair_phone });
+        let _ = self.commands.send(Cmd::Start { pair_phone, credential: None });
+    }
+
+    /// Connects again an account that is linked by something the user types (the values
+    /// of an application), with new ones: after the old ones were refused.
+    pub fn start_with(&self, credential: Secret) {
+        let _ = self.commands.send(Cmd::Start { pair_phone: None, credential: Some(credential) });
+    }
+
+    /// The service this account talks to.
+    pub fn channel(&self) -> Channel {
+        self.shared.channel
+    }
+
+    /// Answers a step of entering the account: what [`LinkState::Pairing`] asks with a
+    /// `PairingPrompt::Ask`, or one of the choices of its screen. The next
+    /// [`Event::LinkChanged`] tells what came of it. With the account stopped, it is
+    /// started again (with the application's values, when that is what was typed).
+    pub fn login(&self, input: LoginInput) {
+        let _ = self.commands.send(Cmd::Login(input));
+    }
+
+    /// Asks the service for a page of what a chat has from before what is kept here,
+    /// for a service that gives its history when asked
+    /// (`Capabilities::history_on_demand`). [`Event::OlderLoaded`] tells when it is in
+    /// the archive, and whether there may be more.
+    pub fn load_older(&self, chat: &Jid) {
+        let _ = self.commands.send(Cmd::Ask(Ask::Older { chat: chat.clone() }));
+    }
+
+    /// Tells the service the user is writing in a chat. To be said again every few
+    /// seconds while they are.
+    pub fn typing(&self, chat: &Jid) {
+        let _ = self.commands.send(Cmd::Ask(Ask::Typing { chat: chat.clone() }));
+    }
+
+    /// Joins a channel or a group the account is only looking at; [`Event::Joined`]
+    /// tells whether the service took it.
+    pub fn join(&self, chat: &Jid) {
+        let _ = self.commands.send(Cmd::Ask(Ask::Join { chat: chat.clone() }));
+    }
+
+    /// Presses a button under a message of a program; [`Event::ButtonAnswered`] brings
+    /// what the program said.
+    pub fn press_button(&self, chat: &Jid, id: &MessageId, data: Vec<u8>) {
+        let _ = self.commands.send(Cmd::Ask(Ask::PressButton { chat: chat.clone(), id: id.clone(), data }));
+    }
+
+    /// Asks which commands a program takes; [`Event::BotCommands`] brings them.
+    pub fn ask_bot_commands(&self, chat: &Jid) {
+        let _ = self.commands.send(Cmd::Ask(Ask::BotCommands { chat: chat.clone() }));
+    }
+
+    /// Asks for the sponsored messages of a channel; [`Event::Sponsored`] brings them.
+    pub fn ask_sponsored(&self, chat: &Jid) {
+        let _ = self.commands.send(Cmd::Ask(Ask::Sponsored { chat: chat.clone() }));
+    }
+
+    /// A sponsored message was on screen.
+    pub fn sponsored_seen(&self, chat: &Jid, token: Vec<u8>) {
+        let _ = self.commands.send(Cmd::Ask(Ask::SponsoredSeen { chat: chat.clone(), token }));
+    }
+
+    /// A sponsored message was clicked.
+    pub fn sponsored_clicked(&self, chat: &Jid, token: Vec<u8>) {
+        let _ = self.commands.send(Cmd::Ask(Ask::SponsoredClicked { chat: chat.clone(), token }));
     }
 
     /// Disconnects. The data stays and the account can be started again.
@@ -651,6 +764,9 @@ pub(crate) struct Actor {
     pub(crate) commands: mpsc::UnboundedReceiver<Cmd>,
     pub(crate) device_key: SecretKey,
     pub(crate) pair_phone: Option<String>,
+    /// What the user typed to link the account, until a session takes it: it is handed
+    /// to the backend once, which keeps it.
+    pub(crate) credential: Option<Secret>,
     pub(crate) timing: Timing,
     pub(crate) backoff: Backoff,
     /// The files being downloaded right now, so that one is not asked for twice.
@@ -760,11 +876,22 @@ impl Actor {
         loop {
             match self.commands.recv().await {
                 None => return true,
-                Some(Cmd::Start { pair_phone }) => {
+                Some(Cmd::Start { pair_phone, credential }) => {
                     self.pair_phone = pair_phone;
+                    self.credential = credential.or(self.credential.take());
                     self.backoff.reset();
                     return false;
                 }
+                Some(Cmd::Login(input)) => {
+                    // Nothing is running to hear it: the account is started, and asks again.
+                    if let LoginInput::Credentials(credential) = input {
+                        self.credential = Some(credential);
+                    }
+                    self.pair_phone = None;
+                    self.backoff.reset();
+                    return false;
+                }
+                Some(Cmd::Ask(ask)) => self.ask(None, ask),
                 Some(Cmd::Stop) => {}
                 Some(Cmd::Shutdown { done } | Cmd::Remove { done, .. }) => {
                     let _ = done.send(());
@@ -809,11 +936,20 @@ impl Actor {
                 () = sleep_until(deadline) => return Waited::Elapsed,
                 command = self.commands.recv() => match command {
                     None => return Waited::Exit,
-                    Some(Cmd::Start { pair_phone }) => {
+                    Some(Cmd::Start { pair_phone, credential }) => {
                         self.pair_phone = pair_phone;
+                        self.credential = credential.or(self.credential.take());
                         self.backoff.reset();
                         return Waited::Elapsed;
                     }
+                    Some(Cmd::Login(input)) => {
+                        if let LoginInput::Credentials(credential) = input {
+                            self.credential = Some(credential);
+                        }
+                        self.backoff.reset();
+                        return Waited::Elapsed;
+                    }
+                    Some(Cmd::Ask(ask)) => self.ask(None, ask),
                     Some(Cmd::Stop) => {
                         self.shared.set_state(LinkState::Stopped);
                         return Waited::Idle;
@@ -863,6 +999,7 @@ impl Actor {
             dirs: self.shared.dirs.clone(),
             device_key: self.device_key.clone(),
             pair_phone: self.pair_phone.clone(),
+            credential: self.credential.take(),
         };
         let Session { commands, mut events, mut task } = self.backend.clone().start(context);
         let mut live = Live {
@@ -1071,6 +1208,8 @@ impl Actor {
                 let command = match change {
                     Change::Edited(text) => Some(Command::Edit { chat: chat.clone(), id: id.clone(), text }),
                     Change::Revoked => Some(Command::Revoke { chat: chat.clone(), id: id.clone() }),
+                    // What a service says of a message: nothing the user can ask for.
+                    Change::Rewritten { .. } | Change::ReactionsSet(_) | Change::Seen(_) => None,
                     Change::Reacted(emoji) => {
                         // The server wants to know whose message it is.
                         let (of, which) = (chat.clone(), id.clone());
@@ -1105,6 +1244,14 @@ impl Actor {
                 if !sent {
                     self.refuse_change(chat, id);
                 }
+                None
+            }
+            Cmd::Login(input) => {
+                let _ = live.commands.try_send(Command::Login(input));
+                None
+            }
+            Cmd::Ask(ask) => {
+                self.ask(Some(live), ask);
                 None
             }
             // Already running.
@@ -1219,7 +1366,7 @@ impl Actor {
         if !live.online || !can_go {
             return self.refuse_forward();
         }
-        let own = self.shared.profile().phone.map(|phone| Jid::new(format!("{phone}@s.whatsapp.net")));
+        let own = self.shared.profile().own_address();
         for chat in to {
             let id = MessageId::generate();
             let media = original.media.clone().map(|mut info| {
@@ -1241,6 +1388,7 @@ impl Actor {
                 media,
                 raw: original.raw.clone(),
                 quote: None,
+                extra: None,
             };
             let result = self.blocking(move |archive| archive.ingest(Origin::Live, &[copy])).await;
             let Some(outcome) = self.checked(result) else {
@@ -1274,10 +1422,7 @@ impl Actor {
         quote: Option<Quote>,
         card: bool,
     ) -> bool {
-        let sender = match self.shared.profile().phone {
-            Some(phone) => Jid::new(format!("{phone}@s.whatsapp.net")),
-            None => chat.clone(),
-        };
+        let sender = self.shared.profile().own_address().unwrap_or_else(|| chat.clone());
         let message = Message {
             id,
             chat: chat.clone(),
@@ -1293,6 +1438,7 @@ impl Actor {
             media: None,
             raw: None,
             quote,
+            extra: None,
         };
         let result = self.blocking(move |archive| archive.ingest(Origin::Live, &[message])).await;
         let Some(outcome) = self.checked(result) else {
@@ -1408,10 +1554,7 @@ impl Actor {
     /// Stores an attachment as pending, together with the path of its prepared
     /// file: the media half of the outbox. Same promise as for a text.
     async fn store_pending_media(&mut self, chat: Jid, id: MessageId, media: OutgoingMedia) -> bool {
-        let sender = match self.shared.profile().phone {
-            Some(phone) => Jid::new(format!("{phone}@s.whatsapp.net")),
-            None => chat.clone(),
-        };
+        let sender = self.shared.profile().own_address().unwrap_or_else(|| chat.clone());
         let message = Message {
             id,
             chat: chat.clone(),
@@ -1427,6 +1570,7 @@ impl Actor {
             media: Some(media.info.clone()),
             raw: None,
             quote: None,
+            extra: None,
         };
         let file = media.path;
         let result = self.blocking(move |archive| archive.queue_media(&message, &file)).await;
@@ -1575,10 +1719,39 @@ impl Actor {
             }
             WaEvent::Changes { changes, committed } => self.on_changes(changes, committed).await,
             WaEvent::ChangeRefused { chat, id } => self.refuse_change(chat, id),
-            WaEvent::Accepted { chat, id, raw, .. } => {
+            WaEvent::Accepted { chat, id, raw, server_id, .. } => {
                 live.in_flight.remove(&id);
+                let id = match server_id {
+                    Some(server_id) => self.rename_sent(&chat, id, server_id).await,
+                    None => id,
+                };
                 self.apply_status(&chat, vec![id.clone()], DeliveryStatus::Sent).await;
                 self.finish_sent(&chat, &id, raw).await;
+            }
+            WaEvent::ReadThrough { chat, through } => {
+                let target = chat.clone();
+                let result = self.blocking(move |archive| archive.read_through(&target, &through)).await;
+                if self.checked(result).is_some_and(|changed| changed > 0) {
+                    self.shared.emit(Event::MessagesChanged { account: self.shared.id, chat });
+                }
+            }
+            WaEvent::Gone { chat, ids, committed } => {
+                let result = self.blocking(move |archive| archive.gone(chat.as_ref(), &ids)).await;
+                // Not stored: the backend is not told it was, and says it again.
+                if let Some(chats) = self.checked(result) {
+                    if let Some(committed) = committed {
+                        committed.confirm();
+                    }
+                    for chat in &chats {
+                        self.shared.emit(Event::MessagesChanged { account: self.shared.id, chat: chat.clone() });
+                    }
+                    if !chats.is_empty() {
+                        self.shared.emit(Event::ChatsChanged { account: self.shared.id, chats });
+                    }
+                }
+            }
+            WaEvent::Typing { chat, who, name } => {
+                self.shared.emit(Event::Typing { account: self.shared.id, chat, who, name });
             }
             WaEvent::Progress { chat, id, percent } => {
                 self.shared.emit(Event::SendProgress { account: self.shared.id, chat, message: id, percent });
@@ -1586,6 +1759,11 @@ impl Actor {
             WaEvent::Rejected { chat, id } => {
                 live.in_flight.remove(&id);
                 self.apply_status(&chat, vec![id], DeliveryStatus::Failed).await;
+            }
+            WaEvent::Refused { chat, id, reason } => {
+                live.in_flight.remove(&id);
+                self.apply_status(&chat, vec![id.clone()], DeliveryStatus::Failed).await;
+                self.shared.emit(Event::SendRefused { account: self.shared.id, chat, message: id, reason });
             }
             WaEvent::HistoryProgress(percent) => {
                 self.shared.emit(Event::HistoryProgress { account: self.shared.id, percent });
@@ -1644,6 +1822,9 @@ impl Actor {
             if let Some(business) = profile.business {
                 current.business = business;
             }
+            if let Some(address) = &profile.address {
+                current.address = Some(address.clone());
+            }
         });
         let saved = updated.clone();
         let result = self
@@ -1653,6 +1834,9 @@ impl Actor {
                 }
                 if let Some(name) = &saved.push_name {
                     archive.set_meta("profile.push_name", name)?;
+                }
+                if let Some(address) = &saved.address {
+                    archive.set_meta("profile.address", address.as_str())?;
                 }
                 archive.set_meta("profile.business", if saved.business { "1" } else { "0" })
             })
@@ -1685,7 +1869,9 @@ impl Actor {
     /// asks for the address book. That one is asked once in the life of the archive:
     /// an account whose phone has no contacts saved is not asked at every start.
     async fn meet_people(&mut self, live: &mut Live) {
-        if self.met_people {
+        // Hidden numbers and the phone's address book are WhatsApp's: another channel
+        // has neither.
+        if self.met_people || !self.shared.channel.is_whatsapp() {
             return;
         }
         self.met_people = true;
@@ -1841,6 +2027,120 @@ impl Actor {
             })
             .await;
         self.checked(result);
+    }
+
+    /// Keeps a message the service took under the id the service gave it, and says so.
+    /// Returns the id it is known by from here on.
+    async fn rename_sent(&mut self, chat: &Jid, id: MessageId, server_id: MessageId) -> MessageId {
+        let (target, from, to) = (chat.clone(), id.clone(), server_id.clone());
+        let result = self.blocking(move |archive| archive.accept_sent(&target, &from, &to)).await;
+        match self.checked(result) {
+            Some(true) => {
+                let account = self.shared.id;
+                self.shared.emit(Event::MessageRenamed {
+                    account,
+                    chat: chat.clone(),
+                    from: id,
+                    to: server_id.clone(),
+                });
+                self.shared.emit(Event::MessagesChanged { account, chat: chat.clone() });
+                self.shared.emit(Event::ChatsChanged { account, chats: vec![chat.clone()] });
+                server_id
+            }
+            // Nothing was waiting under the old id: an answer that came twice.
+            Some(false) => server_id,
+            None => id,
+        }
+    }
+
+    /// Asks the service something on the side and tells the UI what it said. With the
+    /// account away, the UI is told at once that it could not be asked.
+    fn ask(&self, live: Option<&mut Live>, ask: Ask) {
+        let shared = self.shared.clone();
+        let account = shared.id;
+        let commands = live.filter(|live| live.online).map(|live| live.commands.clone());
+        match ask {
+            Ask::Older { chat } => {
+                let Some(commands) = commands else {
+                    return shared.emit(Event::OlderLoaded { account, chat, more: Err(()) });
+                };
+                tokio::spawn(async move {
+                    let (archive, of) = (shared.archive.clone(), chat.clone());
+                    let before = tokio::task::spawn_blocking(move || archive.oldest_numbered(&of)).await;
+                    let before = before.ok().and_then(Result::ok).flatten();
+                    let (reply, answer) = oneshot::channel();
+                    let asked = commands.send(Command::History { chat: chat.clone(), before, reply }).await.is_ok();
+                    let more = if asked { answer.await.unwrap_or(Err(())) } else { Err(()) };
+                    shared.emit(Event::OlderLoaded { account, chat, more });
+                });
+            }
+            Ask::Typing { chat } => {
+                if let Some(commands) = commands {
+                    let _ = commands.try_send(Command::Typing { chat });
+                }
+            }
+            Ask::Join { chat } => {
+                let Some(commands) = commands else {
+                    return shared.emit(Event::Joined { account, chat, joined: false });
+                };
+                tokio::spawn(async move {
+                    let (reply, answer) = oneshot::channel();
+                    let joined = commands.send(Command::Join { chat: chat.clone(), reply }).await.is_ok()
+                        && answer.await.unwrap_or(false);
+                    shared.emit(Event::Joined { account, chat, joined });
+                });
+            }
+            Ask::PressButton { chat, id, data } => {
+                let Some(commands) = commands else {
+                    return shared.emit(Event::ButtonAnswered { account, chat, message: id, answer: Err(()) });
+                };
+                tokio::spawn(async move {
+                    let (reply, answer) = oneshot::channel();
+                    let command = Command::PressButton { chat: chat.clone(), id: id.clone(), data, reply };
+                    let answer = match commands.send(command).await {
+                        Ok(()) => answer.await.unwrap_or(Err(())),
+                        Err(_) => Err(()),
+                    };
+                    shared.emit(Event::ButtonAnswered { account, chat, message: id, answer });
+                });
+            }
+            Ask::BotCommands { chat } => {
+                let Some(commands) = commands else {
+                    return shared.emit(Event::BotCommands { account, chat, commands: None });
+                };
+                tokio::spawn(async move {
+                    let (reply, answer) = oneshot::channel();
+                    let found = match commands.send(Command::BotCommands { chat: chat.clone(), reply }).await {
+                        Ok(()) => answer.await.unwrap_or(Err(())).ok(),
+                        Err(_) => None,
+                    };
+                    shared.emit(Event::BotCommands { account, chat, commands: found });
+                });
+            }
+            Ask::Sponsored { chat } => {
+                let Some(commands) = commands else {
+                    return shared.emit(Event::Sponsored { account, chat, posts: Vec::new() });
+                };
+                tokio::spawn(async move {
+                    let (reply, answer) = oneshot::channel();
+                    let posts = match commands.send(Command::Sponsored { chat: chat.clone(), reply }).await {
+                        Ok(()) => answer.await.unwrap_or(Err(())).unwrap_or_default(),
+                        Err(_) => Vec::new(),
+                    };
+                    shared.emit(Event::Sponsored { account, chat, posts });
+                });
+            }
+            Ask::SponsoredSeen { chat, token } => {
+                if let Some(commands) = commands {
+                    let _ = commands.try_send(Command::SponsoredSeen { chat, token });
+                }
+            }
+            Ask::SponsoredClicked { chat, token } => {
+                if let Some(commands) = commands {
+                    let _ = commands.try_send(Command::SponsoredClicked { chat, token });
+                }
+            }
+        }
     }
 
     /// Brings the file of a message to the viewing folder and tells the UI where
@@ -2037,6 +2337,10 @@ impl Actor {
     /// Asks the server about a phone number, on the side, and makes the chat when the
     /// number is on WhatsApp.
     fn find_number(&mut self, live: &mut Live, phone: String) {
+        // Where people are found by the name they chose, that is what was typed.
+        if self.shared.channel.caps().start_by_handle {
+            return self.find_handle(live, phone);
+        }
         let (reply, answer) = oneshot::channel();
         let asked = live.online && live.commands.try_send(Command::FindNumber { phone: phone.clone(), reply }).is_ok();
         if !asked {
@@ -2054,6 +2358,41 @@ impl Actor {
                 }
             }
             shared.emit(Event::NumberFound { account: shared.id, phone, chat: found });
+        });
+    }
+
+    /// Asks the service who or what answers by a name, on the side, and makes the chat
+    /// as what was found: a person, a program, a group or a channel.
+    fn find_handle(&mut self, live: &mut Live, typed: String) {
+        let (reply, answer) = oneshot::channel();
+        let handle = typed.trim().trim_start_matches('@').to_owned();
+        let asked = live.online && live.commands.try_send(Command::FindHandle { handle, reply }).is_ok();
+        if !asked {
+            self.number_found(typed, Err(()));
+            return;
+        }
+        let shared = self.shared.clone();
+        tokio::spawn(async move {
+            let found = match answer.await.unwrap_or(Err(())) {
+                Ok(Some(meta)) => {
+                    let (archive, jid) = (shared.archive.clone(), meta.jid.clone());
+                    let stored = tokio::task::spawn_blocking(move || {
+                        archive.ensure_chat(&meta.jid, Timestamp::now())?;
+                        archive.upsert_chats(&[meta])
+                    })
+                    .await;
+                    match stored {
+                        Ok(Ok(_)) => {
+                            shared.emit(Event::ChatsChanged { account: shared.id, chats: vec![jid.clone()] });
+                            Ok(Some(jid))
+                        }
+                        _ => Err(()),
+                    }
+                }
+                Ok(None) => Ok(None),
+                Err(()) => Err(()),
+            };
+            shared.emit(Event::NumberFound { account: shared.id, phone: typed, chat: found });
         });
     }
 

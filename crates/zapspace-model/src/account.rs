@@ -2,7 +2,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::AccountId;
+use crate::{AccountId, Channel};
 
 /// A colour, kept as `#RRGGBB` on disk so the registry file stays readable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,10 +38,12 @@ impl TryFrom<String> for Rgb {
     }
 }
 
-/// What the user sees to tell their numbers apart.
+/// What the user sees to tell their accounts apart.
 #[derive(Clone, PartialEq, Eq)]
 pub struct AccountProfile {
     pub id: AccountId,
+    /// The service this account talks to.
+    pub channel: Channel,
     /// Chosen by the user, for example "Empresa".
     pub label: String,
     pub color: Rgb,
@@ -54,12 +56,25 @@ pub struct AccountProfile {
     /// The sound a message to this number makes, by the word the window knows it by;
     /// `None` for the window's usual one.
     pub sound: Option<String>,
+    /// The address the account writes under, once the service told it. `None` on a
+    /// service where it is the phone number's.
+    pub address: Option<crate::Jid>,
+}
+
+impl AccountProfile {
+    /// The address this account's own messages are kept under, when it is known.
+    pub fn own_address(&self) -> Option<crate::Jid> {
+        self.address
+            .clone()
+            .or_else(|| self.phone.as_ref().map(|phone| crate::Jid::new(format!("{phone}@s.whatsapp.net"))))
+    }
 }
 
 impl fmt::Debug for AccountProfile {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AccountProfile")
             .field("id", &self.id)
+            .field("channel", &self.channel)
             .field("label", &self.label)
             .field("business", &self.business)
             .finish_non_exhaustive()
@@ -73,6 +88,9 @@ pub enum PairingPrompt {
     Qr(String),
     /// Eight characters to type on the phone.
     Code(String),
+    /// Something to type here, for a service that is entered step by step. It is
+    /// answered with a [`LoginInput`].
+    Ask(LoginAsk),
 }
 
 impl fmt::Debug for PairingPrompt {
@@ -81,7 +99,145 @@ impl fmt::Debug for PairingPrompt {
         match self {
             Self::Qr(_) => f.write_str("Qr(<redacted>)"),
             Self::Code(_) => f.write_str("Code(<redacted>)"),
+            Self::Ask(ask) => write!(f, "Ask({:?})", ask.step.name()),
         }
+    }
+}
+
+/// One step of entering an account, and what went wrong with the last answer to it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct LoginAsk {
+    pub step: LoginStep,
+    pub problem: Option<LoginProblem>,
+    /// The answer is on its way to the service: nothing to type until it says something.
+    pub busy: bool,
+}
+
+impl fmt::Debug for LoginAsk {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LoginAsk")
+            .field("step", &self.step)
+            .field("problem", &self.problem)
+            .field("busy", &self.busy)
+            .finish()
+    }
+}
+
+impl fmt::Debug for LoginStep {
+    // The number a code went to and the reminder of a password are the user's own.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+impl LoginAsk {
+    pub fn new(step: LoginStep) -> Self {
+        Self { step, problem: None, busy: false }
+    }
+
+    #[must_use]
+    pub fn with(mut self, problem: LoginProblem) -> Self {
+        self.problem = Some(problem);
+        self
+    }
+}
+
+/// What the service wants to know next.
+#[derive(Clone, PartialEq, Eq)]
+pub enum LoginStep {
+    /// The two values that say which application is asking, which the user gets from
+    /// the service itself.
+    Credentials,
+    /// The phone number of the account, with the country code.
+    Phone,
+    /// The code the service has just sent.
+    Code {
+        /// The number it was sent for, as it was typed.
+        sent_to: String,
+        via: CodeVia,
+        /// How many characters it has, when the service says.
+        length: Option<u8>,
+    },
+    /// The password of an account that asks for one after the code.
+    Password {
+        /// What the user wrote to remember it by.
+        hint: Option<String>,
+    },
+}
+
+impl LoginStep {
+    /// A word for the step that tells nothing of what was typed, for the logs.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Credentials => "credentials",
+            Self::Phone => "phone",
+            Self::Code { .. } => "code",
+            Self::Password { .. } => "password",
+        }
+    }
+}
+
+/// How a login code travels to the user.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CodeVia {
+    /// As a message in the service's own app, on a device already in the account.
+    App,
+    Sms,
+    /// A phone call that reads it, or whose number holds it.
+    Call,
+    Email,
+    Other,
+}
+
+/// Why the last answer of a login was not taken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoginProblem {
+    /// The application's values are not ones the service knows.
+    BadCredentials,
+    /// Not a phone number of the service.
+    BadPhone,
+    /// The number was banned by the service.
+    Banned,
+    WrongCode,
+    /// The code is no longer good: a new one has to be asked.
+    ExpiredCode,
+    WrongPassword,
+    /// Too many tries: nothing is accepted for this many seconds.
+    Wait(u32),
+    /// The code shown was not scanned, or the service did not take it.
+    QrFailed,
+    /// The service could not be reached, or said something unexpected.
+    Failed,
+}
+
+/// What the user typed in answer to a [`LoginAsk`], or chose on its screen.
+#[derive(Clone, PartialEq, Eq)]
+pub enum LoginInput {
+    /// The application's values, as `id:hash`.
+    Credentials(crate::Secret),
+    Phone(String),
+    Code(crate::Secret),
+    Password(crate::Secret),
+    /// Show a code to scan instead.
+    UseQr,
+    /// Ask for the phone number instead.
+    UsePhone,
+    /// Go back to the first step and forget what was typed.
+    StartOver,
+}
+
+impl fmt::Debug for LoginInput {
+    // Never what was typed.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Credentials(_) => "Credentials",
+            Self::Phone(_) => "Phone",
+            Self::Code(_) => "Code",
+            Self::Password(_) => "Password",
+            Self::UseQr => "UseQr",
+            Self::UsePhone => "UsePhone",
+            Self::StartOver => "StartOver",
+        })
     }
 }
 
@@ -155,6 +311,25 @@ mod tests {
     fn pairing_secret_is_not_printed() {
         let state = LinkState::Pairing(PairingPrompt::Qr("2@secret-key,more".into()));
         assert!(!format!("{state:?}").contains("secret"));
+    }
+
+    #[test]
+    fn a_login_step_is_printed_by_its_name_and_never_by_what_was_typed() {
+        let step = LoginStep::Code { sent_to: "5511999998888".into(), via: CodeVia::App, length: Some(5) };
+        let state = LinkState::Pairing(PairingPrompt::Ask(LoginAsk::new(step).with(LoginProblem::WrongCode)));
+        let shown = format!("{state:?}");
+        assert!(shown.contains("code") && !shown.contains("99999"));
+        assert!(state.needs_attention());
+        let typed = [
+            LoginInput::Credentials(crate::Secret::new("12345:0123456789abcdef0123456789abcdef")),
+            LoginInput::Phone("5511999998888".into()),
+            LoginInput::Code(crate::Secret::new("54321")),
+            LoginInput::Password(crate::Secret::new("hunter2")),
+        ];
+        let shown = format!("{typed:?}");
+        for secret in ["12345", "abcdef", "99999", "54321", "hunter2"] {
+            assert!(!shown.contains(secret));
+        }
     }
 
     #[test]

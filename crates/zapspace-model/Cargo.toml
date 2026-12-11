@@ -11,3 +11,6 @@ publish.workspace = true
 serde.workspace = true
 uuid.workspace = true
 zeroize.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

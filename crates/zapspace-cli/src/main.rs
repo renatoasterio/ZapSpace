@@ -32,6 +32,14 @@ USO
       com --phone, um código para digitar no celular. --ephemeral só confere
       que o WhatsApp entrega um QR code, sem exibir nem vincular nada.
 
+  zapspace link --telegram [--label NOME] [--phone DDI+NUMERO] [--data PASTA]
+                [--light-background] [--wait SEGUNDOS]
+      Vincula uma conta do Telegram, pela API do Telegram. Na primeira vez
+      pede o api_id e o api_hash que você cria em my.telegram.org; depois
+      mostra um QR code para ler no celular ou, com --phone, pede o código que
+      o Telegram manda e, se a conta tiver, a senha da verificação em duas
+      etapas. O que é segredo é digitado sem aparecer na tela.
+
   zapspace run [--data PASTA]
       Mantém as contas vinculadas conectadas e mostra o que acontece.
       Só escuta: não envia nada e nenhuma conta aparece online.
@@ -85,13 +93,20 @@ fn start(args: &[String]) -> Result<bool, String> {
             block_on(demo::run(options))
         }
         "link" => {
-            let args =
-                Parsed::new(rest, &["verbose", "light-background", "ephemeral"], &["label", "phone", "data", "wait"])?;
+            let args = Parsed::new(
+                rest,
+                &["verbose", "light-background", "ephemeral", "telegram"],
+                &["label", "phone", "data", "wait"],
+            )?;
+            if args.switch("telegram") && args.switch("ephemeral") {
+                return Err("--ephemeral só vale para o WhatsApp".into());
+            }
             let options = live::LinkOptions {
                 label: args.text("label"),
                 phone: args.text("phone"),
                 data: args.text("data").map(Into::into),
                 ephemeral: args.switch("ephemeral"),
+                telegram: args.switch("telegram"),
                 light_background: args.switch("light-background"),
                 wait: args.number("wait", 180)?,
             };

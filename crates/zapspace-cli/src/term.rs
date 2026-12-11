@@ -1,6 +1,7 @@
 //! Small helpers for talking to a terminal.
 
-use std::process::Command;
+use std::io::{self, BufRead as _, Write as _};
+use std::process::{Command, Stdio};
 
 use qrcode::QrCode;
 use qrcode::render::unicode::Dense1x2;
@@ -9,7 +10,8 @@ use tracing_subscriber::filter::{LevelFilter, Targets};
 use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::util::SubscriberInitExt as _;
 use zapspace_core::{AccountHandle, Event, KeyProvider, Workspace};
-use zapspace_model::{AccountId, BlockReason, Jid, LinkState, Rgb};
+use zapspace_model::{AccountId, BlockReason, Jid, LinkState, LoginProblem, Rgb};
+use zeroize::Zeroizing;
 
 /// Colours handed to accounts in the order they are added.
 pub const PALETTE: [Rgb; 6] = [
@@ -84,12 +86,77 @@ pub fn qr_text(data: &str, dark_background: bool) -> Option<String> {
     Some(renderer.build())
 }
 
+/// Turns the terminal echo back on when dropped, whatever happened in between.
+struct Silence;
+
+impl Silence {
+    fn start() -> Option<Self> {
+        let status = Command::new("stty").arg("-echo").stdin(Stdio::inherit()).status().ok()?;
+        status.success().then_some(Self)
+    }
+}
+
+impl Drop for Silence {
+    fn drop(&mut self) {
+        let _ = Command::new("stty").arg("echo").stdin(Stdio::inherit()).status();
+    }
+}
+
+fn read_line(label: &str) -> io::Result<Zeroizing<String>> {
+    print!("{label}: ");
+    io::stdout().flush()?;
+    let mut line = Zeroizing::new(String::new());
+    if io::stdin().lock().read_line(&mut line)? == 0 {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "a entrada terminou"));
+    }
+    Ok(Zeroizing::new(line.trim().to_owned()))
+}
+
+/// Something the person types in view: a phone number, a public identifier.
+pub fn ask(label: &str) -> io::Result<Zeroizing<String>> {
+    read_line(label)
+}
+
+/// Something that must not stay on the screen nor in the scrollback. A terminal
+/// whose echo cannot be turned off is not given the secret at all.
+pub fn ask_hidden(label: &str) -> io::Result<Zeroizing<String>> {
+    let Some(silence) = Silence::start() else {
+        println!("Este terminal não esconde o que é digitado. Faça esta parte pela janela do ZapSpace.");
+        return Err(io::Error::new(io::ErrorKind::Unsupported, "the echo cannot be turned off"));
+    };
+    let answer = read_line(label);
+    drop(silence);
+    println!();
+    answer
+}
+
+/// Why the last answer of a login was not taken, for people.
+pub fn login_problem_text(problem: LoginProblem) -> String {
+    match problem {
+        LoginProblem::BadCredentials => "O Telegram não reconheceu o api_id e o api_hash.".into(),
+        LoginProblem::BadPhone => "O Telegram não reconheceu esse número.".into(),
+        LoginProblem::Banned => "Esse número foi banido pelo Telegram.".into(),
+        LoginProblem::WrongCode => "Código errado.".into(),
+        LoginProblem::ExpiredCode => "O código venceu: um novo foi pedido.".into(),
+        LoginProblem::WrongPassword => "Senha errada.".into(),
+        LoginProblem::Wait(seconds) => format!("Tentativas demais: o Telegram só aceita outra em {seconds} s."),
+        LoginProblem::QrFailed => "O QR code não foi lido a tempo.".into(),
+        LoginProblem::Failed => "Não foi possível falar com o Telegram.".into(),
+    }
+}
+
 /// What a link state means, for people.
 pub fn link_text(state: &LinkState) -> String {
     match state {
         LinkState::NotLinked => "não vinculada".into(),
         LinkState::Pairing(zapspace_model::PairingPrompt::Qr(_)) => "aguardando a leitura do QR code".into(),
         LinkState::Pairing(zapspace_model::PairingPrompt::Code(_)) => "aguardando o código digitado no celular".into(),
+        LinkState::Pairing(zapspace_model::PairingPrompt::Ask(ask)) => match ask.step {
+            zapspace_model::LoginStep::Credentials => "aguardando o api_id e o api_hash".into(),
+            zapspace_model::LoginStep::Phone => "aguardando o número de telefone".into(),
+            zapspace_model::LoginStep::Code { .. } => "aguardando o código de acesso".into(),
+            zapspace_model::LoginStep::Password { .. } => "aguardando a senha da verificação em duas etapas".into(),
+        },
         LinkState::Connecting => "conectando".into(),
         LinkState::Online => "online".into(),
         LinkState::Reconnecting { attempt } => format!("reconectando (tentativa {attempt})"),

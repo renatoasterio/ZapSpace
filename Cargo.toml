@@ -10,6 +10,7 @@ default-members = [
     "crates/zapspace-model",
     "crates/zapspace-store",
     "crates/zapspace-wa",
+    "crates/zapspace-tg",
     "crates/zapspace-core",
     "crates/zapspace-media",
     "crates/zapspace-editor",
@@ -29,6 +30,7 @@ publish = false
 zapspace-model = { path = "crates/zapspace-model" }
 zapspace-store = { path = "crates/zapspace-store" }
 zapspace-wa = { path = "crates/zapspace-wa" }
+zapspace-tg = { path = "crates/zapspace-tg" }
 zapspace-core = { path = "crates/zapspace-core" }
 zapspace-media = { path = "crates/zapspace-media" }
 zapspace-editor = { path = "crates/zapspace-editor" }
@@ -62,6 +64,10 @@ diesel = { version = "2.4", default-features = false, features = ["sqlite"] }
 # nothing, silently: the device keys would sit on disk in clear. The device
 # store also refuses to open on anything but SQLCipher (see `device.rs`).
 libsqlite3-sys = { version = "0.40", features = ["bundled-sqlcipher"] }
+
+# The Telegram protocol library (MTProto, pure Rust). Exact version on purpose, and
+# without features: the default set brings no storage of its own.
+grammers-client = "=0.12.0"
 
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"

@@ -15,18 +15,23 @@ use eframe::egui::{
 };
 use zapspace_core::Problem;
 use zapspace_model::{
-    AccountId, DeliveryStatus, Jid, LinkState, MediaPart, Message, MessageId, MessageKind, Timestamp,
+    AccountId, Capabilities, Channel, ChatFlags, DeliveryStatus, Jid, LinkState, MediaPart, Message, MessageId,
+    MessageKind, Timestamp,
 };
+use zapspace_wa::Sponsored;
 
+use super::extras;
 use super::icons::{self, Icon};
 use super::media::{self, Movers, Previews, Thumbs};
 use super::menu;
 use super::paint;
+use crate::dress::{self, Tap};
 use crate::fonts;
 use crate::format;
 use crate::open::{Busy, Opened, Want};
 use crate::record::{Recorder, Recording, Review};
-use crate::state::{Find, Model, Person};
+use crate::service;
+use crate::state::{Find, Instead, Model, OlderLine, Person};
 use crate::theme::{AVATARS, Palette, account_color, mix, on_color};
 use crate::thread::{Change, Row, Thread};
 
@@ -53,6 +58,8 @@ const BODY: f32 = 14.5;
 const SMALL: f32 = 11.0;
 /// The room the delivery mark takes at the end of the time.
 const MARK: f32 = 20.0;
+/// The room the eye takes before the number of people who saw a post, and after it.
+const VIEWS_MARK: f32 = 26.0;
 
 /// What the conversation remembers between frames.
 #[derive(Default)]
@@ -98,6 +105,10 @@ pub struct View {
     point_cursor: Option<usize>,
     /// The message being pulled to the right, to answer it.
     swipe: Swipe,
+    /// The command of a program the keys are on, in the list open over the box.
+    command_chosen: usize,
+    /// The user closed the list of commands: it stays closed while this "/" is written.
+    command_closed: bool,
 }
 
 /// A message pulled to the right is answered: with the mouse held down on it, or with two
@@ -216,6 +227,11 @@ struct Who {
     color: Color32,
     link: LinkState,
     problem: Option<Problem>,
+    channel: Channel,
+    /// What the channel of the account can do: what it cannot is not offered.
+    caps: &'static Capabilities,
+    /// What the chat is, beyond what its address tells: a program, a channel it only reads.
+    flags: ChatFlags,
 }
 
 pub fn show(ui: &mut Ui, model: &mut Model, view: &mut View) -> Option<Action> {
@@ -231,11 +247,25 @@ pub fn show(ui: &mut Ui, model: &mut Model, view: &mut View) -> Option<Action> {
         color: account_color(tab.profile.color),
         link: tab.link.clone(),
         problem: tab.problem,
+        channel: tab.profile.channel,
+        caps: tab.profile.channel.caps(),
+        flags: model.flags_here(),
     };
     let key = (thread.account, thread.chat.clone());
     if view.key.as_ref() != Some(&key) {
         view.reset_for(key);
     }
+    // A message the service gave another id is the same message to whatever sheet is about to open for it.
+    for (from, to) in std::mem::take(&mut model.renamed) {
+        match &mut view.asked {
+            Some(Asked::Emojis(id)) if *id == from => *id = to,
+            Some(Asked::Forward(messages)) => {
+                messages.iter_mut().filter(|message| message.id == from).for_each(|message| message.id = to.clone());
+            }
+            _ => {}
+        }
+    }
+    model.tend_service();
 
     match header(ui, model, &palette, &who) {
         Header::Close => {
@@ -259,8 +289,26 @@ pub fn show(ui: &mut Ui, model: &mut Model, view: &mut View) -> Option<Action> {
     let action = if model.picked.is_some() {
         pick_bar(ui, model, view, &palette, &who);
         None
+    } else if let Some(instead) = model.instead() {
+        // The account cannot simply write here: the box gives way to why, or to what it can do.
+        view.point = None;
+        if extras::instead_bar(ui, &palette, who.color, instead) {
+            match instead {
+                Instead::Join { .. } => model.join_here(),
+                Instead::Start => view.stick |= model.say("/start"),
+                Instead::ReadOnly { .. } => {}
+            }
+        }
+        None
     } else {
-        composer(ui, model, view, &palette, &who)
+        let action = composer(ui, model, view, &palette, &who);
+        // The ready answers a program offers sit over the box.
+        if let Some((id, rows)) = model.keyboard_here()
+            && let Some(words) = extras::keyboard(ui, &palette, &rows)
+        {
+            view.stick |= model.press_key(&id, &words);
+        }
+        action
     };
 
     // What happened to the rows since the last frame decides where to scroll.
@@ -279,6 +327,7 @@ pub fn show(ui: &mut Ui, model: &mut Model, view: &mut View) -> Option<Action> {
     messages(ui, model, view, &palette, &who);
     revoke_question(ui.ctx(), model, &palette);
     reached_sheet(ui.ctx(), model, &palette);
+    extras::sheets(ui.ctx(), model, &palette, who.color);
     action
 }
 
@@ -492,14 +541,19 @@ fn placeholder(ui: &mut Ui, model: &Model, palette: &Palette) {
         Some(tab) => {
             let color = account_color(tab.profile.color);
             paint::tile(painter, mark, 26.0, color, &format::first_letter(&tab.profile.label), on_color(color));
-            (tab.profile.label.clone(), "Escolha uma conversa na lista para ver e escrever mensagens por este número.")
+            let detail = if tab.profile.channel == Channel::WhatsApp {
+                "Escolha uma conversa na lista para ver e escrever mensagens por este número."
+            } else {
+                "Escolha uma conversa na lista para ver e escrever mensagens por esta conta."
+            };
+            (tab.profile.label.clone(), detail)
         }
         None => {
             let colors: Vec<Color32> = model.tabs.iter().take(4).map(|tab| account_color(tab.profile.color)).collect();
             paint::mosaic(painter, mark, 26.0, palette.raised, mix(palette.raised, palette.text, 0.10), &colors);
             (
                 "Todas as suas conversas".to_owned(),
-                "Escolha uma conversa na lista. Cada uma sai pelo número a que pertence.",
+                "Escolha uma conversa na lista. Cada uma sai pela conta a que pertence.",
             )
         }
     };
@@ -552,8 +606,24 @@ fn header(ui: &mut Ui, model: &Model, palette: &Palette, who: &Who) -> Header {
     );
     let initials = row.map_or_else(|| format::initials(&title), |row| row.initials.clone());
     let tint = row.map_or(0, |row| row.tint);
-    let subtitle = if thread.chat.is_group() {
+    // What kind of chat it is, where the service has more kinds than people and groups.
+    let kind_mark = row.and_then(|row| {
+        if row.chat.jid.is_channel() {
+            Some(Icon::Megaphone)
+        } else if row.chat.flags.has(ChatFlags::BOT) {
+            Some(Icon::Robot)
+        } else {
+            None
+        }
+    });
+    let typing = model.typing_in(thread.account, &thread.chat);
+    let subtitle = if let Some(kind) = row.and_then(|row| format::chat_kind(&row.chat)).filter(|_| kind_mark.is_some())
+    {
+        kind.to_owned()
+    } else if thread.chat.is_group() {
         "Grupo".to_owned()
+    } else if who.channel != Channel::WhatsApp {
+        format::channel_name(who.channel).to_owned()
     } else {
         row.and_then(|row| format::chat_phone(&row.chat))
             .or_else(|| format::phone_text(&thread.chat))
@@ -633,9 +703,9 @@ fn header(ui: &mut Ui, model: &Model, palette: &Palette, who: &Who) -> Header {
                 .clicked();
 
             // The call buttons. A group is asked about first: it rings for everybody.
-            let taken;
+            let mut taken = glass.left();
             let group = thread.chat.is_group();
-            {
+            if who.caps.calls {
                 let phone = Rect::from_center_size(pos2(glass.left() - 22.0, rect.center().y), vec2(32.0, 32.0));
                 let response = ui.interact(phone, ui.make_persistent_id("call_contact"), Sense::click());
                 response.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Ligar"));
@@ -689,16 +759,26 @@ fn header(ui: &mut Ui, model: &Model, palette: &Palette, who: &Who) -> Header {
             }
             contact = asked.on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
             let painter = ui.painter();
-            let title_y = if subtitle.is_empty() { rect.center().y } else { rect.center().y - 9.0 };
+            let alone = subtitle.is_empty() && typing.is_none();
+            let title_y = if alone { rect.center().y } else { rect.center().y - 9.0 };
             paint::ellipsized(painter, pos2(text_left, title_y), &title, fonts::semibold(16.5), palette.text, room);
-            if !subtitle.is_empty() {
+            let under = rect.center().y + 11.0;
+            if let Some(typing) = &typing {
+                // Somebody is writing: said where the kind of chat is, for as long as it lasts.
+                paint::ellipsized(painter, pos2(text_left, under), typing, fonts::medium(12.5), palette.link(), room);
+            } else if !subtitle.is_empty() {
+                let mut left = text_left;
+                if let Some(mark) = kind_mark {
+                    icons::draw(painter, pos2(left + 6.5, under), 13.0, mark, palette.weak);
+                    left += 19.0;
+                }
                 paint::ellipsized(
                     painter,
-                    pos2(text_left, rect.center().y + 11.0),
+                    pos2(left, under),
                     &subtitle,
                     fonts::regular(12.5),
                     palette.weak,
-                    room,
+                    room - (left - text_left),
                 );
             }
         });
@@ -734,14 +814,25 @@ fn banner(ui: &mut Ui, palette: &Palette, who: &Who) -> Option<Banner> {
             None,
         ),
         (LinkState::Stopped, _) => ("Esta conta está pausada e não recebe mensagens.".to_owned(), Some("Conectar")),
+        (LinkState::LoggedOut, _) if who.channel == Channel::Telegram => {
+            ("Esta conta saiu do Telegram neste aplicativo.".to_owned(), Some("Entrar de novo"))
+        }
         (LinkState::LoggedOut, _) => ("O celular desvinculou esta conta.".to_owned(), Some("Vincular de novo")),
+        (LinkState::Blocked(zapspace_model::BlockReason::TemporaryBan), _) if who.channel == Channel::Telegram => (
+            "O Telegram restringiu esta conta por um tempo. Espere antes de tentar de novo.".to_owned(),
+            Some("Tentar de novo"),
+        ),
         (LinkState::Blocked(zapspace_model::BlockReason::TemporaryBan), _) => (
             "O WhatsApp restringiu este número por um tempo. Espere antes de tentar de novo.".to_owned(),
             Some("Tentar de novo"),
         ),
-        (LinkState::Blocked(zapspace_model::BlockReason::ClientOutdated), _) => {
-            ("A versão do ZapSpace ficou antiga para o WhatsApp atual. É preciso atualizar.".to_owned(), None)
-        }
+        (LinkState::Blocked(zapspace_model::BlockReason::ClientOutdated), _) => (
+            format!(
+                "A versão do ZapSpace ficou antiga para o {} atual. É preciso atualizar.",
+                format::channel_name(who.channel)
+            ),
+            None,
+        ),
         (LinkState::Blocked(zapspace_model::BlockReason::Other(why)), _) => {
             (format!("Conta bloqueada: {why}"), Some("Tentar de novo"))
         }
@@ -899,6 +990,21 @@ fn composer(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, 
         None
     };
     let mut pointed: Vec<Person> = Vec::new();
+    // The commands of a program that a "/" being written can still become.
+    let slash = model.draft_mut().is_some_and(|draft| draft.starts_with('/')) && !editing;
+    view.command_closed &= slash;
+    // What is being written is copied only while it can be a command.
+    let commands = match slash && !view.command_closed {
+        true => model.draft_mut().map(|draft| draft.clone()).map_or_else(Vec::new, |typed| model.commands_here(&typed)),
+        false => Vec::new(),
+    };
+    let command_last = commands.len().min(extras::COMMANDS_MOST).saturating_sub(1);
+    view.command_chosen = view.command_chosen.min(command_last);
+    let mut command_pick = None;
+    let mut say = None;
+    let mut wrote = false;
+    // The longest text the service takes, where a longer one would be refused whole.
+    let most = who.caps.max_text;
     let draft = model.draft_mut()?;
     let has_text = !draft.trim().is_empty();
     egui::Panel::bottom("composer")
@@ -910,11 +1016,16 @@ fn composer(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, 
         }))
         .show(ui, |ui| {
             if !online && !matches!(who.link, LinkState::Reconnecting { .. }) {
-                ui.label(
-                    egui::RichText::new("Sem conexão com este número: o texto fica guardado e sai quando voltar.")
-                        .font(fonts::regular(12.0))
-                        .color(palette.warning_text),
-                );
+                let text = if who.channel == Channel::WhatsApp {
+                    "Sem conexão com este número: o texto fica guardado e sai quando voltar."
+                } else {
+                    "Sem conexão com esta conta: o texto fica guardado e sai quando voltar."
+                };
+                ui.label(egui::RichText::new(text).font(fonts::regular(12.0)).color(palette.warning_text));
+                ui.add_space(4.0);
+            }
+            if let Some(text) = most.and_then(|most| format::text_room(draft.chars().count(), most)) {
+                ui.label(egui::RichText::new(text).font(fonts::regular(12.0)).color(palette.weak));
                 ui.add_space(4.0);
             }
             if !preparing.is_empty() {
@@ -965,7 +1076,8 @@ fn composer(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, 
             let button = 46.0;
             let gap = ui.spacing().item_spacing.x + 2.0;
             // The attach and sticker buttons sit at the left of the box, the send button at its right.
-            let field_width = (ui.available_width() - 3.0 * button - 3.0 * gap).max(120.0);
+            let at_left = if who.caps.stickers { 2.0 } else { 1.0 };
+            let field_width = (ui.available_width() - (at_left + 1.0) * (button + gap)).max(120.0);
             // The pill is as tall as the send button when it holds one line, and grows with the text.
             let font = fonts::regular(15.0);
             let line = ui.painter().layout_no_wrap("Ag".to_owned(), font.clone(), palette.text).size().y;
@@ -973,7 +1085,7 @@ fn composer(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, 
             let pill = ui
                 .horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
-                    ui.add_space(2.0 * (button + gap));
+                    ui.add_space(at_left * (button + gap));
                     egui::Frame::new()
                         .fill(palette.raised)
                         .stroke(egui::Stroke::new(1.0, palette.line))
@@ -1016,7 +1128,31 @@ fn composer(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, 
                                     write_name(draft, at, end, &who, view);
                                     pointed.push(who);
                                 }
-                                let edit = TextEdit::multiline(&mut *draft)
+                                // The same keys work the list of commands, when that is the one open.
+                                if !commands.is_empty() {
+                                    let (down, up, take, leave) = ui.input_mut(|input| {
+                                        (
+                                            input.consume_key(Modifiers::NONE, Key::ArrowDown),
+                                            input.consume_key(Modifiers::NONE, Key::ArrowUp),
+                                            input.consume_key(Modifiers::NONE, Key::Enter)
+                                                | input.consume_key(Modifiers::NONE, Key::Tab),
+                                            input.consume_key(Modifiers::NONE, Key::Escape),
+                                        )
+                                    });
+                                    let chosen = &mut view.command_chosen;
+                                    if down {
+                                        *chosen = if *chosen >= command_last { 0 } else { *chosen + 1 };
+                                    }
+                                    if up {
+                                        *chosen = if *chosen == 0 { command_last } else { *chosen - 1 };
+                                    }
+                                    if take {
+                                        command_pick = Some(*chosen);
+                                    } else if leave {
+                                        view.command_closed = true;
+                                    }
+                                }
+                                let mut edit = TextEdit::multiline(&mut *draft)
                                     .id_salt("composer_text")
                                     .font(font)
                                     .hint_text(format!("Escrever como {}", who.label))
@@ -1024,8 +1160,12 @@ fn composer(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, 
                                     .desired_width(f32::INFINITY)
                                     .frame(egui::Frame::NONE)
                                     .return_key(Some(KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter)));
+                                if let Some(most) = most {
+                                    edit = edit.char_limit(most);
+                                }
                                 let output = edit.show(ui);
                                 let response = output.response.response;
+                                wrote |= response.changed();
                                 if let Some(index) = view.point_cursor.take() {
                                     let cursor = egui::text::CCursor::new(index);
                                     let mut state = output.state;
@@ -1099,9 +1239,20 @@ fn composer(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, 
                 view.focus_composer = true;
                 pointed.push(who);
             }
+            if !commands.is_empty() && !view.command_closed {
+                let chosen = &mut view.command_chosen;
+                let (_, clicked) = extras::command_list(ui, palette, who.color, pill, &commands, chosen);
+                command_pick = command_pick.or(clicked);
+            }
+            // A command chosen from the list goes as it is, in the place of what was being typed.
+            if let Some(command) = command_pick.and_then(|index| commands.get(index)) {
+                draft.clear();
+                say = Some(service::command_words(command));
+                view.focus_composer = true;
+            }
             // The attach button, level with the bottom edge of the box.
             let rect = Rect::from_min_size(
-                pos2(pill.left() - 2.0 * (gap + button), pill.bottom() - button),
+                pos2(pill.left() - at_left * (gap + button), pill.bottom() - button),
                 vec2(button, button),
             );
             let response = ui.interact(rect, egui::Id::unique("composer-attach"), Sense::click());
@@ -1122,33 +1273,35 @@ fn composer(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, 
                     if menu::item(ui, palette, Icon::Photo, "Fotos, vídeos e arquivos…") {
                         action = Some(Action::Attach);
                     }
-                    if menu::item(ui, palette, Icon::Person, "Contato…") {
+                    if who.caps.contact_card && menu::item(ui, palette, Icon::Person, "Contato…") {
                         action = Some(Action::ShareContact);
                     }
                 });
             }
 
             // The sticker button, between the attach button and the box.
-            let rect =
-                Rect::from_min_size(pos2(pill.left() - gap - button, pill.bottom() - button), vec2(button, button));
-            view.sticker_button = Some(rect);
-            let response = ui.interact(rect, egui::Id::unique("composer-stickers"), Sense::click());
-            response.widget_info(|| WidgetInfo::selected(Role::Button, true, shelf_open, "Figurinhas"));
-            let lit = response.hovered() || shelf_open;
-            ui.painter().circle_filled(
-                rect.center(),
-                button / 2.0,
-                if lit { palette.selected } else { palette.raised },
-            );
-            icons::draw(
-                ui.painter(),
-                rect.center(),
-                22.0,
-                Icon::Sticker,
-                if lit { palette.text } else { palette.weak },
-            );
-            if response.on_hover_text("Figurinhas").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                action = Some(Action::Stickers);
+            if who.caps.stickers {
+                let rect =
+                    Rect::from_min_size(pos2(pill.left() - gap - button, pill.bottom() - button), vec2(button, button));
+                view.sticker_button = Some(rect);
+                let response = ui.interact(rect, egui::Id::unique("composer-stickers"), Sense::click());
+                response.widget_info(|| WidgetInfo::selected(Role::Button, true, shelf_open, "Figurinhas"));
+                let lit = response.hovered() || shelf_open;
+                ui.painter().circle_filled(
+                    rect.center(),
+                    button / 2.0,
+                    if lit { palette.selected } else { palette.raised },
+                );
+                icons::draw(
+                    ui.painter(),
+                    rect.center(),
+                    22.0,
+                    Icon::Sticker,
+                    if lit { palette.text } else { palette.weak },
+                );
+                if response.on_hover_text("Figurinhas").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    action = Some(Action::Stickers);
+                }
             }
 
             // The send button sits beside the pill, level with its bottom edge. With nothing typed
@@ -1243,6 +1396,12 @@ fn composer(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, 
     }
     for person in pointed {
         model.point_at(person);
+    }
+    if let Some(words) = say {
+        view.stick |= model.say(&words);
+    } else if wrote && !send && model.draft_mut().is_some_and(|draft| !draft.trim().is_empty()) {
+        // Whoever is on the other side sees that an answer is being written.
+        model.wrote();
     }
     if send && model.send_draft() {
         view.stick = true;
@@ -1461,6 +1620,8 @@ fn preparing_line(ui: &mut Ui, palette: &Palette, jobs: &[(u64, String)]) -> boo
 /// A message laid out: the text blocks and how big the bubble is.
 struct Bubble<'a> {
     sender: Option<Arc<Galley>>,
+    /// The topic of the group it was written in, over the first message of a run in it.
+    topic: Option<Arc<Galley>>,
     /// "Encaminhada", over a message that was sent on from another conversation.
     forwarded: Option<Arc<Galley>>,
     label: Option<Arc<Galley>>,
@@ -1471,6 +1632,14 @@ struct Bubble<'a> {
     mark_width: f32,
     /// The web addresses in `body`.
     links: Vec<format::Link>,
+    /// What a click does in a `body` the service dressed, by the letters it is on.
+    taps: Vec<(std::ops::Range<usize>, Tap)>,
+    /// The letters of `body` that are somebody else's words.
+    quotes: Vec<std::ops::Range<usize>>,
+    /// How many saw the post, beside its time.
+    views: Option<Arc<Galley>>,
+    /// The room the buttons of the message take under the bubble.
+    buttons_room: f32,
     /// The time sits at the end of the last line of text instead of under it.
     inline: bool,
     /// What takes the place of the text: a picture, or the card of a sound or of a file.
@@ -1498,6 +1667,11 @@ impl<'a> Bubble<'a> {
             let color = if palette.dark { mix(AVATARS[index], Color32::WHITE, 0.4) } else { AVATARS[index] };
             painter.layout(sender_name(row), fonts::semibold(12.5), color, inner)
         });
+        let extra = message.extra.as_ref();
+        let topic = row
+            .topic()
+            .filter(|_| row.show_topic)
+            .map(|topic| painter.layout_job(one_line(topic.to_owned(), fonts::medium(12.0), palette.link(), inner)));
         let forwarded = (message.forwarded && message.kind != MessageKind::Revoked)
             .then(|| painter.layout_no_wrap("Encaminhada".to_owned(), fonts::regular(12.0), palette.weak));
         let label = (message.kind != MessageKind::Text && media.is_none()).then(|| {
@@ -1521,8 +1695,17 @@ impl<'a> Bubble<'a> {
         let quote_width =
             quote.as_ref().map_or(0.0, |(who, said)| who.size().x.max(said.size().x).max(110.0) + QUOTE_INSET + 8.0);
         let words = message.text.as_deref().filter(|text| !text.is_empty());
-        let links = words.map(format::links).unwrap_or_default();
+        // Words the service dressed say themselves what is an address; in the others it is looked for.
+        let spans = extra.map(|extra| extra.spans.as_slice()).filter(|spans| !spans.is_empty());
+        let links = if spans.is_some() { Vec::new() } else { words.map(format::links).unwrap_or_default() };
+        let (mut taps, mut quotes) = (Vec::new(), Vec::new());
         let body = words.map(|text| {
+            if let Some(spans) = spans {
+                let dressed = extras::dressed(text, spans, row.revealed, BODY, inner, palette);
+                taps = dressed.taps;
+                quotes = dressed.quotes;
+                return painter.layout_job(dressed.job);
+            }
             // People pointed at stand out; a span that does not fit the words any more is let go.
             let people: Vec<_> = row.mentions.iter().filter(|span| text.get((*span).clone()).is_some()).collect();
             if links.is_empty() && people.is_empty() {
@@ -1560,15 +1743,22 @@ impl<'a> Bubble<'a> {
             job.append(&text[at..], 0.0, plain);
             painter.layout_job(job)
         });
-        let stamped = picture && body.is_none();
+        // Who signed a post of a channel, and how many saw it, go with its time.
+        let signature = extra.and_then(|extra| extra.signature.as_deref()).filter(|name| !name.trim().is_empty());
+        let views = extra
+            .and_then(|extra| extra.views)
+            .map(|views| painter.layout_no_wrap(format::views_text(views), fonts::regular(SMALL), palette.weak));
+        let stamped = picture && body.is_none() && signature.is_none() && views.is_none();
         let tucked = body.is_none() && media.as_ref().is_some_and(media::Plan::is_sound);
+        let when = if message.edited { format!("editada {}", row.time) } else { row.time.clone() };
         let time = painter.layout_no_wrap(
-            if message.edited { format!("editada {}", row.time) } else { row.time.clone() },
+            signature.map_or(when.clone(), |name| format!("{name} · {when}")),
             fonts::regular(SMALL),
             if stamped { media::STAMP_INK } else { palette.weak },
         );
         let mark_width = if message.from_me { MARK } else { 0.0 };
-        let foot = time.size().x + mark_width;
+        let foot = time.size().x + mark_width + views.as_ref().map_or(0.0, |views| views.size().x + VIEWS_MARK);
+        let buttons_room = extra.map_or(0.0, |extra| extras::buttons_height(&extra.buttons));
 
         // The time goes at the end of the last line of text when it fits there.
         let last_line = body.as_ref().and_then(|body| body.rows.last()).map(|last| last.rect().max.x);
@@ -1576,8 +1766,11 @@ impl<'a> Bubble<'a> {
 
         let size = match &media {
             Some(plan) if picture => {
-                let above: f32 =
-                    [&sender, &forwarded].into_iter().flatten().map(|galley| galley.size().y + ABOVE_PICTURE).sum();
+                let above: f32 = [&sender, &topic, &forwarded]
+                    .into_iter()
+                    .flatten()
+                    .map(|galley| galley.size().y + ABOVE_PICTURE)
+                    .sum();
                 let top = if above > 0.0 || quote.is_some() { PAD_TOP } else { media::FRAME_PAD };
                 let mut height = top + above + quote_room + plan.size.y;
                 match &body {
@@ -1587,21 +1780,32 @@ impl<'a> Bubble<'a> {
                             height += time.size().y + 1.0;
                         }
                     }
-                    None => height += media::FRAME_PAD,
+                    None if stamped => height += media::FRAME_PAD,
+                    // Nothing is written under it, but who signed it or how many saw it is.
+                    None => height += media::CAPTION_GAP + time.size().y + 1.0 + PAD_BOTTOM,
                 }
                 vec2(width, height)
             }
             _ => {
-                let widest =
-                    [&sender, &label, &body].into_iter().flatten().map(|galley| galley.size().x).fold(0.0, f32::max);
+                let widest = [&sender, &topic, &label, &body]
+                    .into_iter()
+                    .flatten()
+                    .map(|galley| galley.size().x)
+                    .fold(0.0, f32::max);
                 let widest = media.as_ref().map_or(widest, |plan| widest.max(plan.size.x)).max(quote_width.min(inner));
                 let widest = forwarded.as_ref().map_or(widest, |galley| widest.max(FORWARDED_MARK + galley.size().x));
                 let content = match (inline, last_line) {
                     (true, Some(end)) => widest.max(end + 10.0 + foot),
                     _ => widest.max(foot),
                 };
+                // The buttons of a message are as wide as its bubble: their words need room.
+                let content = if buttons_room > 0.0 {
+                    content.max(extras::BUTTONS_WIDTH.min(max_width) - 2.0 * PAD_X)
+                } else {
+                    content
+                };
                 let mut height = PAD_TOP + PAD_BOTTOM + quote_room;
-                for galley in [&sender, &forwarded, &label].into_iter().flatten() {
+                for galley in [&sender, &topic, &forwarded, &label].into_iter().flatten() {
                     height += galley.size().y + 2.0;
                 }
                 if let Some(plan) = &media {
@@ -1616,7 +1820,26 @@ impl<'a> Bubble<'a> {
                 vec2(content + 2.0 * PAD_X, height)
             }
         };
-        Self { sender, forwarded, label, body, quote, links, time, mark_width, inline, media, stamped, tucked, size }
+        Self {
+            sender,
+            topic,
+            forwarded,
+            label,
+            body,
+            quote,
+            links,
+            taps,
+            quotes,
+            views,
+            buttons_room,
+            time,
+            mark_width,
+            inline,
+            media,
+            stamped,
+            tucked,
+            size,
+        }
     }
 
     /// What a row takes in the list: the day separator, if any, the room above, and the bubble.
@@ -1625,6 +1848,7 @@ impl<'a> Bubble<'a> {
             + gap(row)
             + if row.starts_day { DAY_HEIGHT } else { 0.0 }
             + if row.reactions.is_empty() { 0.0 } else { REACTIONS_ROOM }
+            + self.buttons_room
     }
 }
 
@@ -1644,7 +1868,7 @@ fn sender_name(row: &Row) -> String {
 }
 
 /// Words on one line of at most `room`, cut short with "…".
-fn one_line(text: String, font: egui::FontId, color: Color32, room: f32) -> egui::text::LayoutJob {
+pub(super) fn one_line(text: String, font: egui::FontId, color: Color32, room: f32) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::simple_singleline(text, font, color);
     job.wrap = egui::text::TextWrapping { max_width: room, max_rows: 1, break_anywhere: true, ..Default::default() };
     job
@@ -1666,26 +1890,73 @@ fn bubble_max(width: f32) -> f32 {
     (width * 0.66).clamp(260.0, 620.0)
 }
 
+/// What is drawn around the rows of a conversation, where the service has more than messages.
+struct Around<'a> {
+    /// The room kept over the first row for what is said of older history.
+    top: f32,
+    older: Option<OlderLine>,
+    /// The sponsored message after the last row of a channel.
+    promo: Option<&'a Sponsored>,
+    /// The button of a program that waits for its answer: its message and its bytes.
+    waits: Option<(MessageId, Vec<u8>)>,
+}
+
 fn messages(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, who: &Who) {
-    let Some(thread) = model.thread.as_mut() else {
-        return;
-    };
     let width = ui.available_width();
     let max_width = bubble_max(width);
     let rect = ui.available_rect_before_wrap();
     paint_canvas(ui.painter(), rect, who.color, palette);
 
-    if thread.is_empty() {
-        ui.painter().text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            "Nenhuma mensagem aqui ainda. Escreva abaixo para começar.",
-            fonts::regular(13.5),
-            palette.weak,
-        );
+    if model.thread.as_ref().is_none_or(|thread| thread.is_empty()) {
+        if model.thread.is_none() {
+            return;
+        }
+        let older = model.older_line();
+        let text = match older {
+            Some(OlderLine::Asking) => "Carregando as mensagens…",
+            Some(OlderLine::Failed) => "Não foi possível carregar as mensagens desta conversa.",
+            _ if model.instead().is_some() => "Nenhuma mensagem aqui ainda.",
+            _ => "Nenhuma mensagem aqui ainda. Escreva abaixo para começar.",
+        };
+        ui.painter().text(rect.center(), Align2::CENTER_CENTER, text, fonts::regular(13.5), palette.weak);
         ui.allocate_rect(rect, Sense::hover());
+        if older == Some(OlderLine::Failed) {
+            let room = Rect::from_center_size(rect.center() + vec2(0.0, 28.0), vec2(rect.width(), 24.0));
+            let again = ui.painter().layout_no_wrap("Tentar de novo".to_owned(), fonts::semibold(13.0), palette.link());
+            let spot = Rect::from_center_size(room.center(), again.size()).expand(4.0);
+            ui.painter().galley(spot.shrink(4.0).min, again, palette.link());
+            let response = ui.interact(spot, ui.make_persistent_id("older-again-empty"), Sense::click());
+            response.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Tentar de novo"));
+            if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                model.want_older(true);
+            }
+        }
+        // What the service keeps of a chat that has nothing here is asked for once.
+        model.want_older(false);
+        extras::toast(ui, rect, model, palette);
         return;
     }
+    // Read before the rows are taken hold of: what goes around them.
+    let promo = model.sponsored_here().first().cloned();
+    let around = Around {
+        top: if model.older_on_demand() { extras::OLDER_ROOM } else { 0.0 },
+        older: model.older_line(),
+        promo: promo.as_ref(),
+        waits: model
+            .service
+            .pressing
+            .as_ref()
+            .filter(|pressing| view.key.as_ref() == Some(&pressing.place))
+            .map(|pressing| (pressing.message.clone(), pressing.data.clone())),
+    };
+    let tail = around
+        .promo
+        .map_or(0.0, |post| extras::PROMO_GAP + extras::Promo::build(ui.painter(), post, max_width, palette).size.y);
+    // Older history the service gave lands before what is on screen, like a page read from disk.
+    view.prepended += model.service.take_older_added();
+    let Some(thread) = model.thread.as_mut() else {
+        return;
+    };
 
     // Measure what has no height yet: new rows, rows whose neighbours changed what is drawn
     // above them, or everything after a change of width.
@@ -1733,7 +2004,7 @@ fn messages(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, 
     if let Some(seq) = model.find_goal.take()
         && let Some(index) = thread.rows().iter().position(|row| row.seq == seq)
     {
-        let above: f32 = LIST_PAD + thread.rows()[..index].iter().map(|row| row.height).sum::<f32>();
+        let above: f32 = LIST_PAD + around.top + thread.rows()[..index].iter().map(|row| row.height).sum::<f32>();
         let spare = (ui.available_height() - thread.rows()[index].height).max(0.0);
         view.stick = false;
         view.prepended = 0;
@@ -1743,12 +2014,13 @@ fn messages(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, 
     }
     if std::mem::take(&mut view.stick) {
         // Every height is known, so the end of the conversation is an exact position.
-        let total = 2.0 * LIST_PAD + thread.rows().iter().map(|row| row.height).sum::<f32>();
+        let total = 2.0 * LIST_PAD + around.top + tail + thread.rows().iter().map(|row| row.height).sum::<f32>();
         forced_offset = Some((total - ui.available_height()).max(0.0));
         ui.ctx().request_repaint();
     }
 
     let mut wants_older = false;
+    let mut wants_remote = false;
     let mut area = egui::ScrollArea::vertical()
         .id_salt(("messages", thread.account, thread.chat.as_str()))
         .auto_shrink([false, false])
@@ -1787,8 +2059,10 @@ fn messages(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, 
     let mut previews =
         Previews::new(&mut view.thumbs, &mut view.movers, &model.sticker_files, &archive, thread_ref.account);
     let output = area.show_viewport(ui, |ui, viewport| {
-        if viewport.min.y < LOAD_AHEAD && thread_ref.older().is_some() {
-            wants_older = true;
+        if viewport.min.y < LOAD_AHEAD {
+            // What is kept here comes first; past it, the service is asked where it can be.
+            wants_older = thread_ref.older().is_some();
+            wants_remote = !wants_older;
         }
         draw_rows(
             ui,
@@ -1797,6 +2071,7 @@ fn messages(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, 
             max_width,
             palette,
             who,
+            &around,
             &mut previews,
             opened,
             sending,
@@ -1852,7 +2127,29 @@ fn messages(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, 
             RowAct::Pick(id) => model.toggle_pick(&id),
             RowAct::ChatWith(phone) => model.chat_with_card(&phone),
             RowAct::Reached(id) => model.ask_reached(&id),
+            RowAct::AskOpen(url) => model.service.open_asked = Some(url),
+            RowAct::Mention(name) => model.find_mentioned(&name),
+            RowAct::Say(words) => view.stick |= model.say(&words),
+            RowAct::Reveal(seq) => {
+                let rows = model.thread.as_mut().map(Thread::rows_mut).unwrap_or_default();
+                if let Some(row) = rows.iter_mut().find(|row| row.seq == seq) {
+                    row.revealed = true;
+                }
+            }
+            RowAct::Press(id, row, column) => view.stick |= model.press_button(&id, row, column),
+            RowAct::OlderAgain => model.want_older(true),
+            RowAct::PromoSeen(token) => model.sponsored_seen(&token),
+            RowAct::PromoOpen(token, url) => {
+                // The words of the button are the advertiser's: the address is shown before it opens.
+                if let Some(url) = dress::address(&url) {
+                    model.sponsored_clicked(&token);
+                    model.service.open_asked = Some(url);
+                }
+            }
         }
+    }
+    if wants_remote {
+        model.want_older(false);
     }
     if wants_older {
         let added = model.load_older();
@@ -1870,6 +2167,7 @@ fn messages(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, 
     if !view.at_bottom {
         jump_button(ui, output.inner_rect, view, palette, who);
     }
+    extras::toast(ui, output.inner_rect, model, palette);
     find_box(ui, output.inner_rect, model, view, palette);
 }
 
@@ -2037,6 +2335,22 @@ enum RowAct {
     ChatWith(String),
     /// Show who a message sent from here reached.
     Reached(MessageId),
+    /// Ask before opening an address the words do not show.
+    AskOpen(String),
+    /// Look for who goes by a name on the service ("@name").
+    Mention(String),
+    /// Send these words as they are: a command of the program of the chat.
+    Say(String),
+    /// Show what the message at this place hides.
+    Reveal(i64),
+    /// Press a button under a message: its row and its column.
+    Press(MessageId, usize, usize),
+    /// Ask the service again for the older history it could not give.
+    OlderAgain,
+    /// The sponsored message with this token is in view.
+    PromoSeen(Vec<u8>),
+    /// The sponsored message with this token was clicked: its address opens.
+    PromoOpen(Vec<u8>, String),
 }
 
 /// What a message asks the window to open a sheet for.
@@ -2064,6 +2378,7 @@ fn draw_rows(
     max_width: f32,
     palette: &Palette,
     who: &Who,
+    around: &Around<'_>,
     previews: &mut Previews<'_>,
     opened: &Opened,
     sending: &HashMap<(AccountId, MessageId), u8>,
@@ -2075,7 +2390,7 @@ fn draw_rows(
     let rows = thread.rows();
     let count = rows.len();
     let mut tops = Vec::with_capacity(count + 1);
-    let mut y = LIST_PAD;
+    let mut y = LIST_PAD + around.top;
     for row in rows {
         tops.push(y);
         y += row.height;
@@ -2083,9 +2398,32 @@ fn draw_rows(
     tops.push(y);
 
     let width = ui.available_width();
-    let (_, area) = ui.allocate_space(vec2(width, y + LIST_PAD));
-    let origin = area.min;
     let painter = ui.painter().clone();
+    let promo = around.promo.map(|post| (post, extras::Promo::build(&painter, post, max_width, palette)));
+    let tail = promo.as_ref().map_or(0.0, |(_, promo)| extras::PROMO_GAP + promo.size.y);
+    let (_, area) = ui.allocate_space(vec2(width, y + tail + LIST_PAD));
+    let origin = area.min;
+    // Over the first row: what is known of the history the service keeps.
+    if let Some(line) = around.older.filter(|_| viewport.min.y < LIST_PAD + around.top) {
+        let room = Rect::from_min_size(pos2(origin.x, origin.y + LIST_PAD), vec2(width, around.top - 6.0));
+        if extras::older_line(ui, room, line, palette) {
+            acts.push(RowAct::OlderAgain);
+        }
+    }
+    // After the last one: the sponsored message of a channel.
+    if let Some((post, promo)) = promo {
+        let top = tops[count] + extras::PROMO_GAP;
+        if top < viewport.max.y && top + promo.size.y > viewport.min.y {
+            let rect = Rect::from_min_size(pos2(origin.x + MARGIN, origin.y + top), promo.size);
+            // Seen once most of it is in view, not when its edge shows.
+            if top + promo.size.y * 0.6 < viewport.max.y {
+                acts.push(RowAct::PromoSeen(post.token.clone()));
+            }
+            if promo.show(ui, rect, palette, &post.url) {
+                acts.push(RowAct::PromoOpen(post.token.clone(), post.url.clone()));
+            }
+        }
+    }
     let now = Timestamp::now();
     let (clock, pressed) = ui.input(|input| (input.time, input.pointer.any_down()));
     if swipe.row.is_some() && swipe.wheel > 0.0 {
@@ -2183,11 +2521,15 @@ fn draw_rows(
 
         let Bubble {
             sender,
+            topic,
             forwarded,
             label,
             body,
             quote,
             links,
+            taps,
+            quotes,
+            views,
             time,
             mark_width,
             inline,
@@ -2201,11 +2543,11 @@ fn draw_rows(
         }
         let picture = media.as_ref().is_some_and(media::Plan::is_picture);
         // Something is written over the picture: its top corners are not the bubble's.
-        let has_sender = sender.is_some() || forwarded.is_some();
+        let has_sender = sender.is_some() || topic.is_some() || forwarded.is_some();
         let bare = picture && !has_sender && quote.is_none();
         let mut cursor = rect.top() + if bare { media::FRAME_PAD } else { PAD_TOP };
         let text_left = rect.left() + PAD_X;
-        for (galley, sent_on) in [(sender, false), (forwarded, true), (label, false)] {
+        for (galley, sent_on) in [(sender, false), (topic, false), (forwarded, true), (label, false)] {
             let Some(galley) = galley else {
                 continue;
             };
@@ -2318,6 +2660,12 @@ fn draw_rows(
                 body_bottom + 1.0
             };
             painter.galley(pos2(stamp_right - mark_width - time_width, time_top), time, palette.weak);
+            if let Some(views) = views {
+                // How many saw the post, before its time: an eye and the number.
+                let left = stamp_right - mark_width - time_width - 8.0 - views.size().x;
+                painter.galley(pos2(left, time_top), views, palette.weak);
+                icons::draw(&painter, pos2(left - 9.0, time_top + time_height * 0.52), 12.0, Icon::Eye, palette.weak);
+            }
             if message.from_me {
                 let mid = pos2(stamp_right, time_top + time_height * 0.58);
                 paint::delivery_mark(&painter, mid, message.status, palette.weak);
@@ -2484,17 +2832,38 @@ fn draw_rows(
         if let Some((at, body)) = words {
             let spot = Rect::from_min_size(at, body.size());
             let text = ui.interact(spot, ui.make_persistent_id(("words", row.seq)), Sense::click_and_drag());
+            extras::quote_bars(&painter, at, &body, &quotes, palette);
             let link_under =
                 |pointer: Option<egui::Pos2>| pointer.and_then(|pointer| link_at(&body, &links, pointer - at));
-            let hovered = link_under(text.hover_pos());
-            let text = match hovered {
-                Some(link) => text.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(link.url.as_str()),
-                None => text.on_hover_cursor(egui::CursorIcon::Text),
+            // A command is something to click where there is a program to take it.
+            let tap_under = |pointer: Option<egui::Pos2>| {
+                pointer
+                    .and_then(|pointer| extras::tap_at(&body, &taps, pointer - at))
+                    .filter(|tap| who.flags.has(ChatFlags::BOT) || !matches!(tap, Tap::Command(_)))
             };
-            if text.clicked()
-                && let Some(link) = link_under(text.interact_pointer_pos())
-            {
-                ui.ctx().open_url(egui::OpenUrl::new_tab(&link.url));
+            let text = match (tap_under(text.hover_pos()), link_under(text.hover_pos())) {
+                (Some(tap), _) => {
+                    text.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(extras::tap_hint(tap))
+                }
+                (None, Some(link)) => {
+                    text.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(link.url.as_str())
+                }
+                (None, None) => text.on_hover_cursor(egui::CursorIcon::Text),
+            };
+            if text.clicked() {
+                match tap_under(text.interact_pointer_pos()) {
+                    Some(Tap::Open { url, hidden: false }) => ui.ctx().open_url(egui::OpenUrl::new_tab(url)),
+                    // The words do not show where it goes: the user is told before it opens.
+                    Some(Tap::Open { url, .. }) => later.push(RowAct::AskOpen(url.clone())),
+                    Some(Tap::Mention(name)) => later.push(RowAct::Mention(name.clone())),
+                    Some(Tap::Command(words)) => later.push(RowAct::Say(words.clone())),
+                    Some(Tap::Reveal) => later.push(RowAct::Reveal(row.seq)),
+                    None => {
+                        if let Some(link) = link_under(text.interact_pointer_pos()) {
+                            ui.ctx().open_url(egui::OpenUrl::new_tab(&link.url));
+                        }
+                    }
+                }
             }
             menu::context(&text, palette, menu::WIDE, &mut menu);
             egui::text_selection::LabelSelectionState::label_text_selection(
@@ -2575,6 +2944,21 @@ fn draw_rows(
             }
         }
         acts.extend(later);
+        // The buttons of a program, under the bubble and as wide as it.
+        if let Some(buttons) = message.extra.as_ref().map(|extra| extra.buttons.as_slice())
+            && extras::buttons_height(buttons) > 0.0
+        {
+            let below = rect.bottom() + if row.reactions.is_empty() { 0.0 } else { REACTIONS_ROOM };
+            let waits = |data: &[u8]| {
+                around.waits.as_ref().is_some_and(|(id, waiting)| *id == message.id && waiting.as_slice() == data)
+            };
+            let at = pos2(rect.left(), below);
+            if let Some((line, column)) = extras::buttons(ui, palette, at, rect.width(), row.seq, buttons, waits)
+                && picked.is_none()
+            {
+                acts.push(RowAct::Press(message.id.clone(), line, column));
+            }
+        }
         // While messages are being picked, the whole line is one target, over everything else.
         if let Some(picked) = picked
             && whole

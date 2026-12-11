@@ -1,4 +1,8 @@
-//! The seam between ZapSpace and whatever speaks WhatsApp.
+//! The seam between ZapSpace and whatever speaks to a messaging service.
+//!
+//! The contract was written for WhatsApp and carries its vocabulary, but nothing
+//! in it needs WhatsApp: another channel implements [`Backend`] in a crate of its
+//! own, answers what it supports and refuses the rest at once.
 //!
 //! The rest of the program only knows the [`Backend`] trait: "start a
 //! connection for this account and give me a channel of [`Event`]s and a
@@ -33,7 +37,8 @@ pub fn forwarded_reader() -> Option<fn(&[u8]) -> bool> {
 }
 
 pub use backend::{
-    AccountContext, AccountSettings, Backend, Blocked, CALL_FRAME, CALL_RATE, CallAudio, CallNotice, CallPerson,
-    CallState, CallVideo, CameraUnit, Command, Committed, Event, FetchOf, GroupEnd, GroupMember, LastMessage,
-    PrivacyKind, PrivacyRule, Profile, Reply, Session, SettingChange, StatusAudience, VideoUnit,
+    AccountContext, AccountSettings, Backend, Blocked, BotCommand, ButtonAnswer, CALL_FRAME, CALL_RATE, CallAudio,
+    CallNotice, CallPerson, CallState, CallVideo, CameraUnit, Command, Committed, Event, FetchOf, GroupEnd,
+    GroupMember, LastMessage, PrivacyKind, PrivacyRule, Profile, Reply, SendRefusal, Session, SettingChange, Sponsored,
+    StatusAudience, VideoUnit,
 };

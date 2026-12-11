@@ -49,4 +49,4 @@ pub use keys::SystemKeys;
 pub use keys::{KeyError, KeyProvider, Purpose, StaticKeys, derive as derive_key};
 pub use registry::AccountRecord;
 pub use status::{StatusReach, StatusRule};
-pub use workspace::{Failed, Workspace, WorkspaceConfig};
+pub use workspace::{Backends, Failed, Workspace, WorkspaceConfig};

@@ -1,0 +1,29 @@
+[package]
+name = "zapspace-tg"
+description = "The Telegram channel: a personal account, through Telegram's own API (MTProto)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+zapspace-model.workspace = true
+# For the contract only: without its `whatsapp` feature it brings no protocol library.
+zapspace-wa.workspace = true
+# The protocol library. Pinned to the exact version: it is pre-1.0 and every minor
+# release changes its API and the layer of the schema it speaks. Its own storage
+# (`sqlite-storage`, a second and unencrypted SQLite) is left out on purpose: the
+# session lives in the SQLCipher build the rest of the program uses (see `store.rs`).
+grammers-client.workspace = true
+rusqlite.workspace = true
+# Pins the single SQLite build to SQLCipher even when this crate is built alone.
+libsqlite3-sys.workspace = true
+# Files are read in parts to go up, and written as they come down.
+tokio = { workspace = true, features = ["fs", "io-util"] }
+zeroize.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+zapspace-core.workspace = true

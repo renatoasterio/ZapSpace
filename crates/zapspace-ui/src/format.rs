@@ -5,7 +5,8 @@
 
 use jiff::civil::{Date, DateTime};
 use jiff::tz::TimeZone;
-use zapspace_model::{Chat, DeliveryStatus, Jid, MessageKind, Timestamp};
+use zapspace_model::{Channel, Chat, DeliveryStatus, Jid, MessageKind, Timestamp};
+use zeroize::Zeroizing;
 
 const WEEKDAYS: [&str; 7] =
     ["Segunda-feira", "Terça-feira", "Quarta-feira", "Quinta-feira", "Sexta-feira", "Sábado", "Domingo"];
@@ -320,12 +321,26 @@ pub fn chat_preview(chat: &Chat) -> String {
 
 /// What state an account is in, as a short phrase for the list header, the tooltip
 /// of its tile and the account window.
-pub fn status_label(state: &zapspace_model::LinkState) -> &'static str {
-    use zapspace_model::{BlockReason, LinkState, PairingPrompt};
+pub fn status_label(channel: Channel, state: &zapspace_model::LinkState) -> &'static str {
+    use zapspace_model::{BlockReason, LinkState, LoginStep, PairingPrompt};
+    if channel == Channel::Telegram {
+        match state {
+            LinkState::NotLinked => return "Não conectada",
+            LinkState::LoggedOut => return "Sessão encerrada",
+            LinkState::Blocked(BlockReason::TemporaryBan) => return "Restringida pelo Telegram",
+            _ => {}
+        }
+    }
     match state {
         LinkState::NotLinked => "Não vinculada",
         LinkState::Pairing(PairingPrompt::Qr(_)) => "Aguardando a leitura do QR code",
         LinkState::Pairing(PairingPrompt::Code(_)) => "Aguardando o código no celular",
+        LinkState::Pairing(PairingPrompt::Ask(ask)) => match ask.step {
+            LoginStep::Credentials => "Aguardando os dados do aplicativo",
+            LoginStep::Phone => "Aguardando o número de telefone",
+            LoginStep::Code { .. } => "Aguardando o código de acesso",
+            LoginStep::Password { .. } => "Aguardando a senha",
+        },
         LinkState::Connecting => "Conectando…",
         LinkState::Online => "Conectada",
         LinkState::Reconnecting { .. } => "Reconectando…",
@@ -334,6 +349,14 @@ pub fn status_label(state: &zapspace_model::LinkState) -> &'static str {
         LinkState::Blocked(BlockReason::ClientOutdated) => "Versão do ZapSpace antiga",
         LinkState::Blocked(BlockReason::Other(_)) => "Bloqueada",
         LinkState::Stopped => "Pausada",
+    }
+}
+
+/// What a channel is called.
+pub fn channel_name(channel: Channel) -> &'static str {
+    match channel {
+        Channel::WhatsApp => "WhatsApp",
+        Channel::Telegram => "Telegram",
     }
 }
 
@@ -421,6 +444,15 @@ pub fn file_detail(name: Option<&str>, mime: &str, size: u64) -> String {
 }
 
 /// What a delivery mark means, for a tooltip.
+/// Why a service did not take a message, in words for the user.
+pub fn refusal_text(reason: zapspace_wa::SendRefusal) -> &'static str {
+    use zapspace_wa::SendRefusal;
+    match reason {
+        SendRefusal::TooLarge => "A mensagem não foi enviada: o arquivo é maior do que este serviço aceita.",
+        SendRefusal::NotAllowed => "A mensagem não foi enviada: este serviço não aceita esse tipo de mensagem.",
+    }
+}
+
 pub fn status_text(status: DeliveryStatus) -> &'static str {
     match status {
         DeliveryStatus::Pending => "Aguardando conexão para enviar",
@@ -435,6 +467,173 @@ pub fn status_text(status: DeliveryStatus) -> &'static str {
 // ---------------------------------------------------------------------------
 // Searching
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// What only some services have
+// ---------------------------------------------------------------------------
+
+/// Which of the two values of a Telegram application cannot be right as typed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppDataProblem {
+    Id,
+    Hash,
+}
+
+/// The values of a Telegram application the way the engine takes them, `id:hash`, when what
+/// was typed can be them: a number, and the 32 digits and letters of a hexadecimal number.
+/// Nothing is asked of the service here: this only spares it what is plainly a slip.
+///
+/// The answer holds the secret half, so it is wiped when it is let go of.
+pub fn telegram_app(id: &str, hash: &str) -> Result<Zeroizing<String>, AppDataProblem> {
+    let id = id.trim();
+    let hash = Zeroizing::new(hash.trim().to_ascii_lowercase());
+    let number = !id.is_empty() && id.len() <= 10 && id.bytes().all(|byte| byte.is_ascii_digit());
+    if !number || id.bytes().all(|byte| byte == b'0') {
+        return Err(AppDataProblem::Id);
+    }
+    if hash.len() != 32 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(AppDataProblem::Hash);
+    }
+    Ok(Zeroizing::new(format!("{id}:{}", *hash)))
+}
+
+pub fn app_data_text(problem: AppDataProblem) -> &'static str {
+    match problem {
+        AppDataProblem::Id => "O api_id é um número, só com algarismos.",
+        AppDataProblem::Hash => "O api_hash tem 32 caracteres: algarismos e letras de a até f.",
+    }
+}
+
+/// The name somebody chose on a service as the engine takes it, "@name", when what was
+/// typed can be one: with or without the "@", or as the address that leads to it.
+pub fn handle_typed(text: &str) -> Option<String> {
+    let text = text.trim();
+    let name = ["https://t.me/", "http://t.me/", "t.me/", "@"]
+        .into_iter()
+        .find_map(|start| text.strip_prefix(start))
+        .unwrap_or(text)
+        .trim_end_matches('/');
+    let fits = (4..=32).contains(&name.len())
+        && name.starts_with(|first: char| first.is_ascii_alphabetic())
+        && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
+    fits.then(|| format!("@{name}"))
+}
+
+/// Why the last answer of an account being entered was not taken, in the user's words.
+/// Having to wait is told by [`wait_text`], which counts the time down.
+pub fn login_problem_text(problem: zapspace_model::LoginProblem) -> &'static str {
+    use zapspace_model::LoginProblem;
+    match problem {
+        LoginProblem::BadCredentials => {
+            "O Telegram não reconheceu estes dados. Confira o api_id e o api_hash em my.telegram.org."
+        }
+        LoginProblem::BadPhone => "Este não parece ser um número do Telegram. Digite com o código do país e o DDD.",
+        LoginProblem::Banned => "O Telegram baniu este número. Não é possível entrar com ele.",
+        LoginProblem::WrongCode => "O código não confere. Veja o código mais recente e digite de novo.",
+        LoginProblem::ExpiredCode => "O código venceu. Recomece para receber outro.",
+        LoginProblem::WrongPassword => "A senha não confere.",
+        LoginProblem::Wait(_) => "Foram tentativas demais. O Telegram pede um tempo antes da próxima.",
+        LoginProblem::QrFailed => "O código não foi lido a tempo, ou o Telegram não o aceitou. Tente de novo.",
+        LoginProblem::Failed => "Não foi possível falar com o Telegram. Confira a internet e tente de novo.",
+    }
+}
+
+/// Whether trying again can help after a problem: a banned number stays banned.
+pub fn login_can_retry(problem: zapspace_model::LoginProblem) -> bool {
+    !matches!(problem, zapspace_model::LoginProblem::Banned)
+}
+
+/// How long is left of a wait of `secs` seconds that began `passed` seconds ago; zero when it is over.
+pub fn wait_left(secs: u32, passed: f64) -> u32 {
+    let left = f64::from(secs) - passed.max(0.0);
+    if left <= 0.0 { 0 } else { left.ceil() as u32 }
+}
+
+/// What the button of a step says while nothing is accepted: "Aguarde 1 min 58 s".
+pub fn wait_text(left: u32) -> String {
+    match (left / 3600, left % 3600 / 60, left % 60) {
+        (0, 0, secs) => format!("Aguarde {secs} s"),
+        (0, minutes, secs) => format!("Aguarde {minutes} min {secs:02} s"),
+        (hours, minutes, _) => format!("Aguarde {hours} h {minutes:02} min"),
+    }
+}
+
+/// Where the code of an account being entered went.
+pub fn code_sent_text(via: zapspace_model::CodeVia, sent_to: &str) -> String {
+    use zapspace_model::CodeVia;
+    let digits: String = sent_to.chars().filter(char::is_ascii_digit).collect();
+    let number = if digits.is_empty() { "o seu número".to_owned() } else { pretty_digits(&digits) };
+    match via {
+        CodeVia::App => format!(
+            "O Telegram mandou um código para o aplicativo do Telegram nos aparelhos em que {number} já está \
+             conectado. Ele chega como mensagem da conta \"Telegram\"."
+        ),
+        CodeVia::Sms => format!("O Telegram mandou um código por SMS para {number}."),
+        CodeVia::Call => format!("O Telegram vai ligar para {number} e dizer o código."),
+        CodeVia::Email => "O Telegram mandou um código para o e-mail cadastrado na conta.".to_owned(),
+        CodeVia::Other => format!("O Telegram mandou um código para {number}."),
+    }
+}
+
+/// How many saw a post, as channels say it: "847", "1,3 mil", "12 mil", "2,4 mi".
+pub fn views_text(views: u32) -> String {
+    let short = |value: f64, unit: &str| {
+        let tenths = (value * 10.0).floor() / 10.0;
+        if tenths >= 10.0 || tenths.fract() == 0.0 {
+            format!("{:.0} {unit}", tenths.floor())
+        } else {
+            format!("{tenths:.1} {unit}").replace('.', ",")
+        }
+    };
+    match views {
+        0..1_000 => views.to_string(),
+        1_000..1_000_000 => short(f64::from(views) / 1e3, "mil"),
+        _ => short(f64::from(views) / 1e6, "mi"),
+    }
+}
+
+/// What is said while somebody writes: who, in a group, when their names are known.
+pub fn typing_text(names: &[Option<&str>], group: bool) -> String {
+    let first = |name: &str| name.split_whitespace().next().unwrap_or(name).to_owned();
+    let known: Vec<String> = names.iter().flatten().map(|name| first(name)).collect();
+    match (group, names.len(), known.as_slice()) {
+        (false, _, _) | (true, 0, _) => "digitando…".to_owned(),
+        (true, 1, [one]) => format!("{one} está digitando…"),
+        (true, 1, _) => "alguém está digitando…".to_owned(),
+        (true, 2, [one, other]) => format!("{one} e {other} estão digitando…"),
+        (true, many, _) => format!("{many} pessoas estão digitando…"),
+    }
+}
+
+/// What a chat is, in a word, for the line under its name.
+pub fn chat_kind(chat: &Chat) -> Option<&'static str> {
+    use zapspace_model::ChatFlags;
+    if chat.jid.is_channel() {
+        Some("Canal")
+    } else if chat.flags.has(ChatFlags::BOT) {
+        Some("Bot")
+    } else if chat.is_group {
+        Some("Grupo")
+    } else {
+        None
+    }
+}
+
+/// How much of the longest text a service takes is used, once it is nearly all: "4.012 de 4.096".
+pub fn text_room(written: usize, most: usize) -> Option<String> {
+    let dotted = |count: usize| {
+        let digits = count.to_string();
+        let mut out = String::new();
+        for (index, digit) in digits.chars().enumerate() {
+            if index > 0 && (digits.len() - index).is_multiple_of(3) {
+                out.push('.');
+            }
+            out.push(digit);
+        }
+        out
+    };
+    (written * 10 >= most * 9).then(|| format!("{} de {}", dotted(written), dotted(most)))
+}
 
 /// Lower case with the accents of Portuguese (and a few neighbours) removed, so
 /// "joao" finds "João". The engine's own search ignores accents the same way.
@@ -475,6 +674,121 @@ mod tests {
         assert_eq!(shortcut_for(false, true, "Z"), "Ctrl+Shift+Z");
     }
 
+    #[test]
+    fn the_values_of_a_telegram_application_are_checked_before_they_are_sent() {
+        let hash = "0123456789abcdef0123456789ABCDEF";
+        assert_eq!(telegram_app(" 123456 ", hash).unwrap().as_str(), "123456:0123456789abcdef0123456789abcdef");
+        assert_eq!(telegram_app("", hash), Err(AppDataProblem::Id));
+        assert_eq!(telegram_app("12a", hash), Err(AppDataProblem::Id));
+        assert_eq!(telegram_app("000", hash), Err(AppDataProblem::Id));
+        assert_eq!(telegram_app("12345678901", hash), Err(AppDataProblem::Id));
+        assert_eq!(telegram_app("123456", "abc"), Err(AppDataProblem::Hash));
+        assert_eq!(telegram_app("123456", &"g".repeat(32)), Err(AppDataProblem::Hash));
+        assert_eq!(telegram_app("123456", &"a".repeat(33)), Err(AppDataProblem::Hash));
+    }
+
+    #[test]
+    fn a_name_of_the_service_is_taken_with_or_without_the_at_sign() {
+        assert_eq!(handle_typed("@clima_agora").as_deref(), Some("@clima_agora"));
+        assert_eq!(handle_typed(" climaagora ").as_deref(), Some("@climaagora"));
+        assert_eq!(handle_typed("https://t.me/climaagora/").as_deref(), Some("@climaagora"));
+        assert_eq!(handle_typed("t.me/Clima2").as_deref(), Some("@Clima2"));
+        assert_eq!(handle_typed("@abc"), None);
+        assert_eq!(handle_typed("@1clima"), None);
+        assert_eq!(handle_typed("clima agora"), None);
+        assert_eq!(handle_typed("+55 11 91234-5678"), None);
+        assert_eq!(handle_typed(""), None);
+    }
+
+    #[test]
+    fn a_wait_counts_down_and_never_below_zero() {
+        assert_eq!(wait_left(120, 0.0), 120);
+        assert_eq!(wait_left(120, 1.2), 119);
+        assert_eq!(wait_left(120, 119.5), 1);
+        assert_eq!(wait_left(120, 120.0), 0);
+        assert_eq!(wait_left(120, 500.0), 0);
+        assert_eq!(wait_left(120, -3.0), 120);
+        assert_eq!(wait_text(118), "Aguarde 1 min 58 s");
+        assert_eq!(wait_text(60), "Aguarde 1 min 00 s");
+        assert_eq!(wait_text(9), "Aguarde 9 s");
+        assert_eq!(wait_text(3 * 3600 + 5 * 60), "Aguarde 3 h 05 min");
+    }
+
+    #[test]
+    fn every_problem_of_an_entry_has_its_own_words_and_a_ban_has_no_way_back() {
+        use zapspace_model::LoginProblem;
+        let all = [
+            LoginProblem::BadCredentials,
+            LoginProblem::BadPhone,
+            LoginProblem::Banned,
+            LoginProblem::WrongCode,
+            LoginProblem::ExpiredCode,
+            LoginProblem::WrongPassword,
+            LoginProblem::Wait(30),
+            LoginProblem::QrFailed,
+            LoginProblem::Failed,
+        ];
+        let mut said: Vec<&str> = all.into_iter().map(login_problem_text).collect();
+        assert!(said.iter().all(|text| !text.is_empty()));
+        said.sort_unstable();
+        said.dedup();
+        assert_eq!(said.len(), all.len());
+        assert!(!login_can_retry(LoginProblem::Banned));
+        assert!(login_can_retry(LoginProblem::WrongCode));
+        assert!(login_can_retry(LoginProblem::Failed));
+    }
+
+    #[test]
+    fn where_the_code_went_is_said_with_the_number_it_was_asked_for() {
+        use zapspace_model::CodeVia;
+        let sms = code_sent_text(CodeVia::Sms, "+55 11 98888-7777");
+        assert!(sms.contains("SMS") && sms.contains("+55 11 98888-7777"));
+        assert!(code_sent_text(CodeVia::App, "5511988887777").contains("aplicativo do Telegram"));
+        assert!(code_sent_text(CodeVia::Call, "").contains("o seu número"));
+        assert!(code_sent_text(CodeVia::Email, "5511988887777").contains("e-mail"));
+    }
+
+    #[test]
+    fn views_are_shortened_the_way_channels_do() {
+        assert_eq!(views_text(0), "0");
+        assert_eq!(views_text(847), "847");
+        assert_eq!(views_text(1_000), "1 mil");
+        assert_eq!(views_text(1_284), "1,2 mil");
+        assert_eq!(views_text(12_480), "12 mil");
+        assert_eq!(views_text(999_999), "999 mil");
+        assert_eq!(views_text(2_450_000), "2,4 mi");
+    }
+
+    #[test]
+    fn who_is_writing_is_named_only_in_a_group() {
+        assert_eq!(typing_text(&[None], false), "digitando…");
+        assert_eq!(typing_text(&[Some("Bruno Lima")], false), "digitando…");
+        assert_eq!(typing_text(&[Some("Bruno Lima")], true), "Bruno está digitando…");
+        assert_eq!(typing_text(&[None], true), "alguém está digitando…");
+        assert_eq!(typing_text(&[Some("Bruno Lima"), Some("Carla")], true), "Bruno e Carla estão digitando…");
+        assert_eq!(typing_text(&[Some("A"), None, Some("C")], true), "3 pessoas estão digitando…");
+    }
+
+    #[test]
+    fn the_room_left_for_a_text_is_said_only_near_the_end() {
+        assert_eq!(text_room(100, 4096), None);
+        assert_eq!(text_room(3686, 4096), None);
+        assert_eq!(text_room(3687, 4096).as_deref(), Some("3.687 de 4.096"));
+        assert_eq!(text_room(4096, 4096).as_deref(), Some("4.096 de 4.096"));
+        assert_eq!(text_room(1900, 2000).as_deref(), Some("1.900 de 2.000"));
+    }
+
+    #[test]
+    fn a_channel_and_a_program_say_what_they_are() {
+        use zapspace_model::ChatFlags;
+        let mut bot = chat(Some("Pedidos"), "7300@user.tg");
+        assert_eq!(chat_kind(&bot), None);
+        bot.flags = ChatFlags::BOT;
+        assert_eq!(chat_kind(&bot), Some("Bot"));
+        assert_eq!(chat_kind(&chat(Some("Café"), "7200@channel.tg")), Some("Canal"));
+        assert_eq!(chat_kind(&chat(Some("Equipe"), "7100@super.tg")), Some("Grupo"));
+    }
+
     /// 2026-12-02 15:00 UTC, a Wednesday.
     fn now() -> Timestamp {
         Timestamp::from_millis(1_796_223_600_000)
@@ -484,7 +798,8 @@ mod tests {
         Chat {
             jid: Jid::new(jid),
             name: name.map(str::to_owned),
-            is_group: jid.ends_with("@g.us"),
+            is_group: Jid::new(jid).is_group(),
+            flags: zapspace_model::ChatFlags::NONE,
             last_timestamp: now(),
             last_kind: MessageKind::Text,
             last_text: Some("oi".into()),
@@ -604,14 +919,14 @@ mod tests {
     #[test]
     fn every_state_of_an_account_has_a_phrase() {
         use zapspace_model::{BlockReason, LinkState, PairingPrompt};
-        assert_eq!(status_label(&LinkState::Online), "Conectada");
-        assert_eq!(status_label(&LinkState::Stopped), "Pausada");
-        assert_eq!(status_label(&LinkState::Reconnecting { attempt: 2 }), "Reconectando…");
+        assert_eq!(status_label(Channel::WhatsApp, &LinkState::Online), "Conectada");
+        assert_eq!(status_label(Channel::WhatsApp, &LinkState::Stopped), "Pausada");
+        assert_eq!(status_label(Channel::WhatsApp, &LinkState::Reconnecting { attempt: 2 }), "Reconectando…");
         assert_eq!(
-            status_label(&LinkState::Pairing(PairingPrompt::Code("ABCD-1234".into()))),
+            status_label(Channel::WhatsApp, &LinkState::Pairing(PairingPrompt::Code("ABCD-1234".into()))),
             "Aguardando o código no celular"
         );
-        assert_eq!(status_label(&LinkState::Blocked(BlockReason::Other("x".into()))), "Bloqueada");
+        assert_eq!(status_label(Channel::WhatsApp, &LinkState::Blocked(BlockReason::Other("x".into()))), "Bloqueada");
     }
 
     #[test]

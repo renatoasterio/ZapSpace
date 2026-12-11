@@ -19,8 +19,9 @@ use zapspace_core::{AccountHandle, Event, Focus, Problem, StatusReach, Workspace
 use zapspace_editor::Fonts;
 use zapspace_media::Cancel;
 use zapspace_model::{
-    AccountId, AccountProfile, Chat, ChatFilter, DeliveryStatus, Jid, LinkPreview, LinkState, MediaPart, Message,
-    MessageId, Quote, Rgb, StoredMessage, Timestamp, Unread,
+    AccountId, AccountProfile, Button, ButtonAction, Capabilities, Channel, Chat, ChatFilter, ChatFlags, Cursor,
+    DeliveryStatus, Jid, LinkPreview, LinkState, MediaPart, Message, MessageId, Quote, Rgb, StoredMessage, Timestamp,
+    Unread,
 };
 use zapspace_wa::{AccountSettings, SettingChange};
 
@@ -30,6 +31,7 @@ use crate::faces::Faces;
 use crate::format::{self, Clock};
 use crate::open::{MediaKey, Next, Opened, Want};
 use crate::record::Recording;
+use crate::service::{self, Older, Place, Pressing, Service};
 use crate::thread::{Change, Thread};
 
 /// Chats read per account. The archive caps it at 5,000; a list that long is
@@ -173,6 +175,8 @@ pub struct AccountTab {
     pub handle: AccountHandle,
     pub profile: AccountProfile,
     pub link: LinkState,
+    /// When `link` became what it is: a wait the service asks for is counted from here.
+    pub link_since: Instant,
     pub unread: Unread,
     /// How far the first history sync is, while it runs.
     pub history: Option<u8>,
@@ -250,10 +254,19 @@ const MEMBERS_AGAIN: Duration = Duration::from_secs(30);
 const MEMBERS_STALE: Duration = Duration::from_secs(600);
 
 impl AccountTab {
+    /// Takes the state the engine tells, and notes when it changed.
+    fn set_link(&mut self, state: LinkState) {
+        if self.link != state {
+            self.link = state;
+            self.link_since = Instant::now();
+        }
+    }
+
     fn new(handle: AccountHandle) -> Self {
         Self {
             profile: handle.profile(),
             link: handle.link_state(),
+            link_since: Instant::now(),
             unread: handle.unread(),
             handle,
             history: None,
@@ -628,6 +641,12 @@ pub struct Model {
     link_asks: Vec<LinkAsk>,
     /// Work for the background worker that the window has not handed over yet.
     tasks: Vec<Task>,
+    /// What only some services have: who is writing, the history asked from the service,
+    /// the buttons and commands of a program, the sponsored messages of a channel.
+    pub service: Service,
+    /// Messages of the chat on screen that the service gave another id since the view last
+    /// looked: what it holds by the old one follows.
+    pub renamed: Vec<(MessageId, MessageId)>,
 }
 
 impl Model {
@@ -701,12 +720,24 @@ impl Model {
             status_draft: None,
             link_asks: Vec::new(),
             tasks: Vec::new(),
+            service: Service::default(),
+            renamed: Vec::new(),
         };
         model.refresh();
         model
     }
 
     // -- what is on screen -----------------------------------------------------
+
+    /// What the channel of the chat on screen can do; WhatsApp's when no chat is open.
+    pub fn caps_here(&self) -> &'static Capabilities {
+        self.current_chat().map_or(Channel::WhatsApp, |(index, _)| self.tabs[index].profile.channel).caps()
+    }
+
+    /// Whether accounts of more than one channel are side by side: then each says which it is of.
+    pub fn mixed_channels(&self) -> bool {
+        self.tabs.iter().any(|tab| tab.profile.channel != Channel::WhatsApp)
+    }
 
     /// The account the list is limited to, when it is limited to one.
     pub fn scope_tab(&self) -> Option<&AccountTab> {
@@ -924,7 +955,7 @@ impl Model {
             }
             Event::LinkChanged { account, state } => {
                 if let Some(tab) = self.tab_mut(account) {
-                    tab.link = state;
+                    tab.set_link(state);
                 }
             }
             Event::ChatsChanged { account, chats } => {
@@ -968,7 +999,9 @@ impl Model {
                     return;
                 }
                 self.finding = None;
-                let shown = format::pretty_digits(&phone);
+                // What was looked for: a phone number, or a name chosen on the service ("@name").
+                let handle = phone.starts_with('@');
+                let shown = if handle { phone.clone() } else { format::pretty_digits(&phone) };
                 match chat {
                     Ok(Some(jid)) => {
                         if let Some(index) = self.tabs.iter().position(|tab| tab.handle.id() == account) {
@@ -982,7 +1015,22 @@ impl Model {
                             self.open_chat(index, &jid);
                         }
                     }
-                    Ok(None) => self.notice = Some(format!("O número {shown} não está no WhatsApp.")),
+                    Ok(None) if handle => self.notice = Some(format!("Ninguém usa o nome {shown} no Telegram.")),
+                    Ok(None) => {
+                        let telegram = self
+                            .tabs
+                            .iter()
+                            .any(|tab| tab.handle.id() == account && tab.profile.channel == Channel::Telegram);
+                        self.notice = Some(if telegram {
+                            format!("Ninguém foi achado no Telegram pelo número {shown}.")
+                        } else {
+                            format!("O número {shown} não está no WhatsApp.")
+                        });
+                    }
+                    Err(()) if handle => {
+                        self.notice =
+                            Some(format!("Não foi possível procurar {shown}. A conta precisa estar conectada."));
+                    }
                     Err(()) => {
                         self.notice = Some(format!(
                             "Não foi possível procurar o número {shown}. A conta precisa estar conectada."
@@ -1006,6 +1054,14 @@ impl Model {
                 self.stories_stale |= chat.is_status();
                 if self.thread.as_ref().is_some_and(|thread| thread.account == account && thread.chat == chat) {
                     self.thread_stale = true;
+                }
+                // What somebody was writing may be what has just come.
+                let place = (account, chat);
+                if self.service.typing_watched(&place)
+                    && let Some(tab) = self.tabs.iter().find(|tab| tab.handle.id() == account)
+                {
+                    let last = tab.handle.archive().last_incoming(&place.1).ok().flatten();
+                    self.service.messages_changed(&place, last);
                 }
             }
             Event::UnreadChanged { account, unread } => {
@@ -1084,12 +1140,13 @@ impl Model {
                     talk.people = named;
                 }
             }
-            Event::ForwardRefused { .. } => {
-                self.notice = Some(
+            Event::SendRefused { reason, .. } => self.notice = Some(format::refusal_text(reason).to_owned()),
+            Event::ForwardRefused { account } => {
+                let service = self.service_name(account);
+                self.notice = Some(format!(
                     "Não foi possível encaminhar: a conta precisa estar conectada, e a mensagem precisa ser uma que \
-                     ainda dá para enviar (não apagada, e com o anexo ainda guardado pelo WhatsApp)."
-                        .to_owned(),
-                );
+                     ainda dá para enviar (não apagada, e com o anexo ainda guardado pelo {service})."
+                ));
             }
             Event::Settings { account, settings } => {
                 let Some(tab) = self.tab_mut(account) else {
@@ -1111,11 +1168,11 @@ impl Model {
                 self.notice =
                     Some("O WhatsApp não aceitou a mudança; nada mudou. A conta precisa estar conectada.".to_owned());
             }
-            Event::ChatNotDeleted { .. } => {
-                self.notice = Some(
-                    "Não foi possível apagar a conversa no WhatsApp; nada foi apagado. A conta precisa estar conectada."
-                        .to_owned(),
-                );
+            Event::ChatNotDeleted { account, .. } => {
+                let service = self.service_name(account);
+                self.notice = Some(format!(
+                    "Não foi possível apagar a conversa no {service}; nada foi apagado. A conta precisa estar conectada."
+                ));
             }
             Event::GroupNotEnded { .. } => {
                 self.notice = Some(
@@ -1146,6 +1203,13 @@ impl Model {
                      agenda do celular aqui."
                         .to_owned(),
                 );
+            }
+            Event::ChangeRefused { account, .. } if self.service_name(account) != "WhatsApp" => {
+                let service = self.service_name(account);
+                self.notice = Some(format!(
+                    "Não foi possível alterar a mensagem nem reagir a ela: continua como estava. O {service} só \
+                     deixa editar por um tempo, e é preciso estar conectado."
+                ));
             }
             Event::ChangeRefused { .. } => {
                 self.notice = Some(
@@ -1200,6 +1264,69 @@ impl Model {
                     Next::Notice(text) => self.notice = Some(text),
                 }
             }
+            Event::MessageRenamed { account, chat, from, to } => self.message_renamed(account, chat, &from, &to),
+            Event::Typing { account, chat, who, name } => {
+                let Some(tab) = self.tabs.iter().find(|tab| tab.handle.id() == account) else {
+                    return;
+                };
+                // The archive is asked only for the first one heard in a chat: the service
+                // repeats "is writing" every few seconds while it lasts.
+                let (place, now) = ((account, chat), Instant::now());
+                let last = match self.service.typing_now(&place, now) {
+                    true => None,
+                    false => tab.handle.archive().last_incoming(&place.1).ok().flatten(),
+                };
+                self.service.heard_typing(place, who, name, last, now);
+            }
+            Event::OlderLoaded { account, chat, more } => {
+                let place = (account, chat);
+                let on_screen =
+                    self.thread.as_ref().is_some_and(|thread| thread.account == place.0 && thread.chat == place.1);
+                if on_screen && more.is_ok() {
+                    self.read_before_first();
+                }
+                self.service.older_came(&place, more, on_screen);
+            }
+            Event::Joined { account, chat, joined } => {
+                let place = (account, chat);
+                if self.service.joining.as_ref() == Some(&place) {
+                    self.service.joining = None;
+                }
+                if let Some(tab) = self.tab_mut(account) {
+                    tab.chats_stale = true;
+                }
+                if !joined {
+                    self.notice = Some(
+                        "Não foi possível entrar agora. A conta precisa estar conectada; tente de novo.".to_owned(),
+                    );
+                }
+            }
+            Event::ButtonAnswered { account, chat, message, answer } => {
+                let place = (account, chat);
+                let waited = |pressing: &Pressing| pressing.place == place && pressing.message == message;
+                if self.service.pressing.as_ref().is_some_and(waited) {
+                    self.service.pressing = None;
+                }
+                // What a program answers is for whoever is looking at its chat.
+                if self.place().is_none_or(|(_, here)| here != place) {
+                    return;
+                }
+                match answer {
+                    Ok(answer) => {
+                        match answer.text.filter(|text| !text.trim().is_empty()) {
+                            Some(text) if answer.alert => self.service.alert = Some(text),
+                            Some(text) => self.service.say(text, Instant::now()),
+                            None => {}
+                        }
+                        if let Some(url) = answer.url.as_deref().and_then(crate::dress::address) {
+                            self.service.open_asked = Some(url);
+                        }
+                    }
+                    Err(()) => self.service.say("O bot não respondeu. Tente de novo.", Instant::now()),
+                }
+            }
+            Event::BotCommands { account, chat, commands } => self.service.commands_came((account, chat), commands),
+            Event::Sponsored { account, chat, posts } => self.service.sponsored_came((account, chat), posts),
             Event::Notify { account, chat, .. } => {
                 if let Some(tab) = self.tabs.iter().find(|tab| tab.handle.id() == account) {
                     // Read here, not from the list: the list is not kept fresh while the window is hidden.
@@ -1223,6 +1350,7 @@ impl Model {
     /// goes back to every account, and one that came after it is one place closer.
     fn remove_tab(&mut self, index: usize) {
         let removed = self.tabs.remove(index).handle.id();
+        self.service.forget_account(removed);
         self.scope = match self.scope {
             Scope::Account(on_screen) if on_screen == index => Scope::All,
             Scope::Account(on_screen) if on_screen > index => Scope::Account(on_screen - 1),
@@ -1252,7 +1380,7 @@ impl Model {
             match self.tab_mut(handle.id()) {
                 Some(tab) => {
                     tab.profile = handle.profile();
-                    tab.link = handle.link_state();
+                    tab.set_link(handle.link_state());
                     tab.unread = handle.unread();
                     tab.chats_stale = true;
                 }
@@ -1381,7 +1509,19 @@ impl Model {
             Ok(mut page) => {
                 let marks = name_people(&mut page, tab);
                 let quotes = name_quotes(&page, tab, &thread.chat);
-                self.change = self.change.then(thread.merge_newest(page));
+                let first = thread.rows().first().map(|row| row.seq);
+                let change = thread.merge_newest(page);
+                // Where the service gives older history when asked, it lands before what is on
+                // screen: the view is told how much, to stay where the reader is.
+                if tab.profile.channel.caps().history_on_demand
+                    && change != Change::Reset
+                    && let Some(first) = first
+                    && let Some(before) = thread.rows().iter().position(|row| row.seq == first)
+                    && before > 0
+                {
+                    self.service.rows_came_before(before);
+                }
+                self.change = self.change.then(change);
                 thread.mark_mentions(marks);
                 thread.mark_quotes(quotes);
             }
@@ -1492,6 +1632,11 @@ impl Model {
         self.replying = None;
         self.picked = None;
         self.revoke_asked = None;
+        if let Some(place) = &wanted {
+            self.service.chat_opened(place);
+        }
+        self.service.take_older_added();
+        self.renamed.clear();
         self.thread = wanted.map(|(account, chat)| Thread::new(account, chat, self.clock.clone()));
         self.thread_stale = self.thread.is_some();
         self.change = Change::Nothing;
@@ -1563,6 +1708,7 @@ impl Model {
             None => tab.handle.send_text(&jid, text),
         };
         tab.drafts.remove(&jid);
+        self.service.sent();
         true
     }
 
@@ -2711,6 +2857,9 @@ impl Model {
         let Some((tab, chat)) = self.current_chat().map(|(tab, chat)| (tab, chat.clone())) else {
             return;
         };
+        if !self.caps_here().calls {
+            return;
+        }
         if chat.is_group() {
             if self.talk.is_some() {
                 self.notice = Some("Termine a ligação atual antes de começar outra.".to_owned());
@@ -3246,6 +3395,10 @@ fn name_people(page: &mut zapspace_model::MessagePage, tab: &AccountTab) -> Vec<
     let mut known: HashMap<String, Option<String>> = HashMap::new();
     let mut marks = Vec::new();
     for stored in &mut page.messages {
+        // Words the service dressed are kept as they came: its marks count their bytes.
+        if stored.message.extra.as_ref().is_some_and(|extra| !extra.spans.is_empty()) {
+            continue;
+        }
         let Some(text) = stored.message.text.as_deref().filter(|text| text.contains('@')) else {
             continue;
         };
@@ -3261,6 +3414,403 @@ fn name_people(page: &mut zapspace_model::MessagePage, tab: &AccountTab) -> Vec<
     }
     marks
 }
+
+// ---------------------------------------------------------------------------
+// What only some services have
+// ---------------------------------------------------------------------------
+
+/// What the top of a conversation says of the history the service keeps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OlderLine {
+    /// The service is being asked.
+    Asking,
+    /// It could not be asked: the user may try again.
+    Failed,
+    /// There is nothing from before.
+    Start,
+}
+
+/// What stands in the place of the box where messages are written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Instead {
+    /// The account is not in the channel or the group: a button to enter it.
+    Join { channel: bool, joining: bool },
+    /// Only who runs it writes there.
+    ReadOnly { channel: bool },
+    /// A program that hears nothing until it is started: a button that starts it.
+    Start,
+}
+
+impl Model {
+    /// The name of the service an account is of, for what is said when it refuses something.
+    fn service_name(&self, account: AccountId) -> &'static str {
+        let channel = self.tabs.iter().find(|tab| tab.handle.id() == account).map(|tab| tab.profile.channel);
+        format::channel_name(channel.unwrap_or(Channel::WhatsApp))
+    }
+
+    /// The chat on screen: the position of its account, and how the service state knows it.
+    fn place(&self) -> Option<(usize, Place)> {
+        let (index, jid) = self.current_chat()?;
+        Some((index, (self.tabs[index].handle.id(), jid.clone())))
+    }
+
+    /// What the chat on screen is, beyond what its address tells.
+    pub fn flags_here(&self) -> ChatFlags {
+        self.current_row().map_or(ChatFlags::NONE, |row| row.chat.flags)
+    }
+
+    /// "digitando…" for a chat, while somebody writes in it.
+    pub fn typing_in(&self, account: AccountId, chat: &Jid) -> Option<String> {
+        let place = (account, chat.clone());
+        let names = self.service.typists(&place, Instant::now());
+        (!names.is_empty()).then(|| format::typing_text(&names, chat.is_group()))
+    }
+
+    /// When to draw again for what passes by itself: "digitando…" and the passing notice.
+    pub fn service_wakes_in(&self) -> Option<Duration> {
+        let now = Instant::now();
+        let toast = self.service.toast(now).map(|(_, left)| left);
+        [self.service.typing_ends_in(now), toast].into_iter().flatten().min()
+    }
+
+    /// The user wrote in the box of the chat on screen: the service is told, now and then,
+    /// where it wants to be. An account that is not connected tells nothing.
+    pub fn wrote(&mut self) {
+        let Some((index, place)) = self.place() else {
+            return;
+        };
+        let tab = &self.tabs[index];
+        if tab.profile.channel.caps().typing && tab.link.is_online() && self.service.wrote(&place, Instant::now()) {
+            tab.handle.typing(&place.1);
+        }
+    }
+
+    /// What the chat on screen needs from the service once it is on screen: the sponsored
+    /// messages of a channel, each time it is opened, and the commands of a program, once.
+    pub fn tend_service(&mut self) {
+        let Some((index, place)) = self.place() else {
+            self.service.leave_sponsored();
+            return;
+        };
+        let flags = self.flags_here();
+        let tab = &self.tabs[index];
+        let (caps, online) = (tab.profile.channel.caps(), tab.link.is_online());
+        if caps.channels && place.1.is_channel() {
+            if online && self.service.wants_sponsored(&place) {
+                tab.handle.ask_sponsored(&place.1);
+            }
+        } else {
+            self.service.leave_sponsored();
+        }
+        if caps.bots && online && flags.has(ChatFlags::BOT) && self.service.wants_commands(&place) {
+            tab.handle.ask_bot_commands(&place.1);
+        }
+    }
+
+    /// The top of the chat on screen was reached with nothing older kept here: the service is
+    /// asked for what it has from before, a page at a time. `again` is the user asking
+    /// after a page that could not be brought.
+    pub fn want_older(&mut self, again: bool) {
+        let Some(thread) = &self.thread else {
+            return;
+        };
+        if thread.older().is_some() {
+            return;
+        }
+        let place = (thread.account, thread.chat.clone());
+        let Some(tab) = self.tabs.iter().find(|tab| tab.handle.id() == place.0) else {
+            return;
+        };
+        if !tab.profile.channel.caps().history_on_demand || !tab.link.is_online() {
+            return;
+        }
+        if self.service.wants_older(&place, again) {
+            tab.handle.load_older(&place.1);
+        }
+    }
+
+    /// What the top of the chat on screen says of the history the service keeps; nothing
+    /// where the service is not asked for it, or while there is still more kept here.
+    pub fn older_line(&self) -> Option<OlderLine> {
+        let thread = self.thread.as_ref()?;
+        let tab = self.tabs.iter().find(|tab| tab.handle.id() == thread.account)?;
+        if !tab.profile.channel.caps().history_on_demand || thread.older().is_some() {
+            return None;
+        }
+        match self.service.older(&(thread.account, thread.chat.clone())) {
+            Older::Unknown => None,
+            Older::Asking => Some(OlderLine::Asking),
+            Older::Failed => Some(OlderLine::Failed),
+            Older::Start => Some(OlderLine::Start),
+        }
+    }
+
+    /// Whether the chat on screen keeps room at its top for what is said of older history.
+    pub fn older_on_demand(&self) -> bool {
+        self.thread.as_ref().is_some_and(|thread| {
+            self.tabs
+                .iter()
+                .find(|tab| tab.handle.id() == thread.account)
+                .is_some_and(|tab| tab.profile.channel.caps().history_on_demand)
+        })
+    }
+
+    /// Reads what the archive now has from before the first row on screen, and puts it there.
+    fn read_before_first(&mut self) {
+        let Some(thread) = self.thread.as_mut() else {
+            return;
+        };
+        // While there is more kept here than is loaded, scrolling brings it.
+        if thread.older().is_some() {
+            return;
+        }
+        let Some(first) = thread.rows().first() else {
+            // Nothing was on screen: what came is read as the chat's newest page. Only what
+            // is really kept now counts as gained, or an answer that brought nothing and
+            // promised more would be asked for again without end.
+            self.thread_stale = true;
+            let came = self.tabs.iter().find(|tab| tab.handle.id() == thread.account).is_some_and(|tab| {
+                tab.handle.archive().page(&thread.chat, None, 1).is_ok_and(|page| !page.messages.is_empty())
+            });
+            if came {
+                self.service.rows_came_before(1);
+                self.service.take_older_added();
+            }
+            return;
+        };
+        let cursor = Cursor { timestamp: first.message.timestamp, seq: first.seq };
+        let Some(tab) = self.tabs.iter().find(|tab| tab.handle.id() == thread.account) else {
+            return;
+        };
+        if let Ok(mut page) = tab.handle.archive().page(&thread.chat, Some(cursor), OLDER_PAGE) {
+            let marks = name_people(&mut page, tab);
+            let quotes = name_quotes(&page, tab, &thread.chat);
+            let added = thread.prepend_older(page);
+            thread.mark_mentions(marks);
+            thread.mark_quotes(quotes);
+            self.service.rows_came_before(added);
+        }
+    }
+
+    /// The service gave a message sent from here an id of its own: whatever holds it by
+    /// the old one (an answer being written, what was picked, a question on screen) follows.
+    fn message_renamed(&mut self, account: AccountId, chat: Jid, from: &MessageId, to: &MessageId) {
+        let swap = |id: &mut MessageId| {
+            if id == from {
+                *id = to.clone();
+            }
+        };
+        if self.thread.as_ref().is_some_and(|thread| thread.account == account && thread.chat == chat) {
+            if let Some(replying) = &mut self.replying {
+                swap(&mut replying.quote.id);
+            }
+            for ids in [&mut self.picked, &mut self.revoke_asked].into_iter().flatten() {
+                ids.iter_mut().for_each(swap);
+            }
+            if let Some(thread) = &mut self.thread {
+                for row in thread.rows_mut() {
+                    swap(&mut row.message.id);
+                    if let Some(quote) = &mut row.message.quote {
+                        swap(&mut quote.id);
+                    }
+                }
+            }
+            self.renamed.push((from.clone(), to.clone()));
+            self.thread_stale = true;
+        }
+        if let Some(editing) = &mut self.editing
+            && editing.account == account
+            && editing.chat == chat
+        {
+            swap(&mut editing.id);
+        }
+        if let Some(percent) = self.sending.remove(&(account, from.clone())) {
+            self.sending.insert((account, to.clone()), percent);
+        }
+        if let Some(file) = self.sticker_files.remove(&(account, from.clone())) {
+            self.sticker_files.insert((account, to.clone()), file);
+        }
+        if self.previewing.remove(&(account, from.clone())) {
+            self.previewing.insert((account, to.clone()));
+        }
+        self.service.renamed(&(account, chat), from, to);
+    }
+
+    /// Sends words to the chat on screen as they are, leaving what is being typed alone:
+    /// a ready answer, a command, the start of a program. Says whether they went.
+    pub fn say(&mut self, words: &str) -> bool {
+        let Some((index, place)) = self.place() else {
+            return false;
+        };
+        let words = words.trim();
+        if words.is_empty() || self.instead().is_some_and(|instead| instead != Instead::Start) {
+            return false;
+        }
+        self.tabs[index].handle.send_text(&place.1, words);
+        self.service.sent();
+        true
+    }
+
+    /// What stands in the place of the box in the chat on screen, where the account cannot
+    /// simply write: a channel, a group it is not in, a program that was not started.
+    pub fn instead(&self) -> Option<Instead> {
+        let (index, place) = self.place()?;
+        let caps = self.tabs[index].profile.channel.caps();
+        if !(caps.channels || caps.bots) {
+            return None;
+        }
+        let flags = self.flags_here();
+        let channel = place.1.is_channel();
+        if flags.has(ChatFlags::NOT_JOINED) {
+            let joining = self.service.joining.as_ref() == Some(&place);
+            return Some(Instead::Join { channel, joining });
+        }
+        if flags.has(ChatFlags::READ_ONLY) {
+            return Some(Instead::ReadOnly { channel });
+        }
+        // A program hears nothing until it is started; one with which nothing was ever
+        // said is started the same way. Once the account wrote to it, it was started,
+        // whenever the service comes to say so.
+        if !flags.has(ChatFlags::BOT) {
+            return None;
+        }
+        let silent = self.thread.as_ref().is_some_and(|thread| thread.is_empty()) && !self.thread_stale;
+        // The rows are looked through only for a program not yet started: this runs every frame.
+        let wrote = || self.thread.as_ref().is_some_and(|thread| thread.rows().iter().any(|row| row.message.from_me));
+        let unstarted = flags.has(ChatFlags::NOT_STARTED) && !wrote();
+        (unstarted || silent).then_some(Instead::Start)
+    }
+
+    /// Enters the channel or the group on screen.
+    pub fn join_here(&mut self) {
+        let Some((index, place)) = self.place() else {
+            return;
+        };
+        // One the service has not answered yet is not asked for twice; another chat is not held by it.
+        if self.service.joining.as_ref() == Some(&place) {
+            return;
+        }
+        let tab = &self.tabs[index];
+        if !tab.link.is_online() {
+            self.notice = Some(format!("\"{}\" não está conectada agora.", tab.profile.label));
+            return;
+        }
+        tab.handle.join(&place.1);
+        self.service.joining = Some(place);
+    }
+
+    /// Presses a button under a message of the chat on screen: the one at `column` of `row`.
+    /// Says whether words were sent (the reader is taken to them).
+    pub fn press_button(&mut self, id: &MessageId, row: usize, column: usize) -> bool {
+        let Some((index, place)) = self.place() else {
+            return false;
+        };
+        let button = self.thread.as_ref().and_then(|thread| {
+            let message = &thread.rows().iter().find(|row| row.message.id == *id)?.message;
+            message.extra.as_ref()?.buttons.get(row)?.get(column).cloned()
+        });
+        let Some(button) = button else {
+            return false;
+        };
+        match button.action {
+            ButtonAction::Callback(data) => {
+                let tab = &self.tabs[index];
+                // While the bot has not answered a button of this chat, another is not pressed,
+                // and it is said why. A press left without answer in another chat holds nothing.
+                if self.service.pressing.as_ref().is_some_and(|pressing| pressing.place == place) {
+                    self.service.say("Aguarde a resposta do bot.", Instant::now());
+                    return false;
+                }
+                if !tab.link.is_online() {
+                    self.service.say(format!("\"{}\" não está conectada agora.", tab.profile.label), Instant::now());
+                    return false;
+                }
+                tab.handle.press_button(&place.1, id, data.clone());
+                self.service.pressing = Some(Pressing { place, message: id.clone(), data });
+                false
+            }
+            ButtonAction::Url(url) => {
+                match crate::dress::address(&url) {
+                    Some(url) => self.service.open_asked = Some(url),
+                    None => self.service.say(ONLY_IN_TELEGRAM, Instant::now()),
+                }
+                false
+            }
+            ButtonAction::Say => self.say(&button.text),
+            ButtonAction::Unsupported => false,
+        }
+    }
+
+    /// The keyboard of ready answers on show over the box of the chat on screen.
+    pub fn keyboard_here(&self) -> Option<(MessageId, Vec<Vec<Button>>)> {
+        let (index, place) = self.place()?;
+        if !self.tabs[index].profile.channel.caps().bots || self.instead().is_some() {
+            return None;
+        }
+        let thread = self.thread.as_ref()?;
+        let (id, rows) = self.service.keyboard(&place, thread.rows().iter().rev().map(|row| &row.message))?;
+        Some((id.clone(), rows.to_vec()))
+    }
+
+    /// Sends a ready answer of the keyboard that the message `id` put on show.
+    pub fn press_key(&mut self, id: &MessageId, words: &str) -> bool {
+        let Some((_, place)) = self.place() else {
+            return false;
+        };
+        let sent = self.say(words);
+        if sent {
+            self.service.keyboard_used(place, id.clone());
+        }
+        sent
+    }
+
+    /// The commands of the program on screen that what is typed can still become.
+    pub fn commands_here(&self, draft: &str) -> Vec<zapspace_wa::BotCommand> {
+        let Some((_, place)) = self.place() else {
+            return Vec::new();
+        };
+        match self.service.commands(&place) {
+            service::Commands::Known(commands) => service::commands_for(draft, commands).into_iter().cloned().collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The sponsored messages shown at the end of the channel on screen.
+    pub fn sponsored_here(&self) -> &[zapspace_wa::Sponsored] {
+        match self.thread.as_ref() {
+            Some(thread) => self.service.sponsored(&(thread.account, thread.chat.clone())),
+            None => &[],
+        }
+    }
+
+    /// A sponsored message of the channel on screen is in view: the service is told, once.
+    pub fn sponsored_seen(&mut self, token: &[u8]) {
+        if let Some((index, place)) = self.place()
+            && self.service.sponsored_shown(token)
+        {
+            self.tabs[index].handle.sponsored_seen(&place.1, token.to_vec());
+        }
+    }
+
+    /// A sponsored message of the channel on screen was clicked: the service is told.
+    pub fn sponsored_clicked(&mut self, token: &[u8]) {
+        if let Some((index, place)) = self.place() {
+            self.tabs[index].handle.sponsored_clicked(&place.1, token.to_vec());
+        }
+    }
+
+    /// Looks for who goes by a name on the service ("@name"), from the account of the chat on screen.
+    pub fn find_mentioned(&mut self, name: &str) {
+        if let Some((index, _)) = self.place()
+            && self.tabs[index].profile.channel.caps().start_by_handle
+        {
+            self.start_chat(index, name);
+        }
+    }
+}
+
+/// What is said of a button that does something this app does not do.
+pub const ONLY_IN_TELEGRAM: &str = "Disponível só no aplicativo do Telegram";
 
 /// What stands for the page of an address where nothing is asked of the network.
 fn pretend_page(shown: &str) -> LinkPreview {
@@ -4445,5 +4995,319 @@ mod tests {
         let mut fixture = Fixture::new();
         fixture.model.apply(Msg::Notice("algo deu errado".into()));
         assert_eq!(fixture.model.notice.as_deref(), Some("algo deu errado"));
+    }
+
+    // -- what only some services have ---------------------------------------
+
+    const TG_FRIEND: i64 = 7001;
+    const TG_BOT: i64 = 7300;
+    const TG_CHANNEL: i64 = 7200;
+
+    /// A workspace with one account of the kind that is entered step by step, online, with
+    /// a friend, a program and a channel the account only looks at.
+    struct Telegram {
+        runtime: Runtime,
+        server: Arc<MockServer>,
+        events: broadcast::Receiver<Event>,
+        model: Model,
+        _workspace: Workspace,
+        _dir: tempfile::TempDir,
+    }
+
+    fn said(chat: &Jid, number: u64, minutes_ago: u64, text: &str) -> Message {
+        let mut message = zapspace_wa::mock::fake_incoming(chat, "", Duration::from_secs(minutes_ago * 60));
+        message.id = MessageId::new(number.to_string());
+        message.text = Some(text.to_owned());
+        message.sender_name = None;
+        message
+    }
+
+    impl Telegram {
+        fn new() -> Self {
+            use zapspace_core::Backends;
+            use zapspace_model::{ChatMeta, Extra, Keyboard, Secret};
+            use zapspace_wa::mock::MockLogin;
+
+            let runtime = Runtime::new().unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let whatsapp = MockBackend::new();
+            let telegram = MockBackend::stepwise(MockLogin::default());
+            let (friend, bot, channel) = (Jid::tg_user(TG_FRIEND), Jid::tg_user(TG_BOT), Jid::tg_channel(TG_CHANNEL));
+            let (workspace, server, events) = runtime.block_on(async {
+                let backends = Backends::new(Arc::new(whatsapp)).with_telegram(Arc::new(telegram.clone()));
+                let workspace = Workspace::open(WorkspaceConfig::new(dir.path()), backends, &StaticKeys::ephemeral())
+                    .await
+                    .unwrap();
+                let events = workspace.subscribe();
+                let app = Secret::new("123456:0123456789abcdef0123456789abcdef");
+                let handle =
+                    workspace.add_telegram_account("Telegram", Rgb(0x3d, 0x8b, 0xfd), Some(app)).await.unwrap();
+                let server = telegram.server(handle.id());
+                server.set_profile("5511940000004", "Eu");
+                server.set_address(&Jid::tg_user(7000));
+
+                let mut history: Vec<Message> =
+                    (0..5).map(|index| said(&friend, 500 + index, 50 - index, "do amigo")).collect();
+                let button = |text: &str, action| Button { text: text.to_owned(), action };
+                let mut asks = said(&bot, 600, 20, "Como posso ajudar?");
+                asks.extra = Some(Extra {
+                    buttons: vec![
+                        vec![button("Pedidos", ButtonAction::Callback(b"orders".to_vec()))],
+                        vec![button("Site", ButtonAction::Url("example.com/loja".to_owned()))],
+                    ],
+                    keyboard: Some(Keyboard::Show { rows: vec![vec![button("Sim", ButtonAction::Say)]], once: true }),
+                    ..Extra::default()
+                });
+                history.push(asks);
+                history.push(said(&channel, 700, 30, "um post"));
+                server.queue_history(history);
+
+                let mut state = handle.watch_link_state();
+                let scanned = state.wait_for(|state| matches!(state, LinkState::Pairing(_)));
+                timeout(Duration::from_secs(10), scanned).await.unwrap().unwrap();
+                server.scan();
+                timeout(Duration::from_secs(10), state.wait_for(LinkState::is_online)).await.unwrap().unwrap();
+                let filled = async {
+                    while handle.archive().stats().map_or(0, |stats| stats.messages) < 7 {
+                        sleep(Duration::from_millis(20)).await;
+                    }
+                };
+                timeout(Duration::from_secs(10), filled).await.unwrap();
+                let meta = |jid: &Jid, name: &str, flags: ChatFlags| ChatMeta {
+                    name: Some(name.to_owned()),
+                    flags: Some(flags),
+                    ..ChatMeta::new(jid.clone())
+                };
+                server.update_chats(vec![
+                    meta(&friend, "Marina", ChatFlags::NONE),
+                    meta(&bot, "Padaria", ChatFlags::BOT),
+                    meta(&channel, "Trilhas", ChatFlags::READ_ONLY.with(ChatFlags::NOT_JOINED)),
+                ]);
+                (workspace, server, events)
+            });
+            let model = Model::new(workspace.clone(), Clock::utc());
+            let mut fixture = Self { runtime, server, events, model, _workspace: workspace, _dir: dir };
+            fixture.settle();
+            fixture
+        }
+
+        fn settle(&mut self) {
+            self.runtime.block_on(async { sleep(Duration::from_millis(250)).await });
+            while let Ok(event) = self.events.try_recv() {
+                self.model.apply(Msg::Event(event));
+            }
+            self.model.refresh();
+        }
+
+        fn open(&mut self, chat: &Jid) {
+            self.model.open_chat(0, chat);
+            self.model.refresh();
+            self.model.tend_service();
+            self.settle();
+        }
+
+        fn rows(&self) -> usize {
+            self.model.thread.as_ref().map_or(0, |thread| thread.rows().len())
+        }
+    }
+
+    #[test]
+    fn older_history_is_asked_from_the_service_a_page_at_a_time_until_its_start() {
+        let mut fixture = Telegram::new();
+        let friend = Jid::tg_user(TG_FRIEND);
+        // Forty messages from before what was handed over: the service gives thirty at a time.
+        let older = (0..40).map(|index| said(&friend, 100 + index, 5000 - index, "de antes")).collect();
+        fixture.server.set_older(&friend, older);
+        fixture.open(&friend);
+        assert_eq!(fixture.rows(), 5);
+        assert_eq!(fixture.model.older_line(), None, "nothing is said until the top is reached");
+        assert!(fixture.model.older_on_demand());
+
+        fixture.model.want_older(false);
+        assert_eq!(fixture.model.older_line(), Some(OlderLine::Asking));
+        // Reaching the top again while the page is on its way asks nothing more.
+        fixture.model.want_older(false);
+        fixture.settle();
+        assert_eq!(fixture.rows(), 35);
+        assert_eq!(fixture.model.service.take_older_added(), 30, "the view moves by what landed before it");
+        assert_eq!(fixture.model.older_line(), None);
+
+        fixture.model.want_older(false);
+        fixture.settle();
+        assert_eq!(fixture.rows(), 45);
+        assert_eq!(fixture.model.older_line(), Some(OlderLine::Start));
+        fixture.model.want_older(false);
+        fixture.settle();
+        assert_eq!(fixture.server.history_asks().len(), 2, "the start is not asked about again");
+        // The rows are in order of time, the oldest first.
+        let thread = fixture.model.thread.as_ref().unwrap();
+        assert!(thread.rows().windows(2).all(|pair| pair[0].key() < pair[1].key()));
+    }
+
+    #[test]
+    fn somebody_writing_is_said_until_their_message_comes_and_the_user_writing_is_told() {
+        let mut fixture = Telegram::new();
+        let friend = Jid::tg_user(TG_FRIEND);
+        let account = fixture.model.tabs[0].handle.id();
+        fixture.open(&friend);
+        assert_eq!(fixture.model.typing_in(account, &friend), None);
+        fixture.server.typing(&friend, None, None);
+        fixture.settle();
+        assert_eq!(fixture.model.typing_in(account, &friend).as_deref(), Some("digitando…"));
+        assert!(fixture.model.service_wakes_in().is_some());
+        // What she was writing arrives: nobody is writing any more.
+        fixture.server.deliver(vec![said(&friend, 900, 0, "pronto")]);
+        fixture.settle();
+        assert_eq!(fixture.model.typing_in(account, &friend), None);
+
+        // The user writes: the service is told once, not at every letter.
+        fixture.model.wrote();
+        fixture.model.wrote();
+        fixture.settle();
+        assert_eq!(fixture.server.typing_log(), [friend]);
+    }
+
+    #[test]
+    fn the_buttons_the_keyboard_and_the_commands_of_a_program_work() {
+        use zapspace_wa::{BotCommand, ButtonAnswer};
+        let mut fixture = Telegram::new();
+        let bot = Jid::tg_user(TG_BOT);
+        let command = |name: &str| BotCommand { command: name.to_owned(), description: String::new() };
+        fixture.server.set_bot_commands(&bot, vec![command("start"), command("pedidos"), command("pagar")]);
+        fixture
+            .server
+            .answer_buttons(ButtonAnswer { text: Some("Nada a caminho.".to_owned()), ..ButtonAnswer::default() }, None);
+        fixture.open(&bot);
+        assert_eq!(fixture.model.instead(), None, "a program that was started is written to as anybody");
+
+        // Its commands were asked for on opening.
+        let names =
+            |model: &Model, typed: &str| model.commands_here(typed).into_iter().map(|c| c.command).collect::<Vec<_>>();
+        assert_eq!(names(&fixture.model, "/"), ["start", "pedidos", "pagar"]);
+        assert_eq!(names(&fixture.model, "/p"), ["pedidos", "pagar"]);
+        assert!(names(&fixture.model, "oi").is_empty());
+
+        // A button that asks the program: it waits, then the answer passes by.
+        let id = MessageId::new("600");
+        assert!(!fixture.model.press_button(&id, 0, 0));
+        assert!(fixture.model.service.pressing.is_some());
+        // Pressed again before the answer: nothing more is asked, and it is said why.
+        assert!(!fixture.model.press_button(&id, 0, 0));
+        assert_eq!(
+            fixture.model.service.toast(Instant::now()).map(|(text, _)| text),
+            Some("Aguarde a resposta do bot.")
+        );
+        fixture.settle();
+        assert!(fixture.model.service.pressing.is_none());
+        assert_eq!(fixture.model.service.toast(Instant::now()).map(|(text, _)| text), Some("Nada a caminho."));
+        assert_eq!(fixture.server.pressed(), [(bot.clone(), id.clone(), b"orders".to_vec())]);
+
+        // A button with an address asks before it opens, with the address made whole.
+        assert!(!fixture.model.press_button(&id, 1, 0));
+        assert_eq!(fixture.model.service.open_asked.as_deref(), Some("https://example.com/loja"));
+
+        // The keyboard of ready answers: one answer, and it goes away.
+        let (from, rows) = fixture.model.keyboard_here().expect("the keyboard the program put on show");
+        assert_eq!((from.as_str(), rows[0][0].text.as_str()), ("600", "Sim"));
+        assert!(fixture.model.press_key(&from, "Sim"));
+        assert_eq!(fixture.model.keyboard_here(), None);
+        fixture.settle();
+        assert_eq!(fixture.server.sent().last().map(|sent| sent.text.as_str()), Some("Sim"));
+    }
+
+    #[test]
+    fn a_channel_is_entered_before_it_is_read_as_one_of_the_account() {
+        use zapspace_wa::Sponsored;
+        let mut fixture = Telegram::new();
+        let channel = Jid::tg_channel(TG_CHANNEL);
+        let post = Sponsored {
+            token: b"t1".to_vec(),
+            title: "Loja".to_owned(),
+            text: "Oferta".to_owned(),
+            spans: Vec::new(),
+            url: "https://example.com".to_owned(),
+            button: "Ver".to_owned(),
+            recommended: false,
+            sponsor: None,
+        };
+        fixture.server.set_sponsored(&channel, vec![post]);
+        fixture.open(&channel);
+        assert_eq!(fixture.model.instead(), Some(Instead::Join { channel: true, joining: false }));
+        assert!(!fixture.model.say("oi"), "nothing is written where the account is not");
+        // Its sponsored message was asked for on opening, and is reported seen once.
+        assert_eq!(fixture.model.sponsored_here().len(), 1);
+        fixture.model.sponsored_seen(b"t1");
+        fixture.model.sponsored_seen(b"t1");
+        fixture.model.sponsored_clicked(b"t1");
+
+        fixture.model.join_here();
+        assert_eq!(fixture.model.instead(), Some(Instead::Join { channel: true, joining: true }));
+        // The answer and the chat it changes come one after the other: on a busy machine
+        // one pause may see only the first.
+        for _ in 0..20 {
+            fixture.settle();
+            if fixture.model.instead() == Some(Instead::ReadOnly { channel: true }) {
+                break;
+            }
+        }
+        assert_eq!(fixture.model.instead(), Some(Instead::ReadOnly { channel: true }));
+        assert_eq!(fixture.server.joined(), [channel]);
+        assert_eq!(fixture.server.sponsored_log(), (vec![b"t1".to_vec()], vec![b"t1".to_vec()]));
+    }
+
+    #[test]
+    fn a_message_given_another_id_is_still_the_one_being_answered_and_picked() {
+        let mut fixture = Telegram::new();
+        let friend = Jid::tg_user(TG_FRIEND);
+        let account = fixture.model.tabs[0].handle.id();
+        fixture.open(&friend);
+        let old = MessageId::new("504");
+        fixture.model.begin_reply(&old);
+        fixture.model.toggle_pick(&old);
+        fixture.model.revoke_asked = Some(vec![old.clone()]);
+        assert!(fixture.model.replying.is_some());
+
+        let new = MessageId::new("9001");
+        let renamed = Event::MessageRenamed { account, chat: friend.clone(), from: old.clone(), to: new.clone() };
+        fixture.model.apply(Msg::Event(renamed));
+        assert_eq!(fixture.model.replying.as_ref().map(|replying| &replying.quote.id), Some(&new));
+        assert_eq!(fixture.model.picked.as_deref(), Some([new.clone()].as_slice()));
+        assert_eq!(fixture.model.revoke_asked.as_deref(), Some([new.clone()].as_slice()));
+        assert_eq!(fixture.model.renamed, [(old.clone(), new.clone())], "the view is told, for what it holds");
+        let thread = fixture.model.thread.as_ref().unwrap();
+        assert!(thread.rows().iter().any(|row| row.message.id == new));
+        assert!(!thread.rows().iter().any(|row| row.message.id == old));
+
+        // Of another chat, nothing here changes.
+        let other = Event::MessageRenamed { account, chat: Jid::tg_user(TG_BOT), from: new.clone(), to: old };
+        fixture.model.apply(Msg::Event(other));
+        assert_eq!(fixture.model.replying.as_ref().map(|replying| &replying.quote.id), Some(&new));
+    }
+
+    #[test]
+    fn a_program_is_started_once_and_then_written_to() {
+        use zapspace_model::ChatMeta;
+        let mut fixture = Telegram::new();
+        let weather = Jid::tg_user(7301);
+        let flags = ChatFlags::BOT.with(ChatFlags::NOT_STARTED);
+        let meta = ChatMeta { name: Some("Clima".to_owned()), flags: Some(flags), ..ChatMeta::new(weather.clone()) };
+        fixture.server.set_handle("climaagora", meta);
+        fixture.model.start_chat(0, "@climaagora");
+        fixture.settle();
+        fixture.settle();
+        assert_eq!(fixture.model.place().map(|(_, place)| place.1), Some(weather));
+        assert_eq!(fixture.model.instead(), Some(Instead::Start));
+        assert!(fixture.model.say("/start"));
+        fixture.settle();
+        assert_eq!(fixture.server.sent().last().map(|sent| sent.text.as_str()), Some("/start"));
+        assert_eq!(fixture.model.instead(), None, "the box is back once the program was started");
+    }
+
+    #[test]
+    fn a_name_that_nobody_uses_is_said_in_the_words_of_the_service() {
+        let mut fixture = Telegram::new();
+        fixture.model.start_chat(0, "@ninguemaqui");
+        fixture.settle();
+        assert_eq!(fixture.model.notice.as_deref(), Some("Ninguém usa o nome @ninguemaqui no Telegram."));
     }
 }

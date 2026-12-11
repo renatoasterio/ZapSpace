@@ -9,13 +9,14 @@ use std::time::{Duration, SystemTime};
 use tokio::sync::broadcast;
 use tokio::time::{sleep, timeout};
 use zapspace_core::{
-    AccountHandle, BackoffConfig, CoreError, Event, Focus, StaticKeys, Timing, Workspace, WorkspaceConfig,
+    AccountHandle, Backends, BackoffConfig, CoreError, Event, Focus, StaticKeys, Timing, Workspace, WorkspaceConfig,
 };
 use zapspace_model::{
-    AccountId, Change, ChatMeta, ContactInfo, DeliveryStatus, FetchError, Jid, LinkState, MediaInfo, MediaPart,
-    Message, MessageChange, MessageId, MessageKind, OutgoingMedia, PairingPrompt, Rgb, SecretKey, Timestamp, Unread,
+    AccountId, Change, Channel, ChatFlags, ChatMeta, ContactInfo, DeliveryStatus, FetchError, Jid, LinkState, LoginAsk,
+    LoginInput, LoginProblem, LoginStep, MediaInfo, MediaPart, Message, MessageChange, MessageId, MessageKind,
+    OutgoingMedia, PairingPrompt, Rgb, Secret, SecretKey, Timestamp, Unread,
 };
-use zapspace_wa::mock::{MockBackend, MockServer, fake_history, fake_incoming};
+use zapspace_wa::mock::{MockBackend, MockLogin, MockServer, fake_history, fake_incoming};
 
 const ALICE: &str = "5511911112222@s.whatsapp.net";
 const BOB: &str = "5511933334444@s.whatsapp.net";
@@ -163,6 +164,7 @@ fn old_attachment(id: &str, age: Duration) -> Message {
         media: Some(MediaInfo { mime: "image/jpeg".into(), ..MediaInfo::default() }),
         raw: None,
         quote: None,
+        extra: None,
     }
 }
 
@@ -1966,4 +1968,504 @@ fn folder_handle(path: &Path) -> File {
     #[cfg(not(windows))]
     options.read(true);
     options.open(path).unwrap()
+}
+
+// ---------------------------------------------------------------------------
+// Another channel
+// ---------------------------------------------------------------------------
+
+const CLIENT: &str = "24681012141618@user.tg";
+
+/// Adds an account of another channel and waits until it is online. The mock plays every
+/// channel, and asks to be "scanned" whatever the channel is.
+async fn add_other(h: &mut Harness, label: &str) -> (AccountHandle, Arc<MockServer>) {
+    let typed = Some(Secret::new("first-values"));
+    let account = h.workspace.add_telegram_account(label, GREEN, typed).await.unwrap();
+    let server = h.backend.server(account.id());
+    until_state(&mut h.events, account.id(), |s| matches!(s, LinkState::Pairing(_))).await;
+    server.scan();
+    until_state(&mut h.events, account.id(), LinkState::is_online).await;
+    (account, server)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_the_user_typed_to_link_an_account_reaches_the_backend_once() {
+    let mut h = harness().await;
+    let (account, server) = add_other(&mut h, "Pessoal").await;
+    assert_eq!(account.channel(), Channel::Telegram);
+    assert_eq!(account.profile().channel, Channel::Telegram);
+    assert_eq!(server.credentials(), [Secret::new("first-values")]);
+
+    // A session that starts again by itself has nothing to hand over: the backend kept it.
+    server.kill();
+    until_state(&mut h.events, account.id(), |s| matches!(s, LinkState::Reconnecting { .. })).await;
+    until_state(&mut h.events, account.id(), LinkState::is_online).await;
+    assert_eq!(server.starts(), 2);
+    assert_eq!(server.credentials().len(), 1);
+
+    // Linking again, with a new one, hands that one over.
+    account.stop();
+    until_state(&mut h.events, account.id(), |s| matches!(s, LinkState::Stopped)).await;
+    account.start_with(Secret::new("other-values"));
+    until_state(&mut h.events, account.id(), LinkState::is_online).await;
+    assert_eq!(server.credentials(), [Secret::new("first-values"), Secret::new("other-values")]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_account_of_another_channel_has_nothing_of_whatsapp_in_it() {
+    let mut h = harness_with(Timing { address_book_after: Duration::from_millis(20), ..fast() }).await;
+    let (account, server) = add_other(&mut h, "Pessoal").await;
+    let client = Jid::new(CLIENT);
+
+    server.deliver(vec![fake_incoming(&client, "Cliente", Duration::ZERO)]);
+    eventually("the message to be stored", || account.unread().messages == 1).await;
+    let id = account.send_text(&client, "bom dia");
+    eventually("the answer to go out", || status_of(&account, &client, &id) == Some(DeliveryStatus::Sent)).await;
+
+    // The phone's address book and the numbers behind hidden addresses are WhatsApp's.
+    sleep(Duration::from_millis(120)).await;
+    assert_eq!(server.address_book_asks(), 0);
+
+    let chats = account.archive().chats(zapspace_model::ChatFilter::default(), 10).unwrap();
+    assert_eq!(chats.len(), 1);
+    assert_eq!(chats[0].jid, client);
+    let sent = account.archive().message(&client, &id).unwrap().unwrap().message;
+    assert_eq!(sent.sender, client, "with no number of its own, the account writes under the chat");
+    assert_eq!(account.profile().phone, None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_build_without_a_channel_refuses_its_accounts_and_leaves_their_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = MockBackend::new();
+    let (other, number) = {
+        let mut h = Harness {
+            workspace: open_in(dir.path(), &backend, fast()).await,
+            events: broadcast::channel(1).1,
+            backend: backend.clone(),
+            dir: tempfile::tempdir().unwrap(),
+        };
+        h.events = h.workspace.subscribe();
+        let (other, _) = add_other(&mut h, "Pessoal").await;
+        let (number, _) = add_online(&mut h, "Empresa").await;
+        h.workspace.shutdown().await;
+        (other.id(), number.id())
+    };
+    let folder = dir.path().join("accounts").join(other.to_string());
+    assert!(folder.join("archive.db").exists());
+
+    let only_whatsapp = Backends::new(Arc::new(backend.clone()));
+    let workspace = Workspace::open(WorkspaceConfig::new(dir.path()), only_whatsapp, &keys()).await.unwrap();
+    let opened: Vec<AccountId> = workspace.accounts().iter().map(AccountHandle::id).collect();
+    assert_eq!(opened, [number]);
+    let failed = workspace.failed();
+    assert_eq!(failed.len(), 1);
+    assert_eq!((failed[0].record.id, failed[0].record.channel), (other, Channel::Telegram));
+    assert!(folder.join("archive.db").exists(), "what it cannot open it does not touch");
+    assert!(matches!(
+        workspace.add_telegram_account("Outra", GREEN, Some(Secret::new("t"))).await,
+        Err(CoreError::NoSuchChannel)
+    ));
+    workspace.shutdown().await;
+
+    // With the channel back, so is the account, as what it was.
+    let workspace = open_in(dir.path(), &backend, fast()).await;
+    assert_eq!(workspace.account(other).unwrap().channel(), Channel::Telegram);
+    assert!(workspace.failed().is_empty());
+    workspace.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Telegram: an account entered step by step, on a service that numbers the messages.
+// ---------------------------------------------------------------------------
+
+const TG_ME: &str = "777000111@user.tg";
+const TG_ANA: &str = "5511911112222@user.tg";
+const TG_BOT: &str = "93372553@user.tg";
+const TG_NEWS: &str = "1005640892@channel.tg";
+const APP: &str = "12345:0123456789abcdef0123456789abcdef";
+
+/// A workspace whose Telegram accounts are played by a mock with Telegram's manners.
+async fn tg_harness(login: MockLogin) -> Harness {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = MockBackend::stepwise(login);
+    let mut config = WorkspaceConfig::new(dir.path());
+    config.timing = fast();
+    let backends = Backends::new(Arc::new(MockBackend::new())).with_telegram(Arc::new(backend.clone()));
+    let workspace = Workspace::open(config, backends, &keys()).await.unwrap();
+    let events = workspace.subscribe();
+    Harness { dir, backend, workspace, events }
+}
+
+/// The next thing a login asks for.
+async fn next_ask(events: &mut broadcast::Receiver<Event>, account: AccountId) -> LoginAsk {
+    wait_for(events, |event| match event {
+        Event::LinkChanged { account: id, state: LinkState::Pairing(PairingPrompt::Ask(ask)) }
+            if *id == account && !ask.busy =>
+        {
+            Some(ask.clone())
+        }
+        _ => None,
+    })
+    .await
+}
+
+async fn next_qr(events: &mut broadcast::Receiver<Event>, account: AccountId) -> String {
+    wait_for(events, |event| match event {
+        Event::LinkChanged { account: id, state: LinkState::Pairing(PairingPrompt::Qr(code)) } if *id == account => {
+            Some(code.clone())
+        }
+        _ => None,
+    })
+    .await
+}
+
+/// The chat and the id the service gave a message that was sent under `id`.
+async fn renamed_to(events: &mut broadcast::Receiver<Event>, id: MessageId) -> (Jid, MessageId) {
+    wait_for(events, move |event| match event {
+        Event::MessageRenamed { chat, from, to, .. } if *from == id => Some((chat.clone(), to.clone())),
+        _ => None,
+    })
+    .await
+}
+
+async fn older_loaded(events: &mut broadcast::Receiver<Event>) -> Result<bool, ()> {
+    wait_for(events, |event| match event {
+        Event::OlderLoaded { more, .. } => Some(*more),
+        _ => None,
+    })
+    .await
+}
+
+/// Adds a Telegram account with the application's values, scans its code and waits until it is online.
+async fn add_telegram(h: &mut Harness, label: &str) -> (AccountHandle, Arc<MockServer>) {
+    let account = h.workspace.add_telegram_account(label, GREEN, Some(Secret::new(APP))).await.unwrap();
+    let server = h.backend.server(account.id());
+    server.set_profile("5511999990001", label);
+    server.set_address(&Jid::new(TG_ME));
+    next_qr(&mut h.events, account.id()).await;
+    server.scan();
+    until_state(&mut h.events, account.id(), LinkState::is_online).await;
+    (account, server)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_telegram_account_is_entered_by_phone_code_and_password() {
+    let login = MockLogin { password: Some(("abre-te".into(), Some("a do cofre".into()))), ..MockLogin::default() };
+    let mut h = tg_harness(login).await;
+    let account = h.workspace.add_telegram_account("Pessoal", GREEN, None).await.unwrap();
+    let id = account.id();
+    assert_eq!(account.channel(), Channel::Telegram);
+    let server = h.backend.server(id);
+    server.set_profile("5511999990001", "Renata");
+    server.set_address(&Jid::new(TG_ME));
+
+    // Nothing says which application is asking yet.
+    let ask = next_ask(&mut h.events, id).await;
+    assert_eq!((ask.step, ask.problem), (LoginStep::Credentials, None));
+    assert!(account.link_state().needs_attention());
+    account.login(LoginInput::Credentials(Secret::new(APP)));
+    assert!(next_qr(&mut h.events, id).await.starts_with("tg://login?token="));
+
+    account.login(LoginInput::UsePhone);
+    assert_eq!(next_ask(&mut h.events, id).await.step, LoginStep::Phone);
+    account.login(LoginInput::Phone("123".into()));
+    let ask = next_ask(&mut h.events, id).await;
+    assert_eq!((ask.step, ask.problem), (LoginStep::Phone, Some(LoginProblem::BadPhone)));
+    account.login(LoginInput::Phone("+55 (11) 99999-0001".into()));
+    let ask = next_ask(&mut h.events, id).await;
+    assert!(matches!(&ask.step, LoginStep::Code { sent_to, length: Some(5), .. } if sent_to == "5511999990001"));
+
+    account.login(LoginInput::Code(Secret::new("00000")));
+    assert_eq!(next_ask(&mut h.events, id).await.problem, Some(LoginProblem::WrongCode));
+    account.login(LoginInput::Code(Secret::new("12345")));
+    let ask = next_ask(&mut h.events, id).await;
+    assert_eq!(ask.step, LoginStep::Password { hint: Some("a do cofre".into()) });
+    account.login(LoginInput::Password(Secret::new("sésamo")));
+    assert_eq!(next_ask(&mut h.events, id).await.problem, Some(LoginProblem::WrongPassword));
+    account.login(LoginInput::Password(Secret::new("abre-te")));
+    until_state(&mut h.events, id, LinkState::is_online).await;
+
+    assert_eq!(server.login_inputs().len(), 8);
+    eventually("the account to know its own address", || account.profile().address == Some(Jid::new(TG_ME))).await;
+    assert_eq!(account.profile().own_address(), Some(Jid::new(TG_ME)));
+
+    // What it writes is kept under its own address, not under one made of its phone number.
+    let ana = Jid::new(TG_ANA);
+    let sent = account.send_text(&ana, "oi");
+    let renamed = wait_for(&mut h.events, |event| match event {
+        Event::MessageRenamed { from, to, .. } if *from == sent => Some(to.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(account.archive().message(&ana, &renamed).unwrap().unwrap().message.sender, Jid::new(TG_ME));
+
+    // The address outlives the run, with the rest of the profile.
+    h.workspace.shutdown().await;
+    let backends = Backends::new(Arc::new(MockBackend::new())).with_telegram(Arc::new(h.backend.clone()));
+    let again = Workspace::open(WorkspaceConfig::new(h.dir.path()), backends, &keys()).await.unwrap();
+    let profile = again.account(id).unwrap().profile();
+    assert_eq!((profile.channel, profile.address), (Channel::Telegram, Some(Jid::new(TG_ME))));
+    again.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_telegram_account_is_entered_by_scanning_and_too_many_wrong_codes_make_it_wait() {
+    let mut h = tg_harness(MockLogin { tries: 2, wait_secs: 90, ..MockLogin::default() }).await;
+    let (account, server) = add_telegram(&mut h, "Pessoal").await;
+    assert_eq!(server.credentials(), [Secret::new(APP)]);
+    assert!(server.login_inputs().is_empty(), "the code was scanned: nothing was typed");
+
+    // Out, and in again by the phone: the application's values are not asked for twice.
+    server.log_out();
+    until_state(&mut h.events, account.id(), |s| matches!(s, LinkState::LoggedOut)).await;
+    account.login(LoginInput::UsePhone);
+    next_qr(&mut h.events, account.id()).await;
+    account.login(LoginInput::UsePhone);
+    assert_eq!(next_ask(&mut h.events, account.id()).await.step, LoginStep::Phone);
+    account.login(LoginInput::Phone("5511999990001".into()));
+    next_ask(&mut h.events, account.id()).await;
+    account.login(LoginInput::Code(Secret::new("1")));
+    assert_eq!(next_ask(&mut h.events, account.id()).await.problem, Some(LoginProblem::WrongCode));
+    account.login(LoginInput::Code(Secret::new("2")));
+    assert_eq!(next_ask(&mut h.events, account.id()).await.problem, Some(LoginProblem::Wait(90)));
+    // Even the right one is refused while the wait lasts.
+    account.login(LoginInput::Code(Secret::new("12345")));
+    assert_eq!(next_ask(&mut h.events, account.id()).await.problem, Some(LoginProblem::Wait(90)));
+    account.login(LoginInput::UseQr);
+    next_qr(&mut h.events, account.id()).await;
+    server.scan();
+    until_state(&mut h.events, account.id(), LinkState::is_online).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn values_telegram_does_not_know_are_asked_for_again() {
+    let mut h = tg_harness(MockLogin { bad_credential: Some("1:bad".into()), ..MockLogin::default() }).await;
+    let account = h.workspace.add_telegram_account("Pessoal", GREEN, Some(Secret::new("1:bad"))).await.unwrap();
+    let ask = next_ask(&mut h.events, account.id()).await;
+    assert_eq!((ask.step, ask.problem), (LoginStep::Credentials, Some(LoginProblem::BadCredentials)));
+    account.login(LoginInput::Credentials(Secret::new("1:bad")));
+    assert_eq!(next_ask(&mut h.events, account.id()).await.problem, Some(LoginProblem::BadCredentials));
+
+    // Stopped, the answer starts the account again and reaches the backend as it starts.
+    account.stop();
+    until_state(&mut h.events, account.id(), |s| matches!(s, LinkState::Stopped)).await;
+    account.login(LoginInput::Credentials(Secret::new(APP)));
+    next_qr(&mut h.events, account.id()).await;
+    let server = h.backend.server(account.id());
+    assert_eq!(server.credentials(), [Secret::new("1:bad"), Secret::new(APP)]);
+    assert!(!format!("{:?}", server.login_inputs()).contains("bad"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_is_sent_takes_the_number_the_service_gives_and_is_read_up_to_one() {
+    let mut h = tg_harness(MockLogin::default()).await;
+    let (account, server) = add_telegram(&mut h, "Pessoal").await;
+    let ana = Jid::new(TG_ANA);
+    server.number_messages(500);
+
+    let first = account.send_text(&ana, "bom dia");
+    assert_eq!(renamed_to(&mut h.events, first.clone()).await, (ana.clone(), MessageId::new("500")));
+    assert!(account.archive().message(&ana, &first).unwrap().is_none());
+    assert_eq!(status_of(&account, &ana, &MessageId::new("500")), Some(DeliveryStatus::Sent));
+
+    // An answer to it, written before or after, finds it under its number.
+    let quote =
+        zapspace_model::Quote::of(&account.archive().message(&ana, &MessageId::new("500")).unwrap().unwrap().message);
+    let second = account.send_reply(&ana, "tudo bem?", quote);
+    assert_eq!(renamed_to(&mut h.events, second).await.1, MessageId::new("501"));
+    assert_eq!(server.sent()[1].answers, Some(MessageId::new("500")));
+    let third = account.send_text(&ana, "?");
+    renamed_to(&mut h.events, third).await;
+    assert!(account.archive().pending_outgoing(10).unwrap().is_empty());
+
+    server.read_through(&ana, &MessageId::new("501"));
+    eventually("the first two to be read", || {
+        status_of(&account, &ana, &MessageId::new("501")) == Some(DeliveryStatus::Read)
+    })
+    .await;
+    assert_eq!(status_of(&account, &ana, &MessageId::new("500")), Some(DeliveryStatus::Read));
+    assert_eq!(status_of(&account, &ana, &MessageId::new("502")), Some(DeliveryStatus::Sent));
+
+    // A photo goes the same way, and its file is let go of under the new id.
+    let file = prepared(&account, "foto.jpg", b"jpeg bytes");
+    let sent = account.send_media(&ana, photo(&file, Some("olha")));
+    assert_eq!(renamed_to(&mut h.events, sent).await.1, MessageId::new("503"));
+    eventually("the outbox to be empty", || account.archive().pending_media(10).unwrap().is_empty()).await;
+    assert_eq!(status_of(&account, &ana, &MessageId::new("503")), Some(DeliveryStatus::Sent));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_the_service_says_is_gone_is_marked_and_older_history_comes_when_asked() {
+    let mut h = tg_harness(MockLogin::default()).await;
+    let (account, server) = add_telegram(&mut h, "Pessoal").await;
+    let ana = Jid::new(TG_ANA);
+    let numbered = |id: u32, secs: i64| Message {
+        id: MessageId::new(id.to_string()),
+        timestamp: Timestamp::from_secs(secs),
+        ..fake_incoming(&ana, "Ana", Duration::ZERO)
+    };
+    server.deliver(vec![numbered(900, 9_000), numbered(901, 9_001)]);
+    eventually("the messages to be stored", || account.unread().messages == 2).await;
+
+    // Telegram says which messages are gone, not where they were.
+    server.gone(None, &[MessageId::new("900"), MessageId::new("77")]);
+    let kind = |id: &str| account.archive().message(&ana, &MessageId::new(id)).unwrap().unwrap().message.kind;
+    eventually("the message to be marked as deleted", || kind("900") == MessageKind::Revoked).await;
+    assert_eq!(kind("901"), MessageKind::Text);
+
+    // Somebody writing is told as it happens, and kept nowhere.
+    server.typing(&ana, None, Some("Ana"));
+    let who = wait_for(&mut h.events, |event| match event {
+        Event::Typing { chat, name, .. } if *chat == ana => Some(name.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(who.as_deref(), Some("Ana"));
+    account.typing(&ana);
+    eventually("the service to hear the user is writing", || server.typing_log() == [ana.clone()]).await;
+
+    // What came before is asked for a page at a time, from the oldest message kept.
+    server.set_older(&ana, (0..45).map(|n| numbered(800 + n, 8_000 + i64::from(n))).collect());
+    account.load_older(&ana);
+    assert_eq!(older_loaded(&mut h.events).await, Ok(true));
+    assert_eq!(server.history_asks(), [(ana.clone(), Some(MessageId::new("900")))]);
+    account.load_older(&ana);
+    assert_eq!(older_loaded(&mut h.events).await, Ok(false));
+    assert_eq!(server.history_asks()[1].1, Some(MessageId::new("815")));
+    assert_eq!(account.archive().page(&ana, None, 100).unwrap().messages.len(), 47);
+    assert_eq!(account.unread().messages, 2, "old messages are not news");
+
+    // Away, it cannot be asked: the window is told so at once.
+    account.stop();
+    until_state(&mut h.events, account.id(), |s| matches!(s, LinkState::Stopped)).await;
+    account.load_older(&ana);
+    assert_eq!(older_loaded(&mut h.events).await, Err(()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn channels_and_programs_are_found_by_name_joined_and_pressed() {
+    use zapspace_wa::{BotCommand, ButtonAnswer, Sponsored};
+    let mut h = tg_harness(MockLogin::default()).await;
+    let (account, server) = add_telegram(&mut h, "Pessoal").await;
+    let (news, bot) = (Jid::new(TG_NEWS), Jid::new(TG_BOT));
+
+    // A channel found by its name is looked at before it is joined.
+    let looking = ChatFlags::READ_ONLY.with(ChatFlags::NOT_JOINED);
+    server.set_handle(
+        "noticias",
+        ChatMeta { name: Some("Notícias".into()), flags: Some(looking), ..ChatMeta::new(news.clone()) },
+    );
+    account.start_chat("@Noticias");
+    let found = wait_for(&mut h.events, |event| match event {
+        Event::NumberFound { chat, .. } => Some(chat.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(found, Ok(Some(news.clone())));
+    let chat = account.archive().chat(&news).unwrap().unwrap();
+    assert_eq!((chat.name.as_deref(), chat.flags), (Some("Notícias"), looking));
+    account.start_chat("ninguem");
+    let found = wait_for(&mut h.events, |event| match event {
+        Event::NumberFound { phone, chat, .. } if phone == "ninguem" => Some(chat.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(found, Ok(None));
+
+    account.join(&news);
+    let joined = wait_for(&mut h.events, |event| match event {
+        Event::Joined { joined, .. } => Some(*joined),
+        _ => None,
+    })
+    .await;
+    assert!(joined && server.joined() == [news.clone()]);
+    eventually("the channel to be joined here too", || {
+        account.archive().chat(&news).unwrap().unwrap().flags == ChatFlags::READ_ONLY
+    })
+    .await;
+
+    // Its sponsored messages are asked for, and the service hears which were seen.
+    let ad = Sponsored {
+        token: vec![9, 9],
+        title: "Padaria".into(),
+        text: "Pão quente às 7h".into(),
+        spans: Vec::new(),
+        url: "https://padaria.example".into(),
+        button: "Ver".into(),
+        recommended: false,
+        sponsor: None,
+    };
+    server.set_sponsored(&news, vec![ad.clone()]);
+    account.ask_sponsored(&news);
+    let posts = wait_for(&mut h.events, |event| match event {
+        Event::Sponsored { posts, .. } => Some(posts.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(posts, [ad]);
+    account.sponsored_seen(&news, vec![9, 9]);
+    account.sponsored_clicked(&news, vec![9, 9]);
+    eventually("the service to hear of the ad", || server.sponsored_log() == (vec![vec![9, 9]], vec![vec![9, 9]]))
+        .await;
+
+    // A program: its commands, and a button that changes the message it is under.
+    server.set_bot_commands(&bot, vec![BotCommand { command: "start".into(), description: "Começar".into() }]);
+    account.ask_bot_commands(&bot);
+    let commands = wait_for(&mut h.events, |event| match event {
+        Event::BotCommands { commands, .. } => Some(commands.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(commands.unwrap()[0].command, "start");
+
+    let asked = Message { id: MessageId::new("40"), ..fake_incoming(&bot, "Robô", Duration::ZERO) };
+    server.deliver(vec![asked]);
+    eventually("the question to be stored", || {
+        account.archive().message(&bot, &MessageId::new("40")).unwrap().is_some()
+    })
+    .await;
+    server.answer_buttons(
+        ButtonAnswer { text: Some("Anotado".into()), alert: false, url: None },
+        Some(Change::Rewritten { text: Some("Você escolheu pão".into()), extra: None, edited: false }),
+    );
+    account.press_button(&bot, &MessageId::new("40"), vec![1, 2, 3]);
+    let answer = wait_for(&mut h.events, |event| match event {
+        Event::ButtonAnswered { answer, .. } => Some(answer.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(answer.unwrap().text.as_deref(), Some("Anotado"));
+    assert_eq!(server.pressed(), [(bot.clone(), MessageId::new("40"), vec![1, 2, 3])]);
+    eventually("the message to say what was chosen", || {
+        let stored = account.archive().message(&bot, &MessageId::new("40")).unwrap().unwrap().message;
+        stored.text.as_deref() == Some("Você escolheu pão") && !stored.edited
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_build_without_telegram_refuses_its_accounts_and_whatsapp_has_none_of_its_manners() {
+    let mut h = harness().await;
+    // The plain mock plays every channel, so the account exists; a build with WhatsApp alone refuses it.
+    let only_whatsapp = Backends::new(Arc::new(MockBackend::new()));
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = Workspace::open(WorkspaceConfig::new(dir.path()), only_whatsapp, &keys()).await.unwrap();
+    assert!(matches!(workspace.add_telegram_account("Pessoal", GREEN, None).await, Err(CoreError::NoSuchChannel)));
+    workspace.shutdown().await;
+
+    // A WhatsApp account keeps the id it sent a message under, and looks a number up as a number.
+    let (account, server) = add_online(&mut h, "Empresa").await;
+    let alice = Jid::new(ALICE);
+    let id = account.send_text(&alice, "oi");
+    eventually("the text to go out", || status_of(&account, &alice, &id) == Some(DeliveryStatus::Sent)).await;
+    assert_eq!(server.sent()[0].id, id);
+    assert_eq!(account.profile().own_address(), Some(Jid::new("5511999990001@s.whatsapp.net")));
+    account.start_chat("5511955556666");
+    let found = wait_for(&mut h.events, |event| match event {
+        Event::NumberFound { chat, .. } => Some(chat.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(found, Ok(Some(Jid::new("5511955556666@s.whatsapp.net"))));
 }

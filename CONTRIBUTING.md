@@ -33,7 +33,8 @@ cargo run --release -p zapspace-ui -- --demo
 - Formate com `cargo fmt` e deixe o `cargo clippy --workspace --all-targets` sem avisos.
 - Toda mudança de comportamento vem com teste. Os testes não usam rede, não abrem janela, não tocam som e não usam microfone nem câmera de verdade.
 - Texto de mensagem, número de telefone e nome de contato **nunca** vão para o log.
-- Dependência nova precisa de justificativa: o que ela resolve, quanto pesa e quem a mantém.
+- Dependência nova precisa de justificativa: o que ela resolve, quanto pesa e quem a mantém. Exemplo: o `grammers-client` (cliente MTProto em Rust puro, sem TDLib nem código em C; mantido pelo autor do Telethon, com o repositório oficial no Codeberg) fala com a API do Telegram no `zapspace-tg`. Ele acrescenta 26 pacotes ao `Cargo.lock`, a maior parte dele mesmo e de criptografia, não tinha nenhum aviso no OSV quando entrou, e fica preso na versão exata (`=0.12.0`) porque ainda é anterior à 1.0 e muda de API a cada versão menor. O armazenamento de sessão dele que usa SQLite fica desligado: a sessão é guardada pelo próprio `zapspace-tg`, no SQLCipher que o projeto já usa.
+- Uma credencial só viaja para o serviço a que pertence e nunca vai para o log.
 - Memória e CPU são requisitos. Se a mudança pesa na janela, meça com `prototypes/measure_ui.py` e ponha os números no pull request.
 
 ## Identidade visual
