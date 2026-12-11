@@ -43,6 +43,7 @@ use whatsapp_rust::types::events::{Event as WaEvent, EventKind, InboundMessage, 
 use whatsapp_rust::voip::{
     CallEvent, CallEvents, CallHandle, KeyframeUrgency, TimedVideoFrame, VideoFrame, VideoSource,
 };
+use whatsapp_rust::wacore::stanza::groups::GroupNotificationAction;
 use whatsapp_rust::wacore::store::DevicePropsOverride;
 use whatsapp_rust::wacore_binary::JidExt as _;
 use whatsapp_rust::waproto::whatsapp as wa;
@@ -227,7 +228,7 @@ const HISTORY_BATCH_MESSAGES: usize = 500;
 const HISTORY_BATCH_CHATS: usize = 100;
 
 /// The kinds of event the bridge listens to. Everything else the library
-/// reports (typing, calls, group changes…) is not materialised at all.
+/// reports (typing, who is seen online…) is not materialised at all.
 const KINDS: &[EventKind] = &[
     EventKind::Connected,
     EventKind::Disconnected,
@@ -252,6 +253,7 @@ const KINDS: &[EventKind] = &[
     EventKind::MarkChatAsReadUpdate,
     EventKind::ContactUpdate,
     EventKind::PictureUpdate,
+    EventKind::GroupUpdate,
     EventKind::IncomingCall,
     EventKind::MissedCall,
     EventKind::CallEndedElsewhere,
@@ -314,6 +316,15 @@ struct Bridge {
     contacts: Mutex<Vec<ContactInfo>>,
     /// Addresses whose phone number was already told, so that it is told once.
     numbered: Mutex<std::collections::HashSet<Jid>>,
+    /// The question of what the groups are called, while it is out.
+    naming_groups: Mutex<NamingGroups>,
+}
+
+#[derive(Default)]
+struct NamingGroups {
+    asking: bool,
+    /// Asked for once more meanwhile: a group may have a chat now that it had not.
+    again: bool,
 }
 
 impl Bridge {
@@ -575,6 +586,7 @@ impl Bridge {
             sights: Mutex::default(),
             contacts: Mutex::default(),
             numbered: Mutex::default(),
+            naming_groups: Mutex::default(),
         }
     }
 
@@ -758,6 +770,15 @@ impl Bridge {
             WaEvent::ContactUpdate(update) => self.gather(convert::contact_update(update)),
             WaEvent::PictureUpdate(update) => {
                 self.emit(Event::AvatarChanged(convert::jid(&update.jid))).await;
+            }
+            // Of all that changes in a group, only what it is called is kept.
+            WaEvent::GroupUpdate(update) => {
+                if let GroupNotificationAction::Subject { subject, .. } = update.action.as_ref()
+                    && !subject.trim().is_empty()
+                {
+                    let name = (convert::jid(&update.group_jid), subject.trim().to_owned());
+                    self.emit(Event::GroupNames(vec![name])).await;
+                }
             }
             WaEvent::IncomingCall(call) => self.on_call(call).await,
             WaEvent::MissedCall(call) => {
@@ -1191,6 +1212,10 @@ async fn session(context: AccountContext, mut commands: mpsc::Receiver<Command>,
                         let _ = reply.send(change_setting(&client, change).await);
                     });
                 }
+                Some(Command::GroupNames) => {
+                    let (client, bridge) = (client.clone(), bridge.clone());
+                    tokio::spawn(async move { group_names(&client, &bridge).await });
+                }
                 Some(Command::GroupMembers { chat, reply }) => {
                     let client = client.clone();
                     tokio::spawn(async move {
@@ -1503,7 +1528,10 @@ async fn deliver(client: &Client, bridge: &Bridge, chat: &Jid, message_id: &Mess
                 sleep(Duration::from_secs(u64::from(attempt) * 2)).await;
             }
             Ok(Err(error)) => {
-                warn!(%error, "the text could not be sent");
+                warn!(%error, detail = ?error, "the text could not be sent");
+                if refused_by_server(&error) {
+                    why_refused(client, &to).await;
+                }
                 return false;
             }
             Err(_) if attempt < SEND_ATTEMPTS => debug!(attempt, "sending took too long, trying again"),
@@ -1684,7 +1712,7 @@ async fn deliver_media(
                 sleep(Duration::from_secs(u64::from(attempt) * 2)).await;
             }
             Ok(Err(error)) => {
-                warn!(%error, "the attachment could not be sent");
+                warn!(%error, detail = ?error, "the attachment could not be sent");
                 return None;
             }
             Err(_) if attempt < SEND_ATTEMPTS => debug!(attempt, "sending took too long, trying again"),
@@ -1837,6 +1865,72 @@ async fn status_audience(client: &Client) -> StatusAudience {
 /// Failures that are about the connection and not about the message.
 fn is_transient(error: &SendError) -> bool {
     matches!(error, SendError::NotLoggedIn | SendError::Client(_))
+}
+
+/// The server answered one of the questions that come before a message goes out with an
+/// error of its own, which says a number and not which question it was.
+fn refused_by_server(error: &SendError) -> bool {
+    matches!(error, SendError::Iq(whatsapp_rust::request::IqError::ServerError { .. }))
+}
+
+/// A message to a group was refused by the server before it went out. Sending to a group
+/// asks three things first (what the group is, which devices its members have, and the
+/// keys of the ones never written to), and the refusal does not say which of them it was
+/// about: this asks each one again, on its own, and writes down in the log how far it
+/// got. Nothing is sent, and no address or name is written.
+async fn why_refused(client: &Client, to: &whatsapp_rust::Jid) {
+    if !to.is_group() {
+        return;
+    }
+    let group = match timeout(NUMBER_WAIT, client.groups().fetch_metadata(to)).await {
+        Ok(Ok(group)) => group,
+        Ok(Err(error)) => {
+            warn!(detail = ?error, "refused send: the group itself cannot be read");
+            return;
+        }
+        Err(_) => {
+            warn!("refused send: reading the group took too long");
+            return;
+        }
+    };
+    let members = group.participants.len();
+    let hidden = group.participants.iter().filter(|member| member.jid.is_lid()).count();
+    let numbered = group.participants.iter().filter(|member| member.phone_number.is_some()).count();
+    warn!(mode = ?group.addressing_mode, members, hidden, numbered, "refused send: the group can be read");
+
+    let people: Vec<whatsapp_rust::Jid> = group.participants.iter().map(|member| member.jid.to_non_ad()).collect();
+    let devices = match timeout(NUMBER_WAIT, client.signal().get_user_devices(&people)).await {
+        Ok(Ok(devices)) => devices,
+        Ok(Err(error)) => {
+            warn!(detail = ?error, "refused send: the devices of the members cannot be asked for");
+            // Under the other address of each one, to tell whether the kind of address is the matter.
+            let numbers: Vec<whatsapp_rust::Jid> = group
+                .participants
+                .iter()
+                .filter_map(|member| member.phone_number.as_ref())
+                .map(|number| number.to_non_ad())
+                .collect();
+            if !numbers.is_empty() {
+                match timeout(NUMBER_WAIT, client.signal().get_user_devices(&numbers)).await {
+                    Ok(Ok(devices)) => warn!(devices = devices.len(), "refused send: by phone number they are told"),
+                    Ok(Err(error)) => warn!(detail = ?error, "refused send: nor by phone number"),
+                    Err(_) => warn!("refused send: asking by phone number took too long"),
+                }
+            }
+            return;
+        }
+        Err(_) => {
+            warn!("refused send: asking for the devices took too long");
+            return;
+        }
+    };
+    let hosted = devices.iter().filter(|device| device.is_hosted()).count();
+    warn!(devices = devices.len(), hosted, "refused send: the devices of the members are told");
+    match timeout(NUMBER_WAIT, client.signal().assert_sessions(&devices)).await {
+        Ok(Ok(())) => warn!("refused send: the keys of the devices are given"),
+        Ok(Err(error)) => warn!(detail = ?error, "refused send: the keys of the devices are not given"),
+        Err(_) => warn!("refused send: asking for the keys took too long"),
+    }
 }
 
 /// Upload failures that are about the network or the media hosts and not about
@@ -2178,6 +2272,47 @@ async fn change_setting(client: &Client, change: crate::SettingChange) -> bool {
     }
 }
 
+/// What every group the account is in is called, as the server tells it now: one
+/// question for all of them. Asked for again while that question is out, it is put
+/// once more when the answer comes, and no more than once.
+async fn group_names(client: &Client, bridge: &Bridge) {
+    {
+        let mut naming = lock(&bridge.naming_groups);
+        if naming.asking {
+            naming.again = true;
+            return;
+        }
+        naming.asking = true;
+    }
+    loop {
+        if wait_until_online(bridge).await {
+            match timeout(NUMBER_WAIT, client.groups().list_participating()).await {
+                Ok(Ok(groups)) => {
+                    let names: Vec<(Jid, String)> = groups
+                        .iter()
+                        .filter_map(|group| {
+                            let name = group.subject.as_deref().map(str::trim).filter(|name| !name.is_empty())?;
+                            Some((convert::jid(&group.id), name.to_owned()))
+                        })
+                        .collect();
+                    debug!(groups = groups.len(), named = names.len(), "asked what the groups are called");
+                    if !names.is_empty() {
+                        bridge.emit(Event::GroupNames(names)).await;
+                    }
+                }
+                Ok(Err(error)) => debug!(%error, "what the groups are called could not be asked"),
+                Err(_) => debug!("asking what the groups are called took too long"),
+            }
+        }
+        let mut naming = lock(&bridge.naming_groups);
+        if !naming.again {
+            naming.asking = false;
+            return;
+        }
+        naming.again = false;
+    }
+}
+
 /// Who is in a group, as the server tells it now.
 async fn group_members(client: &Client, chat: &Jid) -> Result<Vec<crate::GroupMember>, ()> {
     let group = convert::wa_jid(chat).filter(|_| chat.is_group()).ok_or(())?;
@@ -2335,7 +2470,7 @@ async fn change_own(client: &Client, chat: &Jid, id: &MessageId, change: &Change
     match sent {
         Ok(Ok(_)) => true,
         Ok(Err(error)) => {
-            warn!(%error, "the message could not be changed");
+            warn!(%error, detail = ?error, "the message could not be changed");
             false
         }
         Err(_) => {

@@ -146,6 +146,8 @@ struct Inner {
     video_calls: Vec<String>,
     camera_switches: Vec<(String, bool)>,
     members: HashMap<Jid, Vec<crate::GroupMember>>,
+    group_names: Vec<(Jid, String)>,
+    group_names_asks: u32,
     settings: crate::AccountSettings,
     fail_sends: bool,
     history_on_link: Vec<Message>,
@@ -265,6 +267,8 @@ impl Default for Inner {
             video_calls: Vec::new(),
             camera_switches: Vec::new(),
             members: HashMap::new(),
+            group_names: Vec::new(),
+            group_names_asks: 0,
             refuse: false,
             settings: starting_settings(),
             fail_sends: false,
@@ -330,6 +334,7 @@ enum Inject {
     Receipt(Jid, Vec<MessageId>, DeliveryStatus),
     Changes(Vec<MessageChange>),
     Contacts(Vec<ContactInfo>),
+    GroupNames(Vec<(Jid, String)>),
     AvatarChanged(Jid),
     DropConnection,
     Kill,
@@ -591,6 +596,23 @@ impl MockServer {
     /// Sets the account up as the phone would have: the session reads it when asked.
     pub fn set_settings(&self, settings: crate::AccountSettings) {
         self.lock().settings = settings;
+    }
+
+    /// What a group the account is in is called: what asking for the names brings.
+    pub fn set_group_name(&self, group: &Jid, name: &str) {
+        let mut inner = self.lock();
+        inner.group_names.retain(|(jid, _)| jid != group);
+        inner.group_names.push((group.clone(), name.to_owned()));
+    }
+
+    pub fn group_names_asks(&self) -> u32 {
+        self.lock().group_names_asks
+    }
+
+    /// Somebody gave a group another name while the account is connected.
+    pub fn rename_group(&self, group: &Jid, name: &str) {
+        self.set_group_name(group, name);
+        self.inject(Inject::GroupNames(vec![(group.clone(), name.to_owned())]));
     }
 
     /// Says who is in a group.
@@ -1115,6 +1137,7 @@ async fn on_inject(server: &Arc<MockServer>, events: &mpsc::Sender<Event>, what:
             events.send(Event::Changes { changes, committed: None }).await.ok()?;
         }
         Inject::Contacts(contacts) => events.send(Event::Contacts(contacts)).await.ok()?,
+        Inject::GroupNames(names) => events.send(Event::GroupNames(names)).await.ok()?,
         Inject::AvatarChanged(jid) => events.send(Event::AvatarChanged(jid)).await.ok()?,
         Inject::DropConnection => {
             server.lock().connected = false;
@@ -1558,6 +1581,16 @@ async fn on_command(
             };
             if !contacts.is_empty() {
                 events.send(Event::Contacts(contacts)).await.ok()?;
+            }
+        }
+        Command::GroupNames => {
+            let names = {
+                let mut inner = server.lock();
+                inner.group_names_asks += 1;
+                if inner.fail_sends { Vec::new() } else { inner.group_names.clone() }
+            };
+            if !names.is_empty() {
+                events.send(Event::GroupNames(names)).await.ok()?;
             }
         }
         Command::SyncAddressBook => {

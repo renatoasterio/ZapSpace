@@ -774,6 +774,9 @@ pub(crate) struct Actor {
     pub(crate) avatars: Arc<Mutex<Avatars>>,
     /// Whether this run already looked for who people are.
     pub(crate) met_people: bool,
+    /// The groups this run already looked at the name of: one that has none is asked
+    /// about once, not at every message.
+    pub(crate) groups_looked_at: HashSet<Jid>,
     /// For every address that hides a phone number that is known, the address of the
     /// number: one person has one chat, kept under the number. Read from the archive
     /// when the first event arrives.
@@ -1707,6 +1710,7 @@ impl Actor {
                 self.shared.emit(Event::CallPeople { account: self.shared.id, id, people });
             }
             WaEvent::Contacts(contacts) => self.on_contacts(contacts).await,
+            WaEvent::GroupNames(names) => self.on_group_names(names).await,
             WaEvent::AvatarChanged(jid) => self.on_avatar_changed(jid).await,
             WaEvent::Receipt { chat, ids, status, by, at } => {
                 if let Some(by) = by {
@@ -1784,6 +1788,7 @@ impl Actor {
                 self.flush_outbox(live).await;
                 self.expire_stories().await;
                 self.meet_people(live).await;
+                self.ask_group_names(live);
                 self.work_on_avatars(live);
                 return;
             }
@@ -1861,6 +1866,45 @@ impl Actor {
             self.shared.emit(Event::ContactsChanged { account: self.shared.id });
             // Two chats of one person may have become one.
             self.refresh_unread().await;
+        }
+    }
+
+    /// When the account connects: asks what the groups it is in are called. A group's
+    /// name comes with the history a phone hands over when the device is linked, and
+    /// with nothing else: not with the messages of a group the account joined later,
+    /// nor when somebody renamed one while this was closed.
+    fn ask_group_names(&mut self, live: &Live) {
+        if live.online {
+            let _ = live.commands.try_send(Command::GroupNames);
+        }
+    }
+
+    /// Messages arrived in these chats: a group among them that is called nothing, and
+    /// that this run had not looked at, has the names asked for again. That is how a
+    /// group the account was just put in gets its name.
+    async fn name_new_groups(&mut self, live: &Live, touched: &[Jid]) {
+        let new: Vec<Jid> =
+            touched.iter().filter(|jid| jid.is_group() && !self.groups_looked_at.contains(*jid)).cloned().collect();
+        if new.is_empty() || !live.online {
+            return;
+        }
+        let among = new.clone();
+        let result = self.blocking(move |archive| archive.unnamed_groups(&among)).await;
+        let Some(unnamed) = self.checked(result) else {
+            return;
+        };
+        if !unnamed.is_empty() && live.commands.try_send(Command::GroupNames).is_err() {
+            // Not asked: they are looked at again at the next message.
+            return;
+        }
+        self.groups_looked_at.extend(new);
+    }
+
+    /// Stores what groups are called and tells the UI about the ones it was news for.
+    async fn on_group_names(&mut self, names: Vec<(Jid, String)>) {
+        let result = self.blocking(move |archive| archive.name_groups(&names)).await;
+        if let Some(chats) = self.checked(result).filter(|chats| !chats.is_empty()) {
+            self.shared.emit(Event::ChatsChanged { account: self.shared.id, chats });
         }
     }
 
@@ -2569,6 +2613,7 @@ impl Actor {
         }
 
         self.shared.emit(Event::ChatsChanged { account, chats: outcome.chats });
+        self.name_new_groups(live, &touched).await;
         for chat in touched {
             // A history sync touches hundreds of chats; only the one on screen
             // can have something to redraw.

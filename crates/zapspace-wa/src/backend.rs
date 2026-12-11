@@ -345,6 +345,9 @@ pub enum Command {
         chat: Jid,
         reply: oneshot::Sender<Result<Vec<GroupMember>, ()>>,
     },
+    /// Ask what the groups the account is in are called. Answered with
+    /// [`Event::GroupNames`], when the server could be asked: one answer for all of them.
+    GroupNames,
     /// Pin or mute a chat, on every device of the account: the fields of `meta` that are
     /// set (`pinned`, `muted_until`). When the server takes it, [`Event::Chats`] brings the
     /// same `meta` and `reply` hears `true`; otherwise nothing changes and it hears `false`.
@@ -731,6 +734,10 @@ pub enum Event {
     /// Who people are: names from the address book, the names they gave themselves,
     /// and the phone numbers behind addresses that hide them.
     Contacts(Vec<ContactInfo>),
+    /// What groups are called: every group the account is in, after
+    /// [`Command::GroupNames`], or one that was just given another name. A group that
+    /// has no chat yet is not given one by this.
+    GroupNames(Vec<(Jid, String)>),
     /// A person's or a group's profile picture is no longer the one that was fetched.
     AvatarChanged(Jid),
     /// History sync progress, 0 to 100.
