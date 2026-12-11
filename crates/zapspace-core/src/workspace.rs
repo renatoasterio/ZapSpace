@@ -337,6 +337,7 @@ impl Inner {
             fetching: Arc::default(),
             avatars: Arc::default(),
             met_people: false,
+            groups_looked_at: Default::default(),
             homes: None,
         };
         Ok((AccountHandle { shared, commands }, actor))
