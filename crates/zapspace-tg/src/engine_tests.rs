@@ -142,6 +142,13 @@ async fn the_engine_enters_an_account_keeps_what_comes_and_numbers_what_goes() {
     // The chats the service lists, as it tells them.
     let archive = account.archive();
     eventually("the chats to be listed", || archive.chat(&news()).unwrap().is_some_and(|chat| chat.pinned)).await;
+    // What is said of each chat is stored a piece at a time: the last pieces are waited for too.
+    eventually("the group to be silenced", || {
+        archive.chat(&Jid::tg_chat(GROUP)).unwrap().is_some_and(|chat| chat.is_muted(Timestamp::now()))
+    })
+    .await;
+    eventually("the last messages to be stored", || ids_of(&account, &ana()).len() == 2).await;
+    eventually("what was read to be marked", || status_of(&account, &ana(), "9") == Some(DeliveryStatus::Read)).await;
     let with_ana = archive.chat(&ana()).unwrap().unwrap();
     assert_eq!((with_ana.name.as_deref(), with_ana.unread, with_ana.is_group), (Some("Ana"), 2, false));
     let channel = archive.chat(&news()).unwrap().unwrap();

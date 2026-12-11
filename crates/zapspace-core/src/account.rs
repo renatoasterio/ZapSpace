@@ -1873,8 +1873,10 @@ impl Actor {
     /// name comes with the history a phone hands over when the device is linked, and
     /// with nothing else: not with the messages of a group the account joined later,
     /// nor when somebody renamed one while this was closed.
+    ///
+    /// Only of WhatsApp: elsewhere the name of a group comes with the list of chats.
     fn ask_group_names(&mut self, live: &Live) {
-        if live.online {
+        if live.online && self.shared.channel.is_whatsapp() {
             let _ = live.commands.try_send(Command::GroupNames);
         }
     }
@@ -1885,7 +1887,7 @@ impl Actor {
     async fn name_new_groups(&mut self, live: &Live, touched: &[Jid]) {
         let new: Vec<Jid> =
             touched.iter().filter(|jid| jid.is_group() && !self.groups_looked_at.contains(*jid)).cloned().collect();
-        if new.is_empty() || !live.online {
+        if new.is_empty() || !live.online || !self.shared.channel.is_whatsapp() {
             return;
         }
         let among = new.clone();
