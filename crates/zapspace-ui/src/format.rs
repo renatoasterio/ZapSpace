@@ -525,7 +525,7 @@ pub fn login_problem_text(problem: zapspace_model::LoginProblem) -> &'static str
     use zapspace_model::LoginProblem;
     match problem {
         LoginProblem::BadCredentials => {
-            "O Telegram não reconheceu estes dados. Confira o api_id e o api_hash em my.telegram.org."
+            "O Telegram não aceitou os dados do aplicativo. Informe o api_id e o api_hash criados em my.telegram.org."
         }
         LoginProblem::BadPhone => "Este não parece ser um número do Telegram. Digite com o código do país e o DDD.",
         LoginProblem::Banned => "O Telegram baniu este número. Não é possível entrar com ele.",

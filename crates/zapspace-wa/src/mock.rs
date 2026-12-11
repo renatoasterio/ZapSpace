@@ -71,6 +71,11 @@ impl Backend for MockBackend {
             let mut inner = server.lock();
             inner.credentials.push(credential.clone());
             inner.app_credential = Some(credential);
+        } else if let Some(own) = self.stepwise.as_ref().and_then(|login| login.built_in.as_deref()) {
+            let mut inner = server.lock();
+            if inner.app_credential.is_none() {
+                inner.app_credential = Some(Secret::new(own));
+            }
         }
         let (commands, command_rx) = mpsc::channel(64);
         let (event_tx, events) = mpsc::channel(256);
@@ -233,6 +238,9 @@ pub struct MockLogin {
     pub password: Option<(String, Option<String>)>,
     /// The application's values the server does not know.
     pub bad_credential: Option<String>,
+    /// The application's values the program brings itself: an account started with none
+    /// is entered with these, and asked for none.
+    pub built_in: Option<String>,
     /// A phone number the server banned.
     pub banned_phone: Option<String>,
     /// After this many wrong codes, nothing is taken for [`MockLogin::wait_secs`].
@@ -246,6 +254,7 @@ impl Default for MockLogin {
             code: "12345".into(),
             password: None,
             bad_credential: None,
+            built_in: None,
             banned_phone: None,
             tries: 3,
             wait_secs: 120,

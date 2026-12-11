@@ -122,6 +122,8 @@ pub struct Dialogs {
     app_hash: Zeroizing<String>,
     /// The new Telegram account uses the values another one was given.
     app_shared: bool,
+    /// The program carries the values of an application: none are asked for.
+    pub app_built_in: bool,
 }
 
 /// What the user chose in a window this frame.
@@ -192,6 +194,7 @@ impl Default for Dialogs {
             app_id: String::new(),
             app_hash: Zeroizing::new(String::new()),
             app_shared: true,
+            app_built_in: false,
         }
     }
 }
@@ -387,7 +390,7 @@ impl Dialogs {
             }
             Outcome::AddTelegram => {
                 // With the values of another account, none are sent: the engine has them.
-                let credential = if self.app_shared && telegram_account(model).is_some() {
+                let credential = if self.app_built_in || (self.app_shared && telegram_account(model).is_some()) {
                     None
                 } else {
                     format::telegram_app(&self.app_id, &self.app_hash).ok().map(|app| Secret::new(app.as_str()))
@@ -486,8 +489,9 @@ impl Dialogs {
         }
     }
 
-    /// A Telegram account, entered with the values of an application the user registered
-    /// with Telegram: typed here, or the ones another account of this window was given.
+    /// A Telegram account. The values of an application registered with Telegram are the
+    /// program's own when it carries them; otherwise they are the user's, typed here, or
+    /// the ones another account of this window was given.
     fn add_telegram(&mut self, ui: &mut Ui, model: &Model, palette: &Palette) -> Outcome {
         hint(
             ui,
@@ -499,7 +503,10 @@ impl Dialogs {
         let name = self.name_field(ui, palette);
         self.color_field(ui, palette);
 
-        let other = telegram_account(model);
+        if self.app_built_in {
+            hint(ui, palette, "No passo seguinte você lê um QR code com o celular ou entra com o número de telefone.");
+        }
+        let other = telegram_account(model).filter(|_| !self.app_built_in);
         if let Some(other) = other {
             ui.checkbox(
                 &mut self.app_shared,
@@ -507,7 +514,7 @@ impl Dialogs {
             );
             hint(ui, palette, "Desmarque para informar o api_id e o api_hash de outro aplicativo.");
         }
-        let typed = other.is_none() || !self.app_shared;
+        let typed = !self.app_built_in && (other.is_none() || !self.app_shared);
         let mut wrong = None;
         let mut left = false;
         if typed {

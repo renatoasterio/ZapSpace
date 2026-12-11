@@ -2268,6 +2268,22 @@ async fn a_telegram_account_is_entered_by_scanning_and_too_many_wrong_codes_make
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_program_that_carries_the_values_goes_straight_to_the_code() {
+    let mut h = tg_harness(MockLogin { built_in: Some(APP.into()), ..MockLogin::default() }).await;
+    let account = h.workspace.add_telegram_account("Pessoal", GREEN, None).await.unwrap();
+    let first = wait_for(&mut h.events, |event| match event {
+        Event::LinkChanged { account: id, state: LinkState::Pairing(prompt) } if *id == account.id() => {
+            Some(prompt.clone())
+        }
+        _ => None,
+    })
+    .await;
+    assert!(matches!(first, PairingPrompt::Qr(_)), "nothing is asked before the code: {first:?}");
+    // None were given by the user: the backend was started with no values.
+    assert!(h.backend.server(account.id()).credentials().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn values_telegram_does_not_know_are_asked_for_again() {
     let mut h = tg_harness(MockLogin { bad_credential: Some("1:bad".into()), ..MockLogin::default() }).await;
     let account = h.workspace.add_telegram_account("Pessoal", GREEN, Some(Secret::new("1:bad"))).await.unwrap();

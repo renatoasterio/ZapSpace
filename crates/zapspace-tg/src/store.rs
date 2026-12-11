@@ -88,6 +88,16 @@ impl AppKeys {
         (hash.len() == 32 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
             .then(|| Self { id, hash: Zeroizing::new(hash.to_ascii_lowercase()) })
     }
+
+    /// The values this build of the program carries, so that entering an account asks
+    /// for none: `ZAPSPACE_TELEGRAM_API_ID` and `ZAPSPACE_TELEGRAM_API_HASH`, read when
+    /// the program is compiled. They are never in the repository. `None` in a build that
+    /// was given none, or something that cannot be them: such a build asks the user.
+    pub fn built_in() -> Option<Self> {
+        let id = option_env!("ZAPSPACE_TELEGRAM_API_ID")?;
+        let hash = option_env!("ZAPSPACE_TELEGRAM_API_HASH")?;
+        Self::parse(&format!("{id}:{hash}"))
+    }
 }
 
 impl fmt::Debug for AppKeys {

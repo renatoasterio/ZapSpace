@@ -1,8 +1,10 @@
 //! The Telegram channel: a personal account, through Telegram's own API.
 //!
-//! The account is the user's own, entered with the values of an application the user
-//! registered with Telegram (`api_id` and `api_hash`): nothing of the kind is built
-//! into the program. Secret chats and calls are not part of it.
+//! The account is the user's own. Telegram asks every program for the values of an
+//! application registered with it (`api_id` and `api_hash`): a build that was given
+//! them when compiled uses its own, and entering an account asks for none; a build
+//! without them asks the user for theirs. They are never in the repository. Secret
+//! chats and calls are not part of it.
 
 #![forbid(unsafe_code)]
 
@@ -38,9 +40,16 @@ pub struct TelegramBackend {
 }
 
 impl TelegramBackend {
+    /// With the application's values this build carries, when it carries any.
     pub fn new() -> Self {
-        Self::default()
+        Self { shared: Arc::new(session::Shared::with(store::AppKeys::built_in())) }
     }
+}
+
+/// Whether this build carries the application's values, so that an account is entered
+/// without asking the user for any.
+pub fn has_built_in_app() -> bool {
+    store::AppKeys::built_in().is_some()
 }
 
 impl Backend for TelegramBackend {

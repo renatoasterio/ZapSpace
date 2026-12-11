@@ -66,7 +66,7 @@ Sem `--demo`, a janela abre os seus dados de verdade, os mesmos da ferramenta de
 
 ## Telegram: a sua conta junto dos números
 
-Em **Adicionar**, escolha **Telegram**, dê um nome e uma cor e clique em **Continuar**. Na primeira vez o ZapSpace pede o `api_id` e o `api_hash`, que você cria em my.telegram.org; depois mostra um QR code para ler no celular (Telegram > Configurações > Dispositivos > Conectar dispositivo). **Entrar com o número de telefone** troca o QR code pelo número, pelo código que o Telegram manda e, se a conta tiver, pela senha da verificação em duas etapas. O passo a passo está em [Telegram](TELEGRAM.md).
+Em **Adicionar**, escolha **Telegram**, dê um nome e uma cor e clique em **Continuar**. O ZapSpace mostra um QR code para ler no celular (Telegram > Configurações > Dispositivos > Conectar dispositivo). **Entrar com o número de telefone** troca o QR code pelo número, pelo código que o Telegram manda e, se a conta tiver, pela senha da verificação em duas etapas. O passo a passo está em [Telegram](TELEGRAM.md).
 
 A conta aparece na barra de contas como qualquer número, com um **@** no canto do bloco; em **Todas**, as conversas dela trazem a mesma marca. O que muda numa conversa do Telegram:
 
@@ -98,7 +98,7 @@ Vincula um número mostrando o QR code no terminal. Para digitar um código no c
 cargo run --release -p zapspace-cli -- link --telegram --label Pessoal
 ```
 
-Vincula uma conta do Telegram: pede o `api_id` e o `api_hash` na primeira vez e mostra o QR code. Com `--phone` e o número completo, pede no terminal o código que o Telegram manda e, se a conta tiver, a senha da verificação em duas etapas. O que é segredo é digitado sem aparecer na tela.
+Vincula uma conta do Telegram: mostra o QR code. Com `--phone` e o número completo, pede no terminal o código que o Telegram manda e, se a conta tiver, a senha da verificação em duas etapas. O que é segredo é digitado sem aparecer na tela.
 
 ```bash
 cargo run --release -p zapspace-cli -- run

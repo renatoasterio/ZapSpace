@@ -10,7 +10,7 @@ Este documento diz o que funciona, o que fica de fora, como conectar a conta e o
 
 - É a API que o próprio Telegram abre para aplicativos de terceiros (MTProto), falada por uma biblioteca em Rust (`grammers`). Não há navegador embutido nem senha guardada: o que fica no computador é a sessão, cifrada.
 - É a **sua conta**, com as suas conversas. Não é a API de bots: um bot aparece aqui como alguém com quem você conversa.
-- O Telegram exige que cada aplicativo se identifique com um `api_id` e um `api_hash`. O ZapSpace não traz nenhum embutido: **você cria os seus**, uma vez, em my.telegram.org, e eles ficam cifrados no seu computador.
+- O Telegram exige que cada aplicativo se identifique com um `api_id` e um `api_hash`. Os instaladores do ZapSpace já trazem os do próprio projeto, então **você não precisa criar nada**: entra com o QR code ou com o número de telefone. Quem compila o código por conta própria, sem esses dados, informa os seus (veja "Compilando sem os dados do projeto").
 - O ZapSpace **só envia o que você digita**. Não há envio em massa, automação nem coleta de dados de grupos e canais.
 
 ## O que funciona
@@ -37,33 +37,33 @@ Este documento diz o que funciona, o que fica de fora, como conectar a conta e o
 
 ## Privacidade
 
-- O `api_id`, o `api_hash` e a sessão ficam cifrados no computador (SQLCipher, com chave no chaveiro do sistema) e só são enviados ao Telegram. Nada passa por servidor do projeto, que não existe.
+- A sessão fica cifrada no computador (SQLCipher, com chave no chaveiro do sistema), junto com o `api_id` e o `api_hash` quando são os seus. Tudo isso só é enviado ao Telegram. Nada passa por servidor do projeto, que não existe.
+- O `api_id` do projeto identifica o aplicativo ZapSpace para o Telegram, não você: a sua conta, as suas conversas e a sua sessão não passam por quem mantém o projeto.
 - As mensagens do Telegram ficam nos servidores do Telegram e **não são cifradas de ponta a ponta** (só os chats secretos são, e eles não entram aqui). O que o ZapSpace guarda delas fica no mesmo arquivo cifrado das outras contas.
 - O código de acesso e a senha da verificação em duas etapas são usados na hora e não são guardados. Nenhum deles, nem o texto das mensagens, vai para o registro de erros.
 
 ## Como conectar a conta
 
-**1. Crie os dados do aplicativo (só na primeira vez).**
+1. No ZapSpace, clique em **Adicionar**, escolha **Telegram**, dê um nome e uma cor e clique em **Continuar**.
+2. Leia o QR code com o celular: Telegram > Configurações > Dispositivos > Conectar dispositivo. Ou clique em **Entrar com o número de telefone** e digite o número, o código que o Telegram mandar e, se pedir, a senha da verificação em duas etapas.
+
+Se o Telegram pedir para esperar (tentativas demais), a tela mostra a contagem e não tenta de novo sozinha.
+
+### Compilando sem os dados do projeto
+
+O `api_id` e o `api_hash` do projeto não ficam no repositório: entram na hora de compilar, pelas variáveis `ZAPSPACE_TELEGRAM_API_ID` e `ZAPSPACE_TELEGRAM_API_HASH`. Uma compilação feita sem elas pede os dados a quem usa, e o mesmo acontece se um dia o Telegram deixar de aceitar os do projeto:
 
 1. Abra https://my.telegram.org e entre com o número da sua conta (o Telegram manda um código pelo próprio aplicativo).
 2. Clique em **API development tools**.
 3. Preencha **App title** e **Short name** com o que quiser (por exemplo, "Meu ZapSpace") e crie o aplicativo.
-4. Guarde o **App api_id** (um número) e o **App api_hash** (32 letras e números). Eles são seus: não publique nem empreste.
-
-**2. Adicione a conta.**
-
-1. No ZapSpace, clique em **Adicionar**, escolha **Telegram**, dê um nome e uma cor e clique em **Continuar**.
-2. Informe o `api_id` e o `api_hash`.
-3. Leia o QR code com o celular: Telegram > Configurações > Dispositivos > Conectar dispositivo. Ou clique em **Entrar com o número de telefone** e digite o número, o código que o Telegram mandar e, se pedir, a senha da verificação em duas etapas.
-
-Uma segunda conta do Telegram pode usar os mesmos dados da primeira: a opção já vem marcada. Se o Telegram pedir para esperar (tentativas demais), a tela mostra a contagem e não tenta de novo sozinha.
+4. Informe no ZapSpace o **App api_id** (um número) e o **App api_hash** (32 letras e números). Eles são seus: não publique nem empreste. Ficam cifrados no computador, e uma segunda conta do Telegram pode usar os mesmos da primeira.
 
 Para sair, remova a conta no ZapSpace ou encerre a sessão pelo celular, em Configurações > Dispositivos: a conta aparece como desvinculada e pede para entrar de novo.
 
 ## Riscos
 
 - Como no WhatsApp, é um cliente de terceiros. O Telegram observa contas que entram por aplicativos não oficiais e pode restringi-las, e isso está fora do controle deste projeto.
-- O `api_id` é de quem o criou, e é quem responde por ele perante os termos da API do Telegram.
+- O `api_id` é de quem o criou, e é quem responde por ele perante os termos da API do Telegram. Nos instaladores ele é do projeto e é o mesmo para todos: se o Telegram o restringir, as contas de todos param de entrar até que cada um informe um `api_id` próprio ou o projeto troque o seu.
 - A biblioteca é anterior à versão 1.0 e acompanha um protocolo que muda. Uma mudança do Telegram pode parar a conta até o ZapSpace ser atualizado.
 
 ## Antes de confiar: o que conferir com a conta de verdade
@@ -79,7 +79,7 @@ O adaptador foi testado contra um Telegram simulado, sem rede. Com uma conta de 
 - [ ] Responder citando, encaminhar, editar, apagar para todos e reagir, nos dois sentidos.
 - [ ] Subir uma conversa longa traz o histórico antigo, página a página.
 - [ ] Desligar e ligar o Wi-Fi: a conta volta sozinha e não perde o que chegou no intervalo.
-- [ ] Encerrar a sessão pelo celular: a conta aparece como desvinculada; entrar de novo não pede o `api_id`.
+- [ ] Encerrar a sessão pelo celular: a conta aparece como desvinculada; entrar de novo vai direto ao QR code.
 - [ ] Num grupo: quem escreveu, menções, entradas e saídas, e tópicos de um supergrupo.
 - [ ] Num canal: postagens, visualizações, a mensagem patrocinada, entrar e sair, e um canal aberto sem estar inscrito.
 - [ ] Num bot: **Iniciar**, um botão com resposta, um botão de link, o teclado de respostas e a lista de comandos.
@@ -91,7 +91,7 @@ O adaptador foi testado contra um Telegram simulado, sem rede. Com uma conta de 
 cargo run --release -p zapspace-cli -- link --telegram --label Pessoal
 ```
 
-Vincula uma conta do Telegram pelo terminal: pede o `api_id` e o `api_hash` na primeira vez e mostra o QR code. Com `--phone` e o número completo, pede o código e a senha no lugar do QR code. O que é segredo é digitado sem aparecer na tela.
+Vincula uma conta do Telegram pelo terminal: mostra o QR code (numa compilação sem os dados do projeto, pede antes o `api_id` e o `api_hash`). Com `--phone` e o número completo, pede o código e a senha no lugar do QR code. O que é segredo é digitado sem aparecer na tela.
 
 ## Para quem mexe no código
 

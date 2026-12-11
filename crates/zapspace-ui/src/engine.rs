@@ -232,6 +232,12 @@ impl Control {
     pub fn pretends(&self) -> bool {
         self.pretend_telegram.is_some()
     }
+
+    /// Whether a Telegram account is entered without asking for the values of an
+    /// application: the program carries its own. The demo plays one that does.
+    pub fn telegram_app_built_in(&self) -> bool {
+        self.pretends() || zapspace_tg::has_built_in_app()
+    }
 }
 
 /// What is said when a Telegram account is asked for and this build has no way to run one.
@@ -943,6 +949,8 @@ async fn open_demo(
 const TELEGRAM_COLOR: Rgb = Rgb(0x3d, 0x8b, 0xfd);
 /// What the demo's pretend Telegram takes. Made up: they open nothing anywhere.
 pub const DEMO_APP: &str = "123456:0123456789abcdef0123456789abcdef";
+/// Values the demo's pretend Telegram refuses.
+const DEMO_BAD_APP: &str = "111111:00000000000000000000000000000000";
 pub const DEMO_CODE: &str = "12345";
 pub const DEMO_PASSWORD: &str = "zapspace";
 
@@ -961,7 +969,8 @@ fn pretend_login() -> MockLogin {
     MockLogin {
         code: DEMO_CODE.to_owned(),
         password: Some((DEMO_PASSWORD.to_owned(), Some("nome do aplicativo, em minúsculas".to_owned()))),
-        bad_credential: Some(format!("111111:{}", "0".repeat(32))),
+        bad_credential: Some(DEMO_BAD_APP.to_owned()),
+        built_in: Some(DEMO_APP.to_owned()),
         banned_phone: Some("5511900000000".to_owned()),
         ..MockLogin::default()
     }
@@ -1371,7 +1380,8 @@ fn asks(state: &LinkState, wanted: impl Fn(&LoginAsk) -> bool) -> bool {
 async fn pretend_entry(workspace: &Workspace, step: TelegramStep) -> Result<(), Box<dyn Error>> {
     use zapspace_model::LoginProblem;
 
-    let credential = (step != TelegramStep::Credentials).then(|| Secret::new(DEMO_APP));
+    // The values are only asked for when the ones the program carries are refused.
+    let credential = (step == TelegramStep::Credentials).then(|| Secret::new(DEMO_BAD_APP));
     let handle = workspace.add_telegram_account("Telegram pessoal", ACCOUNT_COLORS[3], credential).await?;
     if step == TelegramStep::Credentials {
         return Ok(wait_for(&handle, |state| asks(state, |ask| ask.step == LoginStep::Credentials)).await?);

@@ -116,7 +116,8 @@ pub struct ZapApp {
 
 impl ZapApp {
     pub fn new(mut model: Model, inbox: Receiver<Msg>, control: Control, updates: Updater, options: Options) -> Self {
-        let dialogs = dialogs::Dialogs::default();
+        let mut dialogs = dialogs::Dialogs::default();
+        dialogs.app_built_in = control.telegram_app_built_in();
         model.show = options.show;
         if let Some(text) = &options.search {
             model.search = text.clone();

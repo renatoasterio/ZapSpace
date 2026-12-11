@@ -133,7 +133,7 @@ pub fn ask_hidden(label: &str) -> io::Result<Zeroizing<String>> {
 /// Why the last answer of a login was not taken, for people.
 pub fn login_problem_text(problem: LoginProblem) -> String {
     match problem {
-        LoginProblem::BadCredentials => "O Telegram não reconheceu o api_id e o api_hash.".into(),
+        LoginProblem::BadCredentials => "O Telegram não aceitou os dados do aplicativo (api_id e api_hash).".into(),
         LoginProblem::BadPhone => "O Telegram não reconheceu esse número.".into(),
         LoginProblem::Banned => "Esse número foi banido pelo Telegram.".into(),
         LoginProblem::WrongCode => "Código errado.".into(),

@@ -182,7 +182,7 @@ async fn answer(ask: &LoginAsk, phone: Option<&str>) -> Option<LoginInput> {
     match &ask.step {
         LoginStep::Credentials => {
             println!();
-            println!("O Telegram pede os valores do seu próprio aplicativo, criados em https://my.telegram.org");
+            println!("Esta versão precisa dos valores de um aplicativo seu, criados em https://my.telegram.org");
             println!("(API development tools). Eles ficam guardados, cifrados, só neste computador.");
             let id = typed("api_id", false).await?;
             let hash = typed("api_hash (não aparece na tela)", true).await?;

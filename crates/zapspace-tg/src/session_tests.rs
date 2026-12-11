@@ -452,6 +452,34 @@ async fn values_given_when_the_account_was_added_are_used_at_once() {
 }
 
 #[tokio::test]
+async fn a_program_that_carries_the_values_asks_for_none() {
+    let wire = line();
+    wire.on(|request: &tl::functions::auth::ExportLoginToken| {
+        assert_eq!((request.api_id, request.api_hash.as_str()), (4242, HASH));
+        Ok(token())
+    });
+    let own = Arc::new(Shared::with(AppKeys::parse(&format!("4242:{HASH}"))));
+    let mut run = start_with(Folder::new(), wire, Arc::clone(&own), None);
+    assert!(
+        run.until(|event| asked(event.clone_state()).map(|_| panic!("asked")).or(shown(event)))
+            .await
+            .starts_with("tg://")
+    );
+
+    // When the service takes them no more, the user's own are asked for, and used.
+    let refusing = line();
+    refusing.on(|_: &tl::functions::auth::ExportLoginToken| Err(rpc(400, "API_ID_PUBLISHED_FLOOD")));
+    let mut run = start_with(Folder::new(), refusing, own, None);
+    assert_eq!(run.until(asked).await, (LoginStep::Credentials, Some(LoginProblem::BadCredentials)));
+    run.wire.on(|request: &tl::functions::auth::ExportLoginToken| {
+        assert_eq!(request.api_id, 777);
+        Ok(token())
+    });
+    run.tell(Command::Login(LoginInput::Credentials(Secret::new(format!("777:{HASH}"))))).await;
+    assert!(run.until(shown).await.starts_with("tg://"));
+}
+
+#[tokio::test]
 async fn values_the_service_refuses_are_forgotten_and_asked_again() {
     let wire = line();
     wire.on(|_: &tl::functions::auth::ExportLoginToken| Err(rpc(400, "API_ID_INVALID")));

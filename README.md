@@ -99,7 +99,7 @@ O ZapSpace conversa com o WhatsApp pela biblioteca [`whatsapp-rust`](https://cra
 - O ZapSpace só envia o que **você** digita. Não existe envio em massa nem automação, e não deve passar a existir.
 - Para um uso profissional que não possa correr esse risco, o caminho é a API oficial (WhatsApp Business Platform).
 
-Uma conta do Telegram usa a **API do Telegram**, com os dados de aplicativo (`api_id` e `api_hash`) que você mesmo cria. Também ali o ZapSpace é um cliente de terceiros, e o Telegram pode restringir contas que entram por eles. Os detalhes estão em [Telegram](docs/TELEGRAM.md).
+Uma conta do Telegram usa a **API do Telegram**, com os dados de aplicativo (`api_id` e `api_hash`) do próprio projeto, que já vêm nos instaladores. Também ali o ZapSpace é um cliente de terceiros, e o Telegram pode restringir contas que entram por eles. Os detalhes estão em [Telegram](docs/TELEGRAM.md).
 
 O ZapSpace é um projeto independente. Não é afiliado, endossado nem mantido pelo WhatsApp, pela Meta ou pelo Telegram. "WhatsApp" e "Telegram" são marcas registradas de seus donos.
 
@@ -183,7 +183,7 @@ Abra o ZapSpace, clique em **Adicionar**, dê um nome e uma cor à conta e leia 
 
 ### Conectar uma conta do Telegram
 
-Clique em **Adicionar**, escolha **Telegram**, dê um nome e uma cor e informe o `api_id` e o `api_hash` que você cria em my.telegram.org. Depois leia o QR code no celular (Telegram > Configurações > Dispositivos > Conectar dispositivo) ou entre com o número de telefone, o código e, se a conta tiver, a senha da verificação em duas etapas. O passo a passo está em [Telegram](docs/TELEGRAM.md).
+Clique em **Adicionar**, escolha **Telegram**, dê um nome e uma cor e leia o QR code no celular (Telegram > Configurações > Dispositivos > Conectar dispositivo) ou entre com o número de telefone, o código e, se a conta tiver, a senha da verificação em duas etapas. O passo a passo está em [Telegram](docs/TELEGRAM.md).
 
 Na primeira vez o macOS cria o item **"ZapSpace"** no Chaveiro e pode pedir permissão. Os dados ficam em:
 
@@ -228,7 +228,7 @@ No Windows e no Linux, use **Ctrl** onde a tabela diz **⌘**.
 - O programa **se recusa a gravar** se o SQLite da compilação não for SQLCipher, em vez de gravar em claro sem avisar.
 - O log nunca contém texto de mensagem. No Mac ele fica em `~/Library/Logs/ZapSpace/zapspace.log`, legível só pelo seu usuário; os caminhos do Windows e do Linux estão na tabela de [Vincular um número](#vincular-um-número).
 - Não há telemetria nem servidor do projeto: o aplicativo fala com o WhatsApp, com o Telegram quando há uma conta dele conectada e, quando você pede a prévia de um link, com o site do link.
-- Numa conta do Telegram, o `api_id`, o `api_hash` e a sessão ficam cifrados no computador e só são enviados ao Telegram. As mensagens do Telegram ficam nos servidores dele e não são cifradas de ponta a ponta; chats secretos não entram. Não há opção de esconder leitura, "digitando" ou presença numa conta do Telegram, porque os termos da API proíbem.
+- Numa conta do Telegram, a sessão fica cifrada no computador e só é enviada ao Telegram. As mensagens do Telegram ficam nos servidores dele e não são cifradas de ponta a ponta; chats secretos não entram. Não há opção de esconder leitura, "digitando" ou presença numa conta do Telegram, porque os termos da API proíbem.
 
 Para avisar de uma falha de segurança, veja [SECURITY.md](SECURITY.md).
 

@@ -29,6 +29,11 @@ pub struct Shared {
 }
 
 impl Shared {
+    /// Starting with the values the program itself carries, when it carries any.
+    pub fn with(keys: Option<AppKeys>) -> Self {
+        Self { keys: Mutex::new(keys) }
+    }
+
     fn keys(&self) -> Option<AppKeys> {
         self.keys.lock().ok()?.clone()
     }
