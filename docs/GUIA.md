@@ -64,6 +64,20 @@ Atalhos: **⌘0** mostra todas as contas, **⌘1 a ⌘9** uma conta, **Ctrl+Tab*
 
 Sem `--demo`, a janela abre os seus dados de verdade, os mesmos da ferramenta de linha de comando (`~/Library/Application Support/ZapSpace`). Na primeira vez o macOS cria o item **"ZapSpace"** no Chaveiro e pode pedir permissão. `--help` lista as opções para experimentar sem ninguém na frente da janela: `--open`, `--shot` (grava uma imagem), `--theme`, `--history`, `--demo-qr`, `--demo-vazio`, `--demo-atualizacao` (finge que saiu uma versão nova, sem baixar nada), `--play` (segue um roteiro de cliques e teclas, para conferir telas) e outras.
 
+## Telegram: a sua conta junto dos números
+
+Em **Adicionar**, escolha **Telegram**, dê um nome e uma cor e clique em **Continuar**. Na primeira vez o ZapSpace pede o `api_id` e o `api_hash`, que você cria em my.telegram.org; depois mostra um QR code para ler no celular (Telegram > Configurações > Dispositivos > Conectar dispositivo). **Entrar com o número de telefone** troca o QR code pelo número, pelo código que o Telegram manda e, se a conta tiver, pela senha da verificação em duas etapas. O passo a passo está em [Telegram](TELEGRAM.md).
+
+A conta aparece na barra de contas como qualquer número, com um **@** no canto do bloco; em **Todas**, as conversas dela trazem a mesma marca. O que muda numa conversa do Telegram:
+
+- Não há ligações, status nem as configurações de privacidade do WhatsApp: o que a conta não faz não aparece.
+- **Nova conversa** é pelo @nome de usuário (também serve um endereço `t.me/nome`) ou pelo número de quem permite ser achado por ele.
+- **O histórico vem quando você pede.** Cada conversa chega com a última mensagem; subir a conversa busca o que é mais antigo.
+- **Canais.** Onde só administradores publicam, a caixa de texto dá lugar a um aviso. Cada postagem mostra quantas pessoas viram, e as mensagens marcadas como **Patrocinado** são as que o próprio Telegram exibe no canal. Um canal aberto sem estar inscrito traz o botão **Entrar no canal**.
+- **Bots.** Os botões ficam sob a mensagem e o teclado de respostas prontas, sobre a caixa de texto. Digitar **/** lista os comandos do bot. Um bot com quem você nunca falou traz o botão **Iniciar**.
+- **Supergrupos com tópicos** aparecem numa conversa só, com o nome do tópico em cada mensagem.
+- **Leitura, "digitando" e presença** seguem as regras do Telegram: não há como escondê-las numa conta dele.
+
 ## Linha de comando
 
 A ferramenta `zapspace` usa os mesmos dados da janela e serve para testar o motor sem interface.
@@ -79,6 +93,12 @@ cargo run --release -p zapspace-cli -- link --label Pessoal
 ```
 
 Vincula um número mostrando o QR code no terminal. Para digitar um código no celular, use `--phone` com o número completo (código do país e DDD). Em terminal de fundo claro, acrescente `--light-background`.
+
+```bash
+cargo run --release -p zapspace-cli -- link --telegram --label Pessoal
+```
+
+Vincula uma conta do Telegram: pede o `api_id` e o `api_hash` na primeira vez e mostra o QR code. Com `--phone` e o número completo, pede no terminal o código que o Telegram manda e, se a conta tiver, a senha da verificação em duas etapas. O que é segredo é digitado sem aparecer na tela.
 
 ```bash
 cargo run --release -p zapspace-cli -- run

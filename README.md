@@ -29,6 +29,7 @@ Escrito em Rust, sem Electron e sem navegador: abre rápido e usa pouca memória
 
 O ZapSpace é um cliente de WhatsApp para computador (macOS, Windows e Linux) feito para quem atende por mais de um número. Em vez de um navegador aberto para cada conta, ou de trocar de perfil o dia inteiro, todos os números ficam conectados ao mesmo tempo num aplicativo só:
 
+- **Telegram junto.** Uma conta pessoal do Telegram entra como mais uma conta, pela API do Telegram: conversas privadas, grupos, canais e bots na mesma lista dos números de WhatsApp. Veja [Telegram](docs/TELEGRAM.md).
 - **Todas as contas numa lista.** As conversas de todos os números aparecem juntas, cada uma com a etiqueta e a cor da conta. Um clique mostra só um número.
 - **Impossível responder pelo número errado sem perceber.** O cabeçalho diz "via Empresa", a caixa de texto diz "Escrever como Empresa" e os seus balões têm a cor da conta.
 - **Nativo e leve.** Um único processo em Rust. No modo de demonstração, com três contas e uma conversa aberta, a janela ocupa perto de 68 MiB de memória e, parada, não gasta CPU.
@@ -40,6 +41,7 @@ O ZapSpace é um cliente de WhatsApp para computador (macOS, Windows e Linux) fe
 | | |
 | --- | --- |
 | **Contas** | Várias contas conectadas ao mesmo tempo, vinculadas por QR code ou por código; nome, cor e **som de mensagem** por conta; pausar, reconectar e remover |
+| **Telegram** | Uma **conta pessoal do Telegram**, pela API do Telegram: entrar por QR code ou por telefone, código e senha; conversas privadas, grupos, supergrupos com tópicos, **canais** (com visualizações e as mensagens patrocinadas) e **bots** (botões, teclado de respostas e comandos); histórico sob demanda. O que fica de fora e o passo a passo estão em [Telegram](docs/TELEGRAM.md) |
 | **Conversas** | Lista unificada, que **encolhe para só as fotos** (privacidade ao compartilhar a tela), filtros Tudo / Não lidas / Grupos, fixar sem limite, silenciar, rascunho por conversa, iniciar conversa por número; **menu de botão direito** na lista (marcar como lida, fixar, silenciar, dados, apagar) e, num grupo, **sair e excluir o grupo** |
 | **Busca** | Pesquisa na lista de conversas e **busca dentro da conversa (⌘F)** pelo histórico inteiro, sem diferenciar acentos nem maiúsculas |
 | **Mensagens** | Texto, **responder citando uma mensagem** (dois cliques ou arrastar para a direita), reações (lista completa de emojis com busca), editar, encaminhar ou **apagar para todos várias de uma vez**, menções com **@** em grupos (também na legenda de um anexo), **enviar um contato**, ver **quem leu** uma mensagem sua, links clicáveis |
@@ -97,7 +99,9 @@ O ZapSpace conversa com o WhatsApp pela biblioteca [`whatsapp-rust`](https://cra
 - O ZapSpace só envia o que **você** digita. Não existe envio em massa nem automação, e não deve passar a existir.
 - Para um uso profissional que não possa correr esse risco, o caminho é a API oficial (WhatsApp Business Platform).
 
-O ZapSpace é um projeto independente. Não é afiliado, endossado nem mantido pelo WhatsApp ou pela Meta. "WhatsApp" é marca registrada de seus donos.
+Uma conta do Telegram usa a **API do Telegram**, com os dados de aplicativo (`api_id` e `api_hash`) que você mesmo cria. Também ali o ZapSpace é um cliente de terceiros, e o Telegram pode restringir contas que entram por eles. Os detalhes estão em [Telegram](docs/TELEGRAM.md).
+
+O ZapSpace é um projeto independente. Não é afiliado, endossado nem mantido pelo WhatsApp, pela Meta ou pelo Telegram. "WhatsApp" e "Telegram" são marcas registradas de seus donos.
 
 ## Experimente em um minuto, sem conta nenhuma
 
@@ -177,6 +181,10 @@ packaging/linux/build-deb.sh 0.2.0 target/release target/installer
 
 Abra o ZapSpace, clique em **Adicionar**, dê um nome e uma cor à conta e leia o QR code no celular: WhatsApp > Configurações > Aparelhos conectados > Conectar um aparelho. Também dá para digitar um código no celular em vez de ler o QR code.
 
+### Conectar uma conta do Telegram
+
+Clique em **Adicionar**, escolha **Telegram**, dê um nome e uma cor e informe o `api_id` e o `api_hash` que você cria em my.telegram.org. Depois leia o QR code no celular (Telegram > Configurações > Dispositivos > Conectar dispositivo) ou entre com o número de telefone, o código e, se a conta tiver, a senha da verificação em duas etapas. O passo a passo está em [Telegram](docs/TELEGRAM.md).
+
 Na primeira vez o macOS cria o item **"ZapSpace"** no Chaveiro e pode pedir permissão. Os dados ficam em:
 
 | Sistema | Contas e conversas (cifradas) | Registro de erros |
@@ -219,7 +227,8 @@ No Windows e no Linux, use **Ctrl** onde a tabela diz **⌘**.
 - Tudo o que vai para o disco é criptografado com SQLCipher: mensagens, contatos, fotos de perfil e as chaves do aparelho vinculado. A chave mestra fica no chaveiro do sistema (Chaveiro do macOS, Gerenciador de Credenciais do Windows, chaveiro da sessão no Linux), e cada conta usa uma chave derivada.
 - O programa **se recusa a gravar** se o SQLite da compilação não for SQLCipher, em vez de gravar em claro sem avisar.
 - O log nunca contém texto de mensagem. No Mac ele fica em `~/Library/Logs/ZapSpace/zapspace.log`, legível só pelo seu usuário; os caminhos do Windows e do Linux estão na tabela de [Vincular um número](#vincular-um-número).
-- Não há telemetria nem servidor do projeto: o aplicativo fala com o WhatsApp e, quando você pede a prévia de um link, com o site do link.
+- Não há telemetria nem servidor do projeto: o aplicativo fala com o WhatsApp, com o Telegram quando há uma conta dele conectada e, quando você pede a prévia de um link, com o site do link.
+- Numa conta do Telegram, o `api_id`, o `api_hash` e a sessão ficam cifrados no computador e só são enviados ao Telegram. As mensagens do Telegram ficam nos servidores dele e não são cifradas de ponta a ponta; chats secretos não entram. Não há opção de esconder leitura, "digitando" ou presença numa conta do Telegram, porque os termos da API proíbem.
 
 Para avisar de uma falha de segurança, veja [SECURITY.md](SECURITY.md).
 
@@ -233,22 +242,24 @@ O autor usa o aplicativo com contas reais no dia a dia, no Mac, mas nem tudo pas
 - O **menu de botão direito** da lista, **sair e excluir grupo** e o **som por número** foram conferidos no Mac com conta real.
 - **Enviar contato**, **menção na legenda de um anexo**, **Dados da mensagem** (quem leu), o aviso de **grupo só de administradores** e o acerto de **não lidas ao responder pelo celular** foram testados só contra o simulado.
 - As **configurações da conta** (privacidade, bloqueados, nome e recado) foram testadas só contra o simulado. Apagar conversa no WhatsApp funciona com conta real.
+- O **Telegram** foi testado contra um serviço simulado. Com uma conta de verdade só rodou o protótipo que veio antes do adaptador, com a mesma biblioteca. A lista do que conferir ao vincular a primeira conta está em [Telegram](docs/TELEGRAM.md).
 - **Macs Intel** e versões antigas do macOS não foram testados.
 - A busca dentro da conversa acha palavras inteiras ou o começo da última palavra, não trechos no meio de uma palavra.
 
 ## Como é feito
 
-Um workspace Cargo com nove crates. O motor não depende da interface, e tudo é testado contra um WhatsApp falso em memória, sem rede. O mesmo código compila nos três sistemas; o que é de cada um fica atrás de `cfg`.
+Um workspace Cargo com dez crates. O motor não depende da interface, e tudo é testado contra um WhatsApp falso em memória, sem rede. O mesmo código compila nos três sistemas; o que é de cada um fica atrás de `cfg`.
 
 | Crate | Papel |
 | --- | --- |
 | `zapspace-model` | Tipos de domínio: conta, conversa, mensagem |
 | `zapspace-store` | Arquivo criptografado de uma conta: SQLCipher, busca de texto (FTS5), caixa de saída, figurinhas |
 | `zapspace-wa` | A fronteira com o WhatsApp: trait `Backend`, WhatsApp falso para testes e o adaptador do `whatsapp-rust` |
+| `zapspace-tg` | Uma conta do Telegram, pela API do Telegram (biblioteca `grammers`): o mesmo trait `Backend`, com a sessão no SQLCipher |
 | `zapspace-core` | O motor: contas, supervisão das conexões, notificações, chaves |
 | `zapspace-media` | Prepara anexos: fotos, vídeo, áudio, miniaturas, figurinhas |
 | `zapspace-editor` | O editor de fotos, sem interface |
-| `zapspace-cli` | Ferramenta de linha de comando `zapspace` (demo, link, run) |
+| `zapspace-cli` | Ferramenta de linha de comando `zapspace` (demo, link, link --telegram, run) |
 | `zapspace-ui` | A janela, em egui |
 | `zapspace-webcam` | Auxiliar das ligações de vídeo no Windows e no Linux: abre a webcam e codifica e decodifica H.264 |
 

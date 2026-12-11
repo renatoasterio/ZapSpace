@@ -29,6 +29,7 @@ Written in Rust, with no Electron and no browser: it opens fast and uses little 
 
 ZapSpace is a desktop WhatsApp client (macOS, Windows and Linux) made for people who answer on more than one number. Instead of one browser per account, or switching profiles all day, every number stays connected at the same time in a single app:
 
+- **Telegram too.** A personal Telegram account becomes one more account, through the Telegram API: private chats, groups, channels and bots in the same list as your WhatsApp numbers. See [Telegram](docs/TELEGRAM.md) (in Portuguese).
 - **All accounts in one list.** Chats from every number appear together, each tagged with its account's name and color. One click narrows the list to a single number.
 - **You cannot answer from the wrong number without noticing.** The header says which account you are writing from, the text box repeats it, and your bubbles take the account's color.
 - **Native and light.** One Rust process. In demo mode, with three accounts and a chat open, the window uses about 68 MiB of memory and no CPU while idle.
@@ -95,7 +96,9 @@ ZapSpace talks to WhatsApp through [`whatsapp-rust`](https://crates.io/crates/wh
 - ZapSpace only sends what **you** type. There is no bulk sending and no automation, and there should never be.
 - If your work cannot take that risk, use the official API (WhatsApp Business Platform).
 
-ZapSpace is an independent project. It is not affiliated with, endorsed by or maintained by WhatsApp or Meta. "WhatsApp" is a trademark of its owners.
+A Telegram account uses the **Telegram API**, with application values (`api_id` and `api_hash`) that you create yourself. There too ZapSpace is a third-party client, and Telegram may restrict accounts that sign in through one. Details are in [Telegram](docs/TELEGRAM.md) (in Portuguese).
+
+ZapSpace is an independent project. It is not affiliated with, endorsed by or maintained by WhatsApp, Meta or Telegram. "WhatsApp" and "Telegram" are trademarks of their owners.
 
 ## Try it in a minute, without any account
 
@@ -217,7 +220,8 @@ On Windows and Linux, use **Ctrl** where the table says **⌘**.
 - Everything written to disk is encrypted with SQLCipher: messages, contacts, profile pictures and the linked device's keys. The master key is kept in the system's keyring (macOS Keychain, Windows Credential Manager, the session keyring on Linux), and each account uses a derived key.
 - The app **refuses to write** if the SQLite it was built with is not SQLCipher, rather than silently storing plain text.
 - Logs never contain message text. On the Mac they live in `~/Library/Logs/ZapSpace/zapspace.log`, readable only by your user; the Windows and Linux paths are in the table under [Link a number](#link-a-number).
-- No telemetry and no project server: the app talks to WhatsApp and, when you ask for a link preview, to the linked site.
+- No telemetry and no project server: the app talks to WhatsApp, to Telegram when one of its accounts is connected and, when you ask for a link preview, to the linked site.
+- For a Telegram account, the `api_id`, the `api_hash` and the session are stored encrypted on the computer and are only ever sent to Telegram. Telegram messages live on Telegram's servers and are not end-to-end encrypted; secret chats are not supported. There is no option to hide read marks, typing or presence on a Telegram account, because the API terms forbid it.
 
 To report a security problem, see [SECURITY.md](SECURITY.md).
 
@@ -236,13 +240,14 @@ The author uses the app with real accounts every day, on the Mac, but not everyt
 
 ## How it is built
 
-A Cargo workspace of nine crates. The engine does not depend on the interface, and everything is tested against an in-memory fake WhatsApp, with no network. The same code builds on all three systems; what belongs to each one sits behind `cfg`.
+A Cargo workspace of ten crates. The engine does not depend on the interface, and everything is tested against an in-memory fake WhatsApp, with no network. The same code builds on all three systems; what belongs to each one sits behind `cfg`.
 
 | Crate | Role |
 | --- | --- |
 | `zapspace-model` | Domain types: account, chat, message |
 | `zapspace-store` | One account's encrypted archive: SQLCipher, full-text search (FTS5), outbox, stickers |
 | `zapspace-wa` | The boundary with WhatsApp: the `Backend` trait, a fake WhatsApp for tests and the `whatsapp-rust` adapter |
+| `zapspace-tg` | A Telegram account, through the Telegram API (the `grammers` library): the same `Backend` trait, with its session in SQLCipher |
 | `zapspace-core` | The engine: accounts, connection supervision, notifications, keys |
 | `zapspace-media` | Prepares attachments: photos, video, audio, thumbnails, stickers |
 | `zapspace-editor` | The photo editor, without an interface |

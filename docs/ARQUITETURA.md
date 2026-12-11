@@ -36,7 +36,8 @@ zapspace-model     tipos de domínio, sem dependências pesadas
 zapspace-store             │      arquivo criptografado de uma conta (SQLCipher + FTS5)
    ▲                       │
    │             zapspace-wa      trait Backend  ─┬─ MockBackend (WhatsApp falso, em memória)
-   │                 ▲            Command/Event   └─ WhatsAppBackend (whatsapp-rust, feature `whatsapp`)
+   │                 ▲            Command/Event   ├─ WhatsAppBackend (whatsapp-rust, feature `whatsapp`)
+   │                 │                            └─ TelegramBackend (zapspace-tg, API do Telegram)
    └────────┬────────┘
        zapspace-core          Workspace → uma tarefa (ator) por conta, supervisão, foco, notificações
             ▲
@@ -54,6 +55,34 @@ O resto do programa só conhece o trait `Backend`: "inicie uma conexão para est
 - **`WhatsAppBackend`** (feature `whatsapp`): usa o `whatsapp-rust`. A feature é opcional para que o motor e seus testes compilem em segundos, sem a pilha de protocolo.
 
 Trocar de biblioteca de protocolo mexe em um módulo só.
+
+### Mais de um serviço: `Channel` e `Capabilities`
+
+Cada conta tem um **canal** (`Channel::WhatsApp` ou `Channel::Telegram`, em `zapspace-model`), gravado em `accounts.json`. O `Workspace` recebe um backend por canal (`Backends`) e escolhe pelo canal da conta. Uma lista só com contas de WhatsApp é gravada exatamente como antes; com uma conta de outro serviço, a versão do arquivo sobe para 2, para que um ZapSpace antigo recuse a lista em vez de abrir essa conta como se fosse um número.
+
+O que cada canal sabe fazer é uma tabela estática (`Capabilities`): ligações, status, cartão de contato, figurinhas, configurações remotas, "digitando", histórico sob demanda, conversa iniciada por nome de usuário, programas, canais, e os limites de tamanho de arquivo e de texto. A janela consulta a tabela e não mostra o que o canal não faz; o backend, por sua vez, responde na hora a qualquer comando sem suporte, para que nada fique esperando.
+
+- **Credencial.** O que uma conta precisa para entrar e que não é um telefone viaja em `AccountContext.credential`, um `Secret` que não aparece em log, e `AccountHandle::start_with` entrega uma nova quando a guardada deixa de servir.
+- **Envio recusado.** `Event::Refused` leva o motivo (`TooLarge`, `NotAllowed`): o motor marca a mensagem como não enviada e a janela explica.
+
+### Telegram: `TelegramBackend` (`zapspace-tg`)
+
+Uma conta pessoal do Telegram (não um bot) entra como mais um canal, pela **API do Telegram** (MTProto), com a biblioteca `grammers` em Rust puro, presa na versão exata. O que o usuário vê, e os limites, estão em [TELEGRAM.md](TELEGRAM.md); aqui fica o desenho.
+
+- **Valores do aplicativo.** O Telegram exige um `api_id` e um `api_hash` de quem usa a API. Nada disso vai no binário nem na integração contínua: cada usuário cria os seus em my.telegram.org e os digita uma vez. Ficam em `device.db`, cifrados com a chave do aparelho, e uma segunda conta aberta na mesma execução reaproveita os da primeira. `API_ID_INVALID` apaga os guardados e volta a pedir.
+- **Entrada.** O contrato de login é o de `PairingPrompt::Ask`: valores do aplicativo, depois o QR code (`auth.exportLoginToken`, com troca de centro de dados quando o serviço manda) ou telefone, código e, se a conta tiver, a senha da verificação em duas etapas. A cada resposta a tela recebe primeiro o mesmo passo marcado como ocupado e depois o próximo passo, o mesmo com o problema, ou a conta online. Uma espera pedida pelo serviço (`FLOOD_WAIT`) vira `LoginProblem::Wait(n)` e **nunca** é tentada de novo sozinha. Um 401 numa sessão guardada esquece a sessão (os valores do aplicativo ficam) e a conta passa a `LoggedOut`; conta desativada pelo serviço vira `Blocked`, sem nova tentativa.
+- **Endereços.** `<id>@user.tg` (pessoa ou programa), `<id>@chat.tg` (grupo pequeno), `<id>@super.tg` (supergrupo, inclusive com tópicos) e `<id>@channel.tg` (canal). O `access_hash` de cada um fica na sessão (`device.db`), nunca no arquivo de mensagens. O SQL de nomes do arquivo ignora endereços `.tg` ao comparar com telefones, porque um id do Telegram pode coincidir com um número.
+- **Ids de mensagem.** O id do arquivo é o número que o Telegram deu à mensagem. Uma mensagem que sai leva o id provisório de sempre; o adaptador deriva dele o `random_id` (FNV-1a de 64 bits), então reenviar com o mesmo id não duplica, e `Event::Accepted` traz o `server_id` para o motor renomear a linha. O instante é `data × 1000 + id % 1000`: o Telegram só informa segundos, e o resto do id mantém a ordem dentro do mesmo segundo.
+- **A nota de cada mensagem** (`Message.raw`) é um formato próprio e versionado (`tg1|conversa|mensagem` e, havendo arquivo, de que tipo ele é, o id, o `access_hash`, a referência, a miniatura, o centro de dados e o tamanho), e não a mensagem serializada do protocolo, que muda a cada versão da biblioteca. É com ela que se baixa uma mídia depois de reiniciar e se encaminha uma mensagem. Referência de arquivo vencida (`FILE_REFERENCE_*`) é renovada pedindo a mensagem de novo, uma vez.
+- **Entrega sem perda.** O serviço empurra atualizações em lotes. Cada evento durável de um lote sai com o seu `Committed`; só depois de todos confirmados o adaptador grava o lugar no fluxo (`sync_update_state`). Um lote que o motor não confirmou não é marcado, e o serviço o entrega de novo na próxima conexão (o arquivo ignora o que já tem).
+- **Lista de conversas e o que é novidade.** Ao conectar, o adaptador lista as conversas (as em vista e as arquivadas; dez páginas na primeira vez, duas depois) e informa o número de não lidas que o próprio Telegram conta. Uma mensagem empurrada que já estava nessa contagem entra como `Origin::History`; uma com mais de dois minutos, como `Offline` (conta como não lida, sem aviso); as outras são `Live`.
+- **Histórico sob demanda.** O Telegram guarda o histórico; o arquivo local começa com a última mensagem de cada conversa e `Command::History` traz páginas de 50 para trás. A resposta só sai depois que a página foi gravada.
+- **Envio.** Uma fila por conta mantém a ordem. Arquivos sobem em partes de 512 KiB (`upload.saveFilePart`, ou `saveBigFilePart` acima de 10 MiB), com `Event::Progress` e cancelamento entre uma parte e outra. Encaminhar usa `messages.forwardMessages` a partir da nota; sem nota, vai o texto. Editar, apagar e reagir são confirmados por um `Event::Changes` da própria conta, ou por `ChangeRefused`.
+- **Grupos, canais e programas.** Tópicos de um supergrupo aparecem achatados numa conversa só, com o nome do tópico em cada mensagem. De um canal que a conta só está olhando o serviço não empurra nada, então a conversa aberta é consultada a cada 20 segundos. As mensagens patrocinadas de um canal vêm de `messages.getSponsoredMessages` e a janela as mostra, como os termos da API exigem; ver e clicar são informados ao serviço. Botões de um programa viram `Extra.buttons` e `Extra.keyboard`, e apertar um chama `messages.getBotCallbackAnswer`; o que este aplicativo não faz (pagamento, mini-aplicativo, jogo) aparece desabilitado.
+- **O que só existe em outros serviços** (status, ligações, busca por número, configurações do WhatsApp) é recusado na hora, com resposta, para que nada fique esperando.
+- **Fora, por decisão:** chats secretos e ligações (a biblioteca não tem, e não entram), escrever com formatação, links de convite, figurinhas animadas e bloquear usuário.
+- **Termos da API.** Não há modo de esconder leitura, "digitando" ou presença numa conta do Telegram; o nome e o ícone do aplicativo não usam a marca; a documentação diz que o aplicativo usa a API do Telegram.
+- **Testes.** Toda conversa com o serviço passa por um trait interno (`Wire`), que os testes trocam por uma linha que responde o que cada teste combina, com um arquivo de sessão de verdade numa pasta temporária. Nenhum teste usa rede.
 
 ### Entrega sem perda: `Committed` e o gancho de durabilidade
 
@@ -155,6 +184,8 @@ Regras que o motor decide sozinho, para que toda interface se comporte igual:
     device.db              identidade e sessões do protocolo (whatsapp-rust): SQLCipher
 ```
 
+Numa conta do Telegram, `device.db` guarda a sessão do protocolo (chaves de autorização, o que se sabe de cada pessoa e conversa, o lugar no fluxo de atualizações) e os valores do aplicativo, no mesmo SQLCipher e com a mesma trava.
+
 - **Chave mestra** de 256 bits no Chaveiro do macOS (item "ZapSpace"). A partir dela, HKDF-SHA256 deriva uma chave independente por conta e por finalidade (`archive`, `device`); vazar uma não diz nada sobre as outras. Chaves cruas (`x'…'`) evitam a derivação por senha, que custaria cerca de um quarto de segundo a cada conexão.
 - **Trava contra criptografia que não acontece.** O SQLite comum aceita `PRAGMA key` e **ignora, sem avisar**; o arquivo seria gravado em claro. Isso aconteceu de fato durante o desenvolvimento: compilado sozinho, `zapspace-wa` linkava o SQLite comum que o `diesel` traz, e o teste de criptografia pegou. Hoje existem três defesas: o manifesto fixa SQLCipher para todo o programa, os dois armazenamentos conferem `PRAGMA cipher_version` antes de gravar qualquer coisa (e **se recusam a abrir** se não houver resposta), e há testes que leem o cabeçalho do arquivo.
 - Chave errada falha na hora, com mensagem clara, e não danifica o arquivo.
@@ -209,6 +240,7 @@ Já verificado contra o servidor real, sem vincular nada: o aparelho descartáve
 ## 9. Riscos e limitações conhecidas
 
 - **Conta restringida ou banida.** O cliente é não oficial. Mitigação por desenho: só envia o que o usuário digita, comporta-se como o WhatsApp Web, presença online só na conta em foco. Nada disso elimina o risco.
+- **Telegram não conferido com conta real pelo adaptador.** O que rodou com uma conta de verdade foi o protótipo de risco (`prototypes/telegram-spike`): entrada, lista de conversas, envio, mídia, botões e patrocinadas, com a mesma biblioteca. O `zapspace-tg` foi escrito a partir dele e testado contra um serviço simulado; a lista do que conferir está em [TELEGRAM.md](TELEGRAM.md). A `grammers` é anterior à 1.0 e muda de API a cada versão menor, por isso fica presa numa versão exata e atrás do trait `Backend`. Como no WhatsApp, é um cliente de terceiros: o Telegram pode restringir a conta, e o `api_id` é de quem o criou.
 - **Biblioteca jovem.** O WhatsApp muda o protocolo; o estado `ClientOutdated` existe para isso, e a atualização depende da `whatsapp-rust`.
 - **Edições e revogações** (feito em 2026-12-03). O que chega: o backend traduz a mensagem de protocolo em `MessageChange` (quem pediu é o remetente do pacote, nunca o que vem escrito dentro), e o arquivo só obedece ao **autor** da mensagem; quem não é o autor não reescreve nem apaga nada, e por isso a exclusão feita por um administrador de grupo **não é aplicada** (a mensagem continua visível aqui). Editar troca o texto, a busca e a prévia da lista e marca "editada"; apagar deixa só a marca "Mensagem apagada" e remove texto, anexo, miniatura e chaves de download. O que sai: "Editar" (textos, até 14 min) e "Apagar para todos" (até 47 h, com confirmação) no menu de contexto das mensagens enviadas; nada muda aqui até o servidor aceitar, e offline o pedido é recusado na hora em vez de sair atrasado. Edições e exclusões que só existem no histórico sincronizado não são tratadas. Não validado com um WhatsApp de verdade.
 - **Ainda não tratado:** unificar a conversa de um contato que aparece por número e por LID; reações; marcador visível para mensagem que não pôde ser decifrada; nome de contato sem nome salvo (usar o nome de perfil da última mensagem); recibos de leitura gerados offline (hoje se perdem); nomes de perfil vindos do histórico; ordenação da busca em arquivos muito grandes.
