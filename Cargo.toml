@@ -2,7 +2,8 @@
 resolver = "3"
 members = ["crates/*"]
 # Third-party code carried with a fix (see vendor/README.md): not ours to lint or format.
-exclude = ["vendor"]
+# Prototypes are throwaway programs with a lock file of their own.
+exclude = ["vendor", "prototypes"]
 # `cargo build` and `cargo test` leave the window out: it pulls in a GPU stack
 # that the engine never needs. Build it with `cargo build --release -p zapspace-ui`.
 default-members = [
