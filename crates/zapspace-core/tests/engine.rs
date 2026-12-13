@@ -769,6 +769,35 @@ async fn a_saved_name_replaces_the_number_and_the_name_a_person_gave_themselves(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_group_the_account_joined_after_it_was_linked_gets_its_name() {
+    let mut h = harness().await;
+    let (account, server) = add_online(&mut h, "Pessoal").await;
+    let family = Jid::new("120363000000000041@g.us");
+    let never_opened = Jid::new("120363000000000042@g.us");
+    server.set_group_name(&family, "Asterios");
+    server.set_group_name(&never_opened, "Condomínio");
+    eventually("the names to be asked for on connecting", || server.group_names_asks() == 1).await;
+
+    // The messages of a group do not say what it is called: the server is asked.
+    server.deliver(vec![incoming(family.as_str(), "Raphael Fernandes")]);
+    let name = |jid: &Jid| account.archive().chat(jid).unwrap().and_then(|chat| chat.name);
+    eventually("the name of the group", || name(&family).as_deref() == Some("Asterios")).await;
+    assert_eq!(server.group_names_asks(), 2);
+    // A group the account is in and never wrote or heard in gets no chat for it.
+    assert_eq!(account.archive().chat(&never_opened).unwrap(), None);
+
+    // Once looked at, more messages ask nothing more.
+    server.deliver(vec![incoming(family.as_str(), "Hiago Araújo")]);
+    sleep(Duration::from_millis(200)).await;
+    assert_eq!(server.group_names_asks(), 2);
+
+    // Somebody renames it while the account is connected.
+    server.rename_group(&family, "Família Asterio");
+    eventually("the new name", || name(&family).as_deref() == Some("Família Asterio")).await;
+    h.workspace.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_account_that_knows_nobody_finds_numbers_and_asks_for_the_address_book_once() {
     let mut h = harness().await;
     let (account, server) = add_online(&mut h, "Empresa").await;
