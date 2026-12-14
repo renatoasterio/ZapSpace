@@ -138,6 +138,8 @@ pub struct Dialogs {
     /// The folder the window is about, and the name being typed for it.
     folder: Option<FolderJob>,
     folder_name: String,
+    /// The wheel of every colour, open under the swatches of the account window.
+    wheel: super::color_wheel::Picker,
 }
 
 /// What the user chose in a window this frame.
@@ -215,6 +217,7 @@ impl Default for Dialogs {
             app_built_in: false,
             folder: None,
             folder_name: String::new(),
+            wheel: super::color_wheel::Picker::default(),
         }
     }
 }
@@ -254,6 +257,7 @@ impl Dialogs {
         self.label = format!("Conta {}", existing + 1);
         self.phone.clear();
         self.color = ACCOUNT_COLORS[existing % ACCOUNT_COLORS.len()];
+        self.wheel.close();
         self.focus_name = true;
     }
 
@@ -264,6 +268,7 @@ impl Dialogs {
         self.open = Open::Edit(tab);
         self.label = account.profile.label.clone();
         self.color = account.profile.color;
+        self.wheel.close();
         self.chime = Chime::from_word(account.profile.sound.as_deref());
         self.focus_name = true;
     }
@@ -524,9 +529,7 @@ impl Dialogs {
             for channel in kinds {
                 let chosen = self.channel == channel;
                 let name = format::channel_name(channel);
-                if channel_tile(ui, palette, width, icons::of_channel(channel), name, accent, chosen).clicked()
-                    && !chosen
-                {
+                if channel_tile(ui, palette, width, channel, name, accent, chosen).clicked() && !chosen {
                     self.channel = channel;
                     self.focus_name = true;
                 }
@@ -1712,7 +1715,17 @@ impl Dialogs {
                     self.color = color;
                 }
             }
+            self.wheel.swatch(ui, palette, self.color);
         });
+        if self.wheel.is_open() {
+            ui.add_space(6.0);
+            self.wheel.show(ui, palette, &mut self.color);
+            hint(
+                ui,
+                palette,
+                "Arraste na roda para escolher a cor. O brilho se ajusta para as mensagens continuarem legíveis.",
+            );
+        }
         ui.add_space(6.0);
     }
 }
@@ -1843,7 +1856,7 @@ fn channel_tile(
     ui: &mut Ui,
     palette: &Palette,
     width: f32,
-    icon: Icon,
+    channel: Channel,
     label: &str,
     accent: Color32,
     chosen: bool,
@@ -1861,8 +1874,7 @@ fn channel_tile(
     if chosen {
         ui.painter().rect_stroke(rect, 14.0, Stroke::new(1.5, accent), egui::StrokeKind::Inside);
     }
-    let ink = if chosen { palette.chip_text(accent) } else { palette.weak };
-    icons::draw(ui.painter(), pos2(rect.center().x, rect.top() + 23.0), 19.0, icon, ink);
+    super::brand::draw(ui.painter(), pos2(rect.center().x, rect.top() + 23.0), 22.0, channel);
     let at = pos2(rect.center().x, rect.top() + 46.0);
     paint::centered_line(ui.painter(), at, label, fonts::medium(12.5), palette.text, width - 10.0);
     response.on_hover_cursor(egui::CursorIcon::PointingHand)

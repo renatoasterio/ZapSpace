@@ -2,7 +2,9 @@
 //! conversation on the right. This module owns the frame loop; the parts live next to it.
 
 mod attach;
+mod brand;
 mod chats;
+mod color_wheel;
 mod conversation;
 mod dialogs;
 mod editor;

@@ -36,7 +36,7 @@ pub fn on_color(background: Color32) -> Color32 {
     };
     let luminance =
         0.2126 * channel(background.r()) + 0.7152 * channel(background.g()) + 0.0722 * channel(background.b());
-    if luminance > 0.40 { Color32::from_rgb(0x0b, 0x14, 0x1a) } else { Color32::WHITE }
+    if luminance > 0.30 { Color32::from_rgb(0x0b, 0x14, 0x1a) } else { Color32::WHITE }
 }
 
 /// Avatar backgrounds for contacts, picked by [`crate::format::tint_index`]. White letters read on all of them.
@@ -391,6 +391,30 @@ pub fn install(ctx: &Context) {
     }
 }
 
+/// The WCAG contrast ratio of two colours: 1 (none) to 21 (black on white).
+pub fn contrast(a: Color32, b: Color32) -> f32 {
+    let luminance = |color: Color32| {
+        let channel = |value: u8| {
+            let value = f32::from(value) / 255.0;
+            if value <= 0.039_28 { value / 12.92 } else { ((value + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * channel(color.r()) + 0.7152 * channel(color.g()) + 0.0722 * channel(color.b())
+    };
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// Whether everything an account's colour is painted under still reads, in every look of the
+/// window: the messages on its bubbles, its name on its chip and the letter on its tile. The
+/// colours a user picks are held to it.
+pub fn legible(account: Color32) -> bool {
+    [Palette::plain(true), Palette::plain(false), Palette::neon()].iter().all(|palette| {
+        contrast(palette.text, palette.outgoing(account)) >= 7.0
+            && contrast(palette.chip_text(account), palette.chip_fill(account)) >= 4.5
+            && contrast(on_color(account), account) >= 3.0
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -428,19 +452,6 @@ mod tests {
                 assert_ne!(palette.outgoing(account_color(color)), palette.incoming);
             }
         }
-    }
-
-    /// The WCAG contrast ratio of two colours: 1 (none) to 21 (black on white).
-    fn contrast(a: Color32, b: Color32) -> f32 {
-        let luminance = |color: Color32| {
-            let channel = |value: u8| {
-                let value = f32::from(value) / 255.0;
-                if value <= 0.039_28 { value / 12.92 } else { ((value + 0.055) / 1.055).powf(2.4) }
-            };
-            0.2126 * channel(color.r()) + 0.7152 * channel(color.g()) + 0.0722 * channel(color.b())
-        };
-        let (a, b) = (luminance(a), luminance(b));
-        (a.max(b) + 0.05) / (a.min(b) + 0.05)
     }
 
     #[test]
