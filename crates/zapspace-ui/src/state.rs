@@ -2857,7 +2857,8 @@ impl Model {
         let Some((tab, chat)) = self.current_chat().map(|(tab, chat)| (tab, chat.clone())) else {
             return;
         };
-        if !self.caps_here().calls {
+        let caps = self.caps_here();
+        if !caps.calls || !(chat.is_person() || (chat.is_group() && caps.group_calls)) {
             return;
         }
         if chat.is_group() {

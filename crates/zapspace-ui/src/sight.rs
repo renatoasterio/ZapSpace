@@ -4,7 +4,8 @@
 //! next to this binary as `zapspace-camera`) opens the camera, encodes what it sees as
 //! H.264 and decodes what the other side sends. Linux and Windows have their own helper, in
 //! Rust, that speaks the same (the `zapspace-webcam` crate: Video4Linux2 or Media Foundation,
-//! and OpenH264). Here its pipes are joined to the channels
+//! and OpenH264). The Mac's also speaks VP8, for the services whose apps may have no H.264
+//! (Telegram), when it was built with libvpx. Here its pipes are joined to the channels
 //! the engine carries the call's pictures by, and the newest picture of each side is kept
 //! for the view to draw. Nothing is stored: the helper goes away with the call, and the
 //! camera's light with it.
@@ -15,12 +16,12 @@ use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{ColorImage, Context, TextureHandle, TextureId, TextureOptions, Vec2};
 use zapspace_model::Jid;
-use zapspace_wa::{CallVideo, CameraUnit, VideoUnit};
+use zapspace_wa::{CallVideo, CameraUnit, VideoFormat, VideoUnit};
 
 /// "ZCAM", as the helper writes it.
 const MARK: u32 = 0x4D41_435A;
@@ -97,6 +98,24 @@ pub fn helper() -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
+/// What the helper can encode and decode: H.264 always, and VP8 when the Mac's says so
+/// (`--abilities`). Asked once; the Rust helper has no VP8 and is not asked.
+fn formats(helper: &std::path::Path) -> Vec<VideoFormat> {
+    static FORMATS: OnceLock<Vec<VideoFormat>> = OnceLock::new();
+    FORMATS
+        .get_or_init(|| {
+            let vp8 = cfg!(target_os = "macos")
+                && Command::new(helper)
+                    .arg("--abilities")
+                    .stdin(Stdio::null())
+                    .stderr(Stdio::null())
+                    .output()
+                    .is_ok_and(|said| String::from_utf8_lossy(&said.stdout).trim() == "vp8=1");
+            if vp8 { vec![VideoFormat::H264, VideoFormat::Vp8] } else { vec![VideoFormat::H264] }
+        })
+        .clone()
+}
+
 fn word(bytes: &[u8]) -> u32 {
     u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
 }
@@ -132,10 +151,23 @@ fn read_step(from: &mut impl Read) -> io::Result<Step> {
             }
             let mut unit = vec![0u8; a as usize];
             from.read_exact(&mut unit)?;
-            Step::Encoded(CameraUnit { data: unit, stamp: c })
+            Step::Encoded(CameraUnit { data: unit, format: VideoFormat::H264, stamp: c })
+        }
+        6 => {
+            if a > HEAVIEST {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            let mut frame = vec![0u8; a as usize];
+            from.read_exact(&mut frame)?;
+            Step::Encoded(CameraUnit { data: frame, format: VideoFormat::Vp8, stamp: c })
         }
         2 => Step::Theirs(read_picture(from, a, b)?, (c & 3) as u8, (c >> 8 & 0xFF) as u8),
         3 => Step::Mine(read_picture(from, a, b)?),
+        // A whole picture of the camera, which this side never asks for: read past it.
+        5 => {
+            read_picture(from, a, b)?;
+            Step::Other
+        }
         4 => match a {
             1 => Step::Trouble(Trouble::Denied),
             2 => Step::Trouble(Trouble::NoCamera),
@@ -257,7 +289,9 @@ impl Sight {
     ///
     /// In a call of a `group` each person who sends pictures gets a seat, up to [`SEATS`].
     pub fn open(pretend: bool, group: bool) -> Option<(Self, CallVideo)> {
-        let mut command = Command::new(helper()?);
+        let path = helper()?;
+        let formats = formats(&path);
+        let mut command = Command::new(path);
         if pretend {
             command.arg("--pretend");
         }
@@ -276,6 +310,7 @@ impl Sight {
         let (screen, screen_out) = async_channel::bounded::<VideoUnit>(8);
         let (refresh, refresh_out) = async_channel::bounded::<()>(2);
         let (ask_in, ask) = async_channel::bounded::<()>(2);
+        let (encode_as, encode_as_out) = async_channel::bounded::<VideoFormat>(2);
 
         let (shared, pipe) = (seen.clone(), orders.clone());
         std::thread::spawn(move || {
@@ -295,7 +330,11 @@ impl Sight {
                     },
                     None => 0,
                 };
-                if !order(&pipe, b'D', &[&[unit.turns & 3 | seat << 2], &unit.data]) {
+                let letter = match unit.format {
+                    VideoFormat::H264 => b'D',
+                    VideoFormat::Vp8 => b'E',
+                };
+                if !order(&pipe, letter, &[&[unit.turns & 3 | seat << 2], &unit.data]) {
                     return;
                 }
             }
@@ -308,8 +347,17 @@ impl Sight {
                 }
             }
         });
+        let (pipe, able) = (orders.clone(), formats.clone());
+        std::thread::spawn(move || {
+            while let Ok(format) = encode_as_out.recv_blocking() {
+                let vp8 = format == VideoFormat::Vp8 && able.contains(&VideoFormat::Vp8);
+                if !order(&pipe, b'F', &[&[u8::from(vp8)]]) {
+                    return;
+                }
+            }
+        });
         let sight = Self { child, orders, seen, theirs: HashMap::new(), mine: None, camera_on: true, told: false };
-        Some((sight, CallVideo { camera, screen, refresh, ask }))
+        Some((sight, CallVideo { camera, screen, refresh, ask, formats, encode_as }))
     }
 
     /// Takes what came since the last frame. Returns the pictures of the other side (one,
@@ -426,9 +474,16 @@ mod tests {
         stream.extend([4, 5, 6, 0]);
         stream.extend(header(4, 3, 0, 0));
         stream.extend(header(4, 1, 0, 0));
+        stream.extend(header(6, 2, 1, 90));
+        stream.extend([5, 6]);
+        stream.extend(header(5, 1, 1, 0));
+        stream.extend([1, 2, 3, 0]);
         stream.extend(header(9, 0, 0, 0));
         let mut from = stream.as_slice();
-        assert_eq!(read_step(&mut from).unwrap(), Step::Encoded(CameraUnit { data: vec![7, 8, 9], stamp: 0 }));
+        assert_eq!(
+            read_step(&mut from).unwrap(),
+            Step::Encoded(CameraUnit { data: vec![7, 8, 9], format: VideoFormat::H264, stamp: 0 })
+        );
         let Step::Theirs(image, turns, seat) = read_step(&mut from).unwrap() else {
             panic!("a picture of the other side");
         };
@@ -440,6 +495,11 @@ mod tests {
         assert_eq!(image.pixels()[0].to_array(), [6, 5, 4, 255]);
         assert_eq!(read_step(&mut from).unwrap(), Step::Lost);
         assert_eq!(read_step(&mut from).unwrap(), Step::Trouble(Trouble::Denied));
+        assert_eq!(
+            read_step(&mut from).unwrap(),
+            Step::Encoded(CameraUnit { data: vec![5, 6], format: VideoFormat::Vp8, stamp: 90 })
+        );
+        assert_eq!(read_step(&mut from).unwrap(), Step::Other, "a whole picture is read past");
         assert_eq!(read_step(&mut from).unwrap(), Step::Other);
         assert!(read_step(&mut from).is_err(), "and then the stream is over");
     }
@@ -469,7 +529,7 @@ mod tests {
         let (ask_in, ask) = async_channel::bounded::<()>(2);
         let mut refreshed = 0;
         pump(stream.as_slice(), &seen, &camera_in, &ask_in, || refreshed += 1);
-        let unit = |data, stamp| CameraUnit { data, stamp };
+        let unit = |data, stamp| CameraUnit { data, format: VideoFormat::H264, stamp };
         assert_eq!((camera.try_recv().unwrap(), camera.try_recv().unwrap()), (unit(vec![0], 0), unit(vec![1], 3000)));
         assert!(camera.try_recv().is_err(), "the third had no room");
         assert_eq!(refreshed, 1);

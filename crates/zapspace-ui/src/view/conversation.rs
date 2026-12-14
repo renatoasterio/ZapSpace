@@ -705,7 +705,7 @@ fn header(ui: &mut Ui, model: &Model, palette: &Palette, who: &Who) -> Header {
             // The call buttons. A group is asked about first: it rings for everybody.
             let mut taken = glass.left();
             let group = thread.chat.is_group();
-            if who.caps.calls {
+            if who.caps.calls && (thread.chat.is_person() || (group && who.caps.group_calls)) {
                 let phone = Rect::from_center_size(pos2(glass.left() - 22.0, rect.center().y), vec2(32.0, 32.0));
                 let response = ui.interact(phone, ui.make_persistent_id("call_contact"), Sense::click());
                 response.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Ligar"));

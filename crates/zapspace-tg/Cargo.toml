@@ -23,6 +23,19 @@ libsqlite3-sys.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util"] }
 zeroize.workspace = true
 tracing.workspace = true
+# Calls: their media (WebRTC), the voice (Opus), the agreeing of their key and the
+# encryption of their signaling. The sound and the pictures come from the program
+# through async-channel; the camera's codecs are the camera's.
+str0m.workspace = true
+opus.workspace = true
+async-channel.workspace = true
+serde_json.workspace = true
+num-bigint.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+aes.workspace = true
+ctr.workspace = true
+getrandom.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

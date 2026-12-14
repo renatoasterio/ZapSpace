@@ -32,8 +32,10 @@ impl Channel {
 /// decided here, in one table, and not by asking which channel it is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Capabilities {
-    /// Voice and video calls.
+    /// Voice and video calls with a person.
     pub calls: bool,
+    /// Calls that ring for everybody of a group.
+    pub group_calls: bool,
     /// What people post for a day.
     pub status: bool,
     /// Sending someone's contact as a card.
@@ -61,6 +63,7 @@ pub struct Capabilities {
 
 const WHATSAPP: Capabilities = Capabilities {
     calls: true,
+    group_calls: true,
     status: true,
     contact_card: true,
     stickers: true,
@@ -75,7 +78,8 @@ const WHATSAPP: Capabilities = Capabilities {
 };
 
 const TELEGRAM: Capabilities = Capabilities {
-    calls: false,
+    calls: true,
+    group_calls: false,
     status: false,
     contact_card: false,
     stickers: false,
@@ -112,7 +116,9 @@ mod tests {
         assert_eq!(serde_json::from_str::<Holder>(&text).unwrap().channel, Channel::WhatsApp);
 
         let whatsapp = Channel::WhatsApp.caps();
-        assert!(whatsapp.calls && whatsapp.status && whatsapp.remote_settings && whatsapp.stickers);
+        assert!(
+            whatsapp.calls && whatsapp.group_calls && whatsapp.status && whatsapp.remote_settings && whatsapp.stickers
+        );
         assert_eq!((whatsapp.max_upload, whatsapp.max_text), (None, None));
     }
 
@@ -125,7 +131,7 @@ mod tests {
         let telegram = Channel::Telegram.caps();
         assert!(telegram.typing && telegram.history_on_demand);
         assert!(telegram.bots && telegram.channels && telegram.start_by_handle);
-        assert!(!telegram.calls && !telegram.status && !telegram.remote_settings);
+        assert!(telegram.calls && !telegram.group_calls && !telegram.status && !telegram.remote_settings);
         assert_eq!(telegram.max_text, Some(4096));
         let caps = Channel::WhatsApp.caps();
         assert!(!caps.bots && !caps.channels && !caps.start_by_handle && !caps.history_on_demand && !caps.typing);

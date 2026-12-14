@@ -592,8 +592,9 @@ pub struct CallAudio {
     pub speaker: async_channel::Sender<Vec<i16>>,
 }
 
-/// Where a call's pictures come from and go to. They travel encoded, as H.264: this
-/// crate neither opens a camera nor draws anything.
+/// Where a call's pictures come from and go to. They travel encoded, as H.264 or, for
+/// the services whose apps may have no H.264, VP8: this crate neither opens a camera nor
+/// draws anything.
 #[derive(Clone)]
 pub struct CallVideo {
     /// What the camera sees: one whole encoded picture at a time, up to thirty a second.
@@ -604,6 +605,21 @@ pub struct CallVideo {
     pub refresh: async_channel::Sender<()>,
     /// Hears when the decoder here lost its way and needs one from the other side.
     pub ask: async_channel::Receiver<()>,
+    /// What the camera can encode and the screen decode. H.264 always, first.
+    pub formats: Vec<VideoFormat>,
+    /// Asks the camera to encode in another of its `formats` (it starts in H.264). A
+    /// backend that only speaks H.264 never uses it.
+    pub encode_as: async_channel::Sender<VideoFormat>,
+}
+
+/// How a call's pictures are encoded.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum VideoFormat {
+    /// Annex-B access units; a picture that stands alone carries its parameter sets.
+    #[default]
+    H264,
+    /// One VP8 frame each.
+    Vp8,
 }
 
 impl fmt::Debug for CallVideo {
@@ -615,8 +631,10 @@ impl fmt::Debug for CallVideo {
 /// One encoded picture of the camera.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CameraUnit {
-    /// An Annex-B access unit. A picture that stands alone carries its parameter sets.
+    /// An Annex-B access unit (a picture that stands alone carries its parameter sets),
+    /// or a VP8 frame: `format` says which.
     pub data: Vec<u8>,
+    pub format: VideoFormat,
     /// When it was taken, on a clock of 90 000 ticks a second that wraps around. The
     /// other side shows the pictures by it, so it has to be the camera's own time: the
     /// camera does not keep an even pace.
@@ -626,8 +644,9 @@ pub struct CameraUnit {
 /// One encoded picture of the other side of a call.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VideoUnit {
-    /// An Annex-B access unit.
+    /// An Annex-B access unit or a VP8 frame: `format` says which.
     pub data: Vec<u8>,
+    pub format: VideoFormat,
     /// It stands alone: a decoder can start from it.
     pub whole: bool,
     /// Quarter turns clockwise the picture needs to be upright, 0 to 3.

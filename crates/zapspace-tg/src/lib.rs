@@ -3,12 +3,15 @@
 //! The account is the user's own. Telegram asks every program for the values of an
 //! application registered with it (`api_id` and `api_hash`): a build that was given
 //! them when compiled uses its own, and entering an account asks for none; a build
-//! without them asks the user for theirs. They are never in the repository. Secret
-//! chats and calls are not part of it.
+//! without them asks the user for theirs. They are never in the repository.
+//!
+//! Calls of two people, with voice and pictures, go as the official apps make them
+//! (`call`). Secret chats and group calls are not part of it.
 
 #![forbid(unsafe_code)]
 
 mod act;
+mod call;
 mod convert;
 #[cfg(test)]
 mod engine_tests;

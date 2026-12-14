@@ -1,6 +1,7 @@
 // zapspace-camera: the pictures of a video call, with the system's own camera and codec.
 //
 //   zapspace-camera [--pretend]
+//   zapspace-camera --abilities     writes "vp8=1" (or "vp8=0") and leaves
 //
 // The window runs it once for each video call. It does two things that have nothing to do
 // with each other but live and die together:
@@ -21,13 +22,17 @@
 //   4  a notice: 1 the camera may not be used, 2 there is no camera, 3 the decoder needs
 //      a whole picture from the other side, 4 the encoder could not be made
 //   5  a picture of the camera, whole and not mirrored: width, height, 0; then the pixels.
-//      Only after R 1, for a caller that encodes it with another codec (VP8)
+//      Only after R 1, for a caller that encodes it with another codec
+//   6  an encoded picture of the camera in VP8 (after F 1): its length, 1 when it is a
+//      whole picture, when it was taken (90 kHz); then that many bytes, one VP8 frame
 //
 // What it reads from the standard input is one byte and a little-endian u32 length, then:
 //
 //   D  one byte (quarter turns in its two low bits, the place of a group call above them)
 //      and an Annex-B access unit of the other side
-//   X  one byte: the place of a group call whose pictures stopped; its decoder is let go
+//   E  the same as D for a VP8 frame of the other side
+//   X  one byte: the place of a group call whose pictures stopped; its decoders are let go
+//   F  one byte: the camera's pictures are encoded in H.264 (0, the default) or VP8 (1)
 //   K  nothing: the next picture of the camera is to be a whole one
 //   C  one byte: 1 opens the camera, 0 closes it (its light goes out)
 //   R  one byte: 1 writes every picture of the camera out whole too (kind 5), 0 stops
@@ -36,6 +41,9 @@
 // When the input closes (the window went away) it leaves too: the camera never stays open
 // with nobody to show it to. With --pretend the camera is never touched: the pictures are
 // made up, and go through the same encoder.
+//
+// VP8 is for the calls of services whose apps may have no H.264 (Telegram): libvpx, linked
+// in statically through vp8.c. A helper built without libvpx (vp8-none.c) says vp8=0.
 //
 // It opens no window, reads no file and writes nowhere but its output.
 
@@ -46,6 +54,11 @@ import Foundation
 import VideoToolbox
 
 signal(SIGPIPE, SIG_IGN)
+
+if CommandLine.arguments.contains("--abilities") {
+    print("vp8=\(zs_vp8_available())")
+    exit(0)
+}
 
 let pretend = CommandLine.arguments.contains("--pretend")
 let mark: UInt32 = 0x4D41_435A
@@ -257,6 +270,119 @@ final class Encoder {
 
 let encoder = Encoder()
 
+/// The camera's pictures in VP8, for the calls whose other side has no H.264.
+final class Vp8Encoder {
+    private var coder: OpaquePointer?
+    private var size = (0, 0)
+    private var whole = true
+    private var failed = false
+    private var i420 = [UInt8]()
+    private var out = [UInt8](repeating: 0, count: 4 << 20)
+    private let started = Date()
+    private let lock = NSLock()
+
+    func refresh() {
+        lock.lock()
+        whole = true
+        lock.unlock()
+    }
+
+    func encode(_ image: CVPixelBuffer, at: CMTime) {
+        guard CVPixelBufferGetPixelFormatType(image) == kCVPixelFormatType_32BGRA else {
+            return
+        }
+        let wide = CVPixelBufferGetWidth(image) & ~1
+        let high = CVPixelBufferGetHeight(image) & ~1
+        guard wide >= 16, high >= 16 else {
+            return
+        }
+        lock.lock()
+        defer { lock.unlock() }
+        if coder == nil || size != (wide, high) {
+            if let coder {
+                zs_vp8_encoder_free(coder)
+            }
+            // More bits for more pixels: about 1 Mbit/s for the camera's VGA, 1.5 from 720p up.
+            let kbps: Int32 = wide * high >= 1280 * 720 ? 1500 : 1000
+            coder = zs_vp8_encoder_new(Int32(wide), Int32(high), kbps, 30)
+            size = (wide, high)
+            whole = true
+            i420 = [UInt8](repeating: 0, count: wide * high * 3 / 2)
+        }
+        guard let coder else {
+            if !failed {
+                failed = true
+                notice(4)
+            }
+            return
+        }
+        toI420(image, wide, high)
+        let key = whole
+        whole = false
+        var isKey: Int32 = 0
+        let ms = Int64(Date().timeIntervalSince(started) * 1000)
+        let length = i420.withUnsafeBufferPointer { from in
+            out.withUnsafeMutableBufferPointer { to in
+                zs_vp8_encode(coder, from.baseAddress, ms, key ? 1 : 0, to.baseAddress, Int32(to.count), &isKey)
+            }
+        }
+        guard length > 0 else {
+            if length < 0 {
+                whole = true
+            }
+            return
+        }
+        let taken = CMTimeGetSeconds(at)
+        let stamp = taken.isFinite ? UInt32(truncatingIfNeeded: Int64(taken * 90_000)) : 0
+        out.withUnsafeBytes {
+            send(6, UInt32(length), isKey != 0 ? 1 : 0, stamp, UnsafeRawBufferPointer(rebasing: $0[0..<Int(length)]))
+        }
+    }
+
+    /// BGRA to I420 (BT.601, studio range), as WebRTC expects it.
+    private func toI420(_ image: CVPixelBuffer, _ wide: Int, _ high: Int) {
+        CVPixelBufferLockBaseAddress(image, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(image, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(image) else {
+            return
+        }
+        let stride = CVPixelBufferGetBytesPerRow(image)
+        let source = base.assumingMemoryBound(to: UInt8.self)
+        i420.withUnsafeMutableBufferPointer { target in
+            let luma = target.baseAddress!
+            let blue = luma + wide * high
+            let red = blue + (wide / 2) * (high / 2)
+            for y in 0..<high {
+                let row = source + y * stride
+                let line = luma + y * wide
+                for x in 0..<wide {
+                    let pixel = row + x * 4
+                    let (b, g, r) = (Int(pixel[0]), Int(pixel[1]), Int(pixel[2]))
+                    line[x] = UInt8(clamping: ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16)
+                }
+            }
+            for y in 0..<(high / 2) {
+                let top = source + (2 * y) * stride
+                let bottom = top + stride
+                for x in 0..<(wide / 2) {
+                    let a = top + 8 * x
+                    let c = bottom + 8 * x
+                    let b = (Int(a[0]) + Int(a[4]) + Int(c[0]) + Int(c[4])) >> 2
+                    let g = (Int(a[1]) + Int(a[5]) + Int(c[1]) + Int(c[5])) >> 2
+                    let r = (Int(a[2]) + Int(a[6]) + Int(c[2]) + Int(c[6])) >> 2
+                    let at = y * (wide / 2) + x
+                    blue[at] = UInt8(clamping: ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128)
+                    red[at] = UInt8(clamping: ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128)
+                }
+            }
+        }
+    }
+}
+
+let vp8Encoder = Vp8Encoder()
+/// The camera's pictures go out in VP8 (F 1) instead of H.264.
+var vp8Out = false
+
 /// A picture of the camera: the user sees it, the other side gets it encoded.
 var taken = 0
 /// Whole pictures are written out too (R 1).
@@ -271,7 +397,11 @@ func take(_ image: CVPixelBuffer, at: CMTime) {
     if wholeOut {
         show(image, kind: 5, turns: 0, most: 1920, mirrored: false)
     }
-    encoder.encode(image, at: at)
+    if vp8Out {
+        vp8Encoder.encode(image, at: at)
+    } else {
+        encoder.encode(image, at: at)
+    }
 }
 
 final class Camera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
@@ -575,6 +705,80 @@ final class Decoder {
     }
 }
 
+/// The other side's VP8 frames, decoded.
+final class Vp8Decoder {
+    private let place: UInt32
+    private let coder: OpaquePointer?
+    private var picture = [UInt8](repeating: 0, count: 3840 * 2160 * 3 / 2)
+    private var asked = Date.distantPast
+
+    init(place: UInt32) {
+        self.place = place
+        coder = zs_vp8_decoder_new()
+    }
+
+    deinit {
+        if let coder {
+            zs_vp8_decoder_free(coder)
+        }
+    }
+
+    func feed(_ frame: ArraySlice<UInt8>, turns: UInt32) {
+        guard let coder else {
+            return
+        }
+        var (wide, high): (Int32, Int32) = (0, 0)
+        let result = frame.withUnsafeBufferPointer { from in
+            picture.withUnsafeMutableBufferPointer { to in
+                zs_vp8_decode(
+                    coder, from.baseAddress, Int32(from.count), to.baseAddress, Int32(to.count), &wide, &high)
+            }
+        }
+        if result < 0 {
+            if Date().timeIntervalSince(asked) > 1 {
+                asked = Date()
+                notice(3)
+            }
+            return
+        }
+        guard result == 1, wide > 0, high > 0 else {
+            return
+        }
+        showI420(Int(wide), Int(high), turns: turns | place << 8, most: place == 0 ? 960 : 480)
+    }
+
+    /// Writes the decoded picture out as BGRA, no wider than `most`.
+    private func showI420(_ wide: Int, _ high: Int, turns: UInt32, most: Int) {
+        let step = max(1, (wide + most - 1) / most)
+        let (outWide, outHigh) = (wide / step, high / step)
+        guard outWide > 0, outHigh > 0 else {
+            return
+        }
+        var pixels = [UInt8](repeating: 255, count: outWide * outHigh * 4)
+        picture.withUnsafeBufferPointer { planes in
+            let luma = planes.baseAddress!
+            let blue = luma + wide * high
+            let red = blue + (wide / 2) * (high / 2)
+            pixels.withUnsafeMutableBufferPointer { target in
+                for y in 0..<outHigh {
+                    let (sy, line) = (y * step, target.baseAddress! + y * outWide * 4)
+                    for x in 0..<outWide {
+                        let sx = x * step
+                        let c = Int(luma[sy * wide + sx]) - 16
+                        let d = Int(blue[(sy / 2) * (wide / 2) + sx / 2]) - 128
+                        let e = Int(red[(sy / 2) * (wide / 2) + sx / 2]) - 128
+                        let to = line + x * 4
+                        to[0] = UInt8(clamping: (298 * c + 516 * d + 128) >> 8)
+                        to[1] = UInt8(clamping: (298 * c - 100 * d - 208 * e + 128) >> 8)
+                        to[2] = UInt8(clamping: (298 * c + 409 * e + 128) >> 8)
+                    }
+                }
+            }
+        }
+        pixels.withUnsafeBytes { send(2, UInt32(outWide), UInt32(outHigh), turns, $0) }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The orders
 // ---------------------------------------------------------------------------
@@ -639,6 +843,7 @@ func readExactly(_ count: Int) -> [UInt8]? {
 /// The most places of a group call that are decoded at once.
 let places = 8
 var decoders = [UInt32: Decoder]()
+var vp8Decoders = [UInt32: Vp8Decoder]()
 while let header = readExactly(5) {
     let length = Int(header[1]) | Int(header[2]) << 8 | Int(header[3]) << 16 | Int(header[4]) << 24
     guard length <= 8 << 20, let payload = readExactly(length) else {
@@ -655,12 +860,28 @@ while let header = readExactly(5) {
                 decoders[place]?.feed(payload[1...], turns: UInt32(payload[0] & 3))
             }
         }
+    case UInt8(ascii: "E"):
+        if payload.count > 1 {
+            let place = UInt32(payload[0] >> 2)
+            if place <= UInt32(places) {
+                if vp8Decoders[place] == nil {
+                    vp8Decoders[place] = Vp8Decoder(place: place)
+                }
+                vp8Decoders[place]?.feed(payload[1...], turns: UInt32(payload[0] & 3))
+            }
+        }
     case UInt8(ascii: "X"):
         if let place = payload.first {
             decoders[UInt32(place)] = nil
+            vp8Decoders[UInt32(place)] = nil
         }
+    case UInt8(ascii: "F"):
+        vp8Out = payload.first == 1 && zs_vp8_available() == 1
+        vp8Encoder.refresh()
+        encoder.refresh()
     case UInt8(ascii: "K"):
         encoder.refresh()
+        vp8Encoder.refresh()
     case UInt8(ascii: "C"):
         if payload.first == 1 {
             openCamera()

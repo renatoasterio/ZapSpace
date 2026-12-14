@@ -1594,7 +1594,18 @@ async fn a_call_to_a_group_rings_everybody_and_tells_who_came_in_with_their_pict
     let (screen, screen_out) = async_channel::bounded::<zapspace_wa::VideoUnit>(8);
     let (refresh, _refresh_out) = async_channel::bounded::<()>(2);
     let (_ask_in, ask) = async_channel::bounded::<()>(2);
-    account.place_call(&group, ends(), Some(zapspace_wa::CallVideo { camera, screen, refresh, ask }));
+    account.place_call(
+        &group,
+        ends(),
+        Some(zapspace_wa::CallVideo {
+            camera,
+            screen,
+            refresh,
+            ask,
+            formats: vec![zapspace_wa::VideoFormat::H264],
+            encode_as: async_channel::bounded(1).0,
+        }),
+    );
 
     let calling = wait_for(&mut h.events, |event| match event {
         Event::Call { call, .. } => Some(call.clone()),
@@ -1622,7 +1633,14 @@ async fn a_call_to_a_group_rings_everybody_and_tells_who_came_in_with_their_pict
 
     // Each picture says whose it is, by the address the call knows the person by; who did
     // not come in sends none.
-    camera_in.send(zapspace_wa::CameraUnit { data: vec![0, 0, 0, 1, 0x65, 2], stamp: 0 }).await.unwrap();
+    camera_in
+        .send(zapspace_wa::CameraUnit {
+            data: vec![0, 0, 0, 1, 0x65, 2],
+            format: zapspace_wa::VideoFormat::H264,
+            stamp: 0,
+        })
+        .await
+        .unwrap();
     let first = timeout(WAIT, screen_out.recv()).await.unwrap().unwrap();
     let second = timeout(WAIT, screen_out.recv()).await.unwrap().unwrap();
     assert_eq!((first.from, second.from), (Some(ana), Some(bia)));
@@ -1649,7 +1667,18 @@ async fn a_call_with_pictures_carries_them_both_ways_and_a_group_says_who_is_in_
     let (refresh, refresh_out) = async_channel::bounded::<()>(2);
     let (ask_in, ask) = async_channel::bounded::<()>(2);
     server.answer_calls_after(Some(Duration::from_millis(30)));
-    account.place_call(&to, ends(), Some(zapspace_wa::CallVideo { camera, screen, refresh, ask }));
+    account.place_call(
+        &to,
+        ends(),
+        Some(zapspace_wa::CallVideo {
+            camera,
+            screen,
+            refresh,
+            ask,
+            formats: vec![zapspace_wa::VideoFormat::H264],
+            encode_as: async_channel::bounded(1).0,
+        }),
+    );
     let calling = wait_for(&mut h.events, |event| match event {
         Event::Call { call, .. } => Some(call.clone()),
         _ => None,
@@ -1659,7 +1688,7 @@ async fn a_call_with_pictures_carries_them_both_ways_and_a_group_says_who_is_in_
 
     // What the camera sends is shown back by the pretend other side, and a decoder
     // that lost its way gets the camera asked for a picture that stands alone.
-    let unit = |data: Vec<u8>, stamp| zapspace_wa::CameraUnit { data, stamp };
+    let unit = |data: Vec<u8>, stamp| zapspace_wa::CameraUnit { data, format: zapspace_wa::VideoFormat::H264, stamp };
     camera_in.send(unit(vec![0, 0, 0, 1, 0x67, 1, 0, 0, 0, 1, 0x65, 2], 0)).await.unwrap();
     camera_in.send(unit(vec![0, 0, 0, 1, 0x41, 3], 3000)).await.unwrap();
     let first = timeout(WAIT, screen_out.recv()).await.unwrap().unwrap();

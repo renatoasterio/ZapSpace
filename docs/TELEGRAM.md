@@ -25,10 +25,13 @@ Este documento diz o que funciona, o que fica de fora, como conectar a conta e o
 - **Endereços com confirmação**: o botão de um bot, a mensagem patrocinada e o link cujo texto esconde o endereço mostram o site de destino antes de abrir no navegador. Um endereço montado para parecer outro (`banco.com@outro.site`, ou com caracteres invisíveis) não abre.
 - **Nova conversa** pelo @nome de usuário, por um endereço `t.me/nome` ou pelo número de telefone de quem permite ser achado por ele.
 - **Fixar e silenciar**, apagar a conversa e sair do grupo ou do canal.
+- **Ligações de voz e de vídeo** com uma pessoa, para quem usa o aplicativo oficial no celular ou no computador: ligar pelo cabeçalho da conversa, atender, recusar, silenciar o microfone e desligar a câmera no meio da ligação. A conversa vai direto entre os dois aparelhos, cifrada de ponta a ponta.
 
 ## O que fica de fora
 
-- **Chats secretos** e **ligações**: a biblioteca não tem, e não entram.
+- **Chats secretos** e **ligações em grupo** (os "chats de voz" de grupos e canais).
+- Uma ligação só conecta quando os dois aparelhos conseguem se alcançar pela internet: os servidores de retransmissão do Telegram (TURN e refletores) ainda não são usados. Em redes muito fechadas, como algumas corporativas, a ligação pode não completar.
+- No Linux e no Windows a imagem vai só em H.264. Alguns celulares só recebem VP8, e com eles a ligação fica só de voz; no Mac o ZapSpace manda VP8 quando é o que o outro lado aceita.
 - Escrever com formatação, links de convite (`t.me/+…`), mini-aplicativos, jogos e botões de pagamento (aparecem desabilitados).
 - Figurinhas animadas: aparecem como o emoji que representam.
 - **Conversas arquivadas** no Telegram ficam fora da lista, como as arquivadas do WhatsApp: a janela ainda não tem a vista de arquivadas. O que chega nelas é guardado e aparece quando a conversa sai do arquivo.
@@ -40,6 +43,7 @@ Este documento diz o que funciona, o que fica de fora, como conectar a conta e o
 - A sessão fica cifrada no computador (SQLCipher, com chave no chaveiro do sistema), junto com o `api_id` e o `api_hash` quando são os seus. Tudo isso só é enviado ao Telegram. Nada passa por servidor do projeto, que não existe.
 - O `api_id` do projeto identifica o aplicativo ZapSpace para o Telegram, não você: a sua conta, as suas conversas e a sua sessão não passam por quem mantém o projeto.
 - As mensagens do Telegram ficam nos servidores do Telegram e **não são cifradas de ponta a ponta** (só os chats secretos são, e eles não entram aqui). O que o ZapSpace guarda delas fica no mesmo arquivo cifrado das outras contas.
+- Numa ligação, o som e a imagem vão direto entre os dois aparelhos, cifrados (DTLS-SRTP). O que os dois combinam para isso passa pelo Telegram já cifrado com uma chave que só eles calculam (Diffie-Hellman), então o servidor não consegue se pôr no meio. Por ir direto, **a outra pessoa fica sabendo o endereço IP do seu computador**, como acontece no aplicativo oficial com a opção "ponto a ponto" ligada.
 - O código de acesso e a senha da verificação em duas etapas são usados na hora e não são guardados. Nenhum deles, nem o texto das mensagens, vai para o registro de erros.
 
 ## Como conectar a conta

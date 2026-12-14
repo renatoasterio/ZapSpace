@@ -40,5 +40,5 @@ pub use backend::{
     AccountContext, AccountSettings, Backend, Blocked, BotCommand, ButtonAnswer, CALL_FRAME, CALL_RATE, CallAudio,
     CallNotice, CallPerson, CallState, CallVideo, CameraUnit, Command, Committed, Event, FetchOf, GroupEnd,
     GroupMember, LastMessage, PrivacyKind, PrivacyRule, Profile, Reply, SendRefusal, Session, SettingChange, Sponsored,
-    StatusAudience, VideoUnit,
+    StatusAudience, VideoFormat, VideoUnit,
 };

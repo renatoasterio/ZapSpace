@@ -90,6 +90,7 @@ impl Sight {
             while let Ok(frame) = pictures.recv().await {
                 let unit = crate::VideoUnit {
                     data: frame.data,
+                    format: crate::VideoFormat::H264,
                     whole: frame.keyframe,
                     turns: upright_turns(frame.orientation),
                     from: frame.sender.as_ref().map(convert::jid),
@@ -105,6 +106,10 @@ impl Sight {
         let camera = video.camera.clone();
         tokio::spawn(async move {
             while let Ok(unit) = camera.recv().await {
+                // WhatsApp's calls are H.264 only, and this side never asks for another.
+                if unit.format != crate::VideoFormat::H264 {
+                    continue;
+                }
                 let frame = TimedVideoFrame::builder().data(unit.data).timestamp(unit.stamp).build();
                 if timed.send(frame).await.is_err() {
                     return;

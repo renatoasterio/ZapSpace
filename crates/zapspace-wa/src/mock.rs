@@ -1234,18 +1234,18 @@ async fn mirror(video: crate::CallVideo, faces: Vec<Jid>) {
     loop {
         tokio::select! {
             unit = video.camera.recv() => {
-                let Ok(crate::CameraUnit { data, .. }) = unit else {
+                let Ok(crate::CameraUnit { data, format, .. }) = unit else {
                     return;
                 };
                 let whole = data.windows(5).any(|bytes| bytes[..4] == [0, 0, 0, 1] && matches!(bytes[4] & 0x1F, 5 | 7));
                 // In a call of several people, everybody shows what the camera here sees.
                 if faces.is_empty() {
-                    if video.screen.send(crate::VideoUnit { data, whole, turns: 0, from: None }).await.is_err() {
+                    if video.screen.send(crate::VideoUnit { data, format, whole, turns: 0, from: None }).await.is_err() {
                         return;
                     }
                 } else {
                     for face in &faces {
-                        let unit = crate::VideoUnit { data: data.clone(), whole, turns: 0, from: Some(face.clone()) };
+                        let unit = crate::VideoUnit { data: data.clone(), format, whole, turns: 0, from: Some(face.clone()) };
                         if video.screen.send(unit).await.is_err() {
                             return;
                         }

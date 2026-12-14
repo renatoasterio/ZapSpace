@@ -106,6 +106,21 @@ async-channel = "2"
 # and on Windows.
 sonora = "0.3"
 
+# Telegram's calls. Their media is WebRTC: str0m does ICE, DTLS-SRTP and the data
+# channel in Rust, with RustCrypto for its cryptography (no OpenSSL). Exact version:
+# it is pre-1.0. The key of a call is agreed with Diffie-Hellman over a 2048-bit group
+# (num-bigint), checked with SHA-1 and SHA-256, and the signaling is encrypted with
+# AES-256-CTR: the RustCrypto crates grammers already brings, at the same versions.
+str0m = { version = "=0.26.0", default-features = false, features = ["rust-crypto"] }
+num-bigint = "0.4"
+sha1 = "0.10"
+sha2 = "0.10"
+aes = "0.8"
+ctr = "0.9"
+# The secret of a call's key and its random ids, from the system. Already in the build
+# through grammers.
+getrandom = "0.4"
+
 # The picture editor draws with these, on the CPU, offline: strokes and shapes
 # (tiny-skia) and the outlines of the letters (ab_glyph).
 tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }

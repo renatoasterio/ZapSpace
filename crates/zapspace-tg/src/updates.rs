@@ -7,10 +7,10 @@ use tokio::sync::oneshot;
 use zapspace_model::{Change, ChatMeta, Jid, MessageChange, Origin, Timestamp};
 use zapspace_wa::{Committed, Event};
 
-use crate::convert;
 use crate::peers::Book;
 use crate::session::Ctx;
 use crate::wire::{Batch, Wire};
+use crate::{call, convert};
 
 /// A message older than this did not arrive just now: it waited on the server.
 const WAITED: i64 = 120_000;
@@ -30,7 +30,7 @@ pub fn muted_until(settings: &tl::enums::PeerNotifySettings) -> Option<Timestamp
 
 /// What is told of one batch, and the promises that it was stored.
 struct Telling<'a, W: Wire> {
-    ctx: &'a Ctx<W>,
+    ctx: &'a Arc<Ctx<W>>,
     book: &'a Book<'a>,
     /// New messages in a row, told together.
     fresh: Vec<&'a tl::enums::Message>,
@@ -214,6 +214,8 @@ impl<W: Wire> Telling<'_, W> {
                     self.meta(ChatMeta { archived: Some(moved.folder_id == 1), ..ChatMeta::new(chat) }).await;
                 }
             }
+            Update::PhoneCall(update) => call::heard(self.ctx, &update.phone_call),
+            Update::PhoneCallSignalingData(update) => call::signal(self.ctx, update.phone_call_id, update.data.clone()),
             _ => {}
         }
     }

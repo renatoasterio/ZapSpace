@@ -14,12 +14,13 @@ use zapspace_model::{
 };
 use zapspace_wa::{AccountContext, Command, Event, Profile};
 
+use crate::call::Calls;
 use crate::convert::{self, Parsed};
 use crate::login::{self, End};
 use crate::peers::{Book, dialog_id, input_channel, input_peer, user_name};
 use crate::store::{AppKeys, Store};
 use crate::wire::{Wire, is_signed_out};
-use crate::{act, send, sync, updates};
+use crate::{act, call, send, sync, updates};
 
 /// What the accounts of one run of the program share: the application's values, so
 /// that a second account does not ask for them again.
@@ -115,11 +116,21 @@ pub struct Ctx<W: Wire> {
     state: Mutex<State>,
     /// Rung when something is added to [`State::cancelled`].
     pub gave_up: Notify,
+    /// The calls going on.
+    pub calls: Calls,
 }
 
 impl<W: Wire> Ctx<W> {
     pub fn new(wire: Arc<W>, store: Arc<Store>, events: mpsc::Sender<Event>, me: i64) -> Arc<Self> {
-        Arc::new(Self { wire, store, events, me, state: Mutex::default(), gave_up: Notify::new() })
+        Arc::new(Self {
+            wire,
+            store,
+            events,
+            me,
+            state: Mutex::default(),
+            gave_up: Notify::new(),
+            calls: Calls::default(),
+        })
     }
 
     /// Never held across a wait.
@@ -370,6 +381,7 @@ pub async fn run<W, D>(
                 shared.remember(&chosen);
                 let ctx = Ctx::new(Arc::clone(&wire), Arc::clone(&store), events.clone(), user.id);
                 let over = online(&ctx, &user, &mut commands).await;
+                ctx.calls.end_all();
                 wire.close().await;
                 if let Over::Dropped = over {
                     tracing::debug!(account = %context.id, "the line of a Telegram account broke");
@@ -463,6 +475,16 @@ async fn online<W: Wire>(ctx: &Arc<Ctx<W>>, user: &tl::types::User, commands: &m
                 }
                 // The account is in: there is no step to answer.
                 Some(Command::Login(_)) => {}
+                Some(
+                    command @ (Command::PlaceCall { .. }
+                    | Command::AnswerCall { .. }
+                    | Command::RejectCall { .. }
+                    | Command::HangUp { .. }
+                    | Command::MuteCall { .. }
+                    | Command::CallCamera { .. }),
+                ) => {
+                    tasks.spawn(call::command(Arc::clone(ctx), command));
+                }
                 Some(command) => {
                     tasks.spawn(act::handle(Arc::clone(ctx), command));
                 }

@@ -47,7 +47,8 @@ cp target/release/zapspace-ui "$app/Contents/MacOS/ZapSpace"
 strip -x "$app/Contents/MacOS/ZapSpace"
 # The helper that plays films inside the window: the app looks for it beside itself.
 cp target/release/zapspace-film "$app/Contents/MacOS/zapspace-film"
-# And the one that is the camera and the screen of a video call.
+# And the one that is the camera and the screen of a video call. It carries VP8 (for Telegram)
+# only when libvpx was there to link when it was built: `brew install libvpx`.
 cp target/release/zapspace-camera "$app/Contents/MacOS/zapspace-camera"
 # And the one that converts a video before it is sent.
 cp target/release/zapspace-video "$app/Contents/MacOS/zapspace-video"
