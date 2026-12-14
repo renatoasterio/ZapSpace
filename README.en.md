@@ -29,7 +29,7 @@ Written in Rust, with no Electron and no browser: it opens fast and uses little 
 
 ZapSpace is a desktop WhatsApp client (macOS, Windows and Linux) made for people who answer on more than one number. Instead of one browser per account, or switching profiles all day, every number stays connected at the same time in a single app:
 
-- **Telegram too.** A personal Telegram account becomes one more account, through the Telegram API: private chats, groups, channels and bots in the same list as your WhatsApp numbers. See [Telegram](docs/TELEGRAM.md) (in Portuguese).
+- **Telegram too.** A personal Telegram account becomes one more account, through the Telegram API: private chats, groups, channels and bots in the same list as your WhatsApp numbers, voice and video calls with one person, and a list without the "joined Telegram" notices or deleted accounts. See [Telegram](docs/TELEGRAM.md) (in Portuguese).
 - **All accounts in one list.** Chats from every number appear together, each tagged with its account's name and color. One click narrows the list to a single number.
 - **You cannot answer from the wrong number without noticing.** The header says which account you are writing from, the text box repeats it, and your bubbles take the account's color.
 - **Native and light.** One Rust process. In demo mode, with three accounts and a chat open, the window uses about 68 MiB of memory and no CPU while idle.
@@ -171,7 +171,7 @@ cargo build --release --locked -p zapspace-ui -p zapspace-webcam
 ```
 
 ```bash
-packaging/linux/build-deb.sh 0.2.0 target/release target/installer
+packaging/linux/build-deb.sh 0.3.0 target/release target/installer
 ```
 
 ### Link a number
@@ -230,6 +230,7 @@ To report a security problem, see [SECURITY.md](SECURITY.md).
 The author uses the app with real accounts every day, on the Mac, but not everything has been through that test:
 
 - **Windows and Linux.** What is checked is what continuous integration runs on every change: the build, every test, `clippy` with no warnings, the installer installed on a clean machine and the camera helper with made-up pictures (on Linux, also with the kernel's test camera and a real keyring). Use with a real account on those systems is not on record here the way the Mac's is.
+- **Telegram calls**: voice and video (in VP8, for a phone that takes no H.264) were checked on a real call against the official app, through the prototype; inside ZapSpace, only by the tests. They do not use Telegram's relay servers yet.
 - **Voice calls** work with a real account. **Video** calls connect with a real account; the fix for the rotation of the received picture and sending at 30 frames per second have not been checked on a real call yet. **Group calls** were tested only against the simulation, never with a real account. The microphone's sound goes through echo cancellation, noise suppression and level control (WebRTC's voice processing, in Rust), checked on a real call on the Mac; on Windows and Linux the same code has not been heard on a call yet.
 - **Quoted replies**, **replying to a status** and **clicking a notification** were tested only against the simulation. A quoted reply is text only: an attachment still goes out without the quote. Liking a status sends a 💚 reply in the chat with that person, not WhatsApp's own like, which the library does not offer yet.
 - The **right-click menu** of the list, **leave and delete a group** and the **sound per number** were checked on the Mac with a real account.

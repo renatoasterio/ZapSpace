@@ -29,7 +29,7 @@ Escrito em Rust, sem Electron e sem navegador: abre rápido e usa pouca memória
 
 O ZapSpace é um cliente de WhatsApp para computador (macOS, Windows e Linux) feito para quem atende por mais de um número. Em vez de um navegador aberto para cada conta, ou de trocar de perfil o dia inteiro, todos os números ficam conectados ao mesmo tempo num aplicativo só:
 
-- **Telegram junto.** Uma conta pessoal do Telegram entra como mais uma conta, pela API do Telegram: conversas privadas, grupos, canais e bots na mesma lista dos números de WhatsApp. Veja [Telegram](docs/TELEGRAM.md).
+- **Telegram junto.** Uma conta pessoal do Telegram entra como mais uma conta, pela API do Telegram: conversas privadas, grupos, canais e bots na mesma lista dos números de WhatsApp, ligações de voz e vídeo com uma pessoa, e uma lista sem os avisos de "entrou no Telegram" nem contas excluídas. Veja [Telegram](docs/TELEGRAM.md).
 - **Todas as contas numa lista.** As conversas de todos os números aparecem juntas, cada uma com a etiqueta e a cor da conta. Um clique mostra só um número.
 - **Impossível responder pelo número errado sem perceber.** O cabeçalho diz "via Empresa", a caixa de texto diz "Escrever como Empresa" e os seus balões têm a cor da conta.
 - **Nativo e leve.** Um único processo em Rust. No modo de demonstração, com três contas e uma conversa aberta, a janela ocupa perto de 68 MiB de memória e, parada, não gasta CPU.
@@ -41,7 +41,7 @@ O ZapSpace é um cliente de WhatsApp para computador (macOS, Windows e Linux) fe
 | | |
 | --- | --- |
 | **Contas** | Várias contas conectadas ao mesmo tempo, vinculadas por QR code ou por código; nome, cor e **som de mensagem** por conta; pausar, reconectar e remover |
-| **Telegram** | Uma **conta pessoal do Telegram**, pela API do Telegram: entrar por QR code ou por telefone, código e senha; conversas privadas, grupos, supergrupos com tópicos, **canais** (com visualizações e as mensagens patrocinadas) e **bots** (botões, teclado de respostas e comandos); histórico sob demanda. O que fica de fora e o passo a passo estão em [Telegram](docs/TELEGRAM.md) |
+| **Telegram** | Uma **conta pessoal do Telegram**, pela API do Telegram: entrar por QR code ou por telefone, código e senha; conversas privadas, grupos, supergrupos com tópicos, **canais** (com visualizações e as mensagens patrocinadas) e **bots** (botões, teclado de respostas e comandos); histórico sob demanda; **ligações de voz e vídeo** com uma pessoa; a lista sem os avisos de "entrou no Telegram" nem contas excluídas. O que fica de fora e o passo a passo estão em [Telegram](docs/TELEGRAM.md) |
 | **Conversas** | Lista unificada, que **encolhe para só as fotos** (privacidade ao compartilhar a tela), filtros Tudo / Não lidas / Grupos, fixar sem limite, silenciar, rascunho por conversa, iniciar conversa por número; **menu de botão direito** na lista (marcar como lida, fixar, silenciar, dados, apagar) e, num grupo, **sair e excluir o grupo** |
 | **Busca** | Pesquisa na lista de conversas e **busca dentro da conversa (⌘F)** pelo histórico inteiro, sem diferenciar acentos nem maiúsculas |
 | **Mensagens** | Texto, **responder citando uma mensagem** (dois cliques ou arrastar para a direita), reações (lista completa de emojis com busca), editar, encaminhar ou **apagar para todos várias de uma vez**, menções com **@** em grupos (também na legenda de um anexo), **enviar um contato**, ver **quem leu** uma mensagem sua, links clicáveis |
@@ -174,7 +174,7 @@ cargo build --release --locked -p zapspace-ui -p zapspace-webcam
 ```
 
 ```bash
-packaging/linux/build-deb.sh 0.2.0 target/release target/installer
+packaging/linux/build-deb.sh 0.3.0 target/release target/installer
 ```
 
 ### Vincular um número
@@ -237,6 +237,7 @@ Para avisar de uma falha de segurança, veja [SECURITY.md](SECURITY.md).
 O autor usa o aplicativo com contas reais no dia a dia, no Mac, mas nem tudo passou por esse teste:
 
 - **Windows e Linux.** O que está conferido é o que a integração contínua executa a cada mudança: compilação, todos os testes, `clippy` sem avisos, o instalador instalado numa máquina limpa e o auxiliar de câmera com imagens inventadas (no Linux, também com a câmera de teste do kernel e com o chaveiro de verdade). O uso com conta real nesses sistemas não está registrado aqui como o do Mac.
+- **Ligações do Telegram**: a voz e o vídeo (em VP8, para um celular que não aceita H.264) foram conferidos numa ligação real com o aplicativo oficial, pelo protótipo; dentro do ZapSpace, só nos testes. Ainda não usam os servidores de retransmissão do Telegram.
 - **Ligações de voz** funcionam com conta real. As de **vídeo** conectam com conta real; a correção do giro da imagem recebida e o envio a 30 quadros por segundo ainda não foram conferidos numa ligação de verdade. As **ligações em grupo** foram testadas só contra o simulado, nunca com conta real. O som do microfone passa por cancelamento de eco, redução de ruído e controle de volume (o processamento de voz do WebRTC, em Rust), conferido numa ligação real no Mac; no Windows e no Linux o mesmo código ainda não foi ouvido numa ligação.
 - **Responder citando**, **responder a um status** e o **clique na notificação** foram testados só contra o simulado. A resposta citada vale para texto: um anexo ainda sai sem a citação. A curtida num status é uma resposta com 💚 na conversa da pessoa, não a curtida própria do WhatsApp, que a biblioteca ainda não oferece.
 - O **menu de botão direito** da lista, **sair e excluir grupo** e o **som por número** foram conferidos no Mac com conta real.
