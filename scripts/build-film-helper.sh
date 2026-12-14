@@ -11,7 +11,13 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 profile="${1:-debug}"
 mkdir -p "target/$profile"
-flags=(-swift-version 5 -suppress-warnings)
+# The oldest macOS the helpers run on, the same as LSMinimumSystemVersion in the bundle.
+# Without it `swiftc` and `clang` take the version of the Mac that builds, and macOS refuses
+# to start a helper built on a newer system: the window then has no banners (the script
+# runner shows them), no films, no camera and no video to send.
+macos_min=12.0
+flags=(-swift-version 5 -suppress-warnings -target "$(uname -m)-apple-macos$macos_min")
+cflags=(-O2 -mmacosx-version-min="$macos_min")
 if [ "$profile" = release ]; then
     flags+=(-O)
 fi
@@ -24,11 +30,11 @@ vpx="${LIBVPX_PREFIX:-/opt/homebrew/opt/libvpx}"
 objects="target/$profile/helper-objects"
 mkdir -p "$objects"
 if [ -f "$vpx/lib/libvpx.a" ] && [ -f "$vpx/include/vpx/vp8cx.h" ]; then
-    xcrun clang -c -O2 -I"$vpx/include" crates/zapspace-ui/helper/vp8.c -o "$objects/vp8.o"
+    xcrun clang -c "${cflags[@]}" -I"$vpx/include" crates/zapspace-ui/helper/vp8.c -o "$objects/vp8.o"
     vp8=("$objects/vp8.o" "$vpx/lib/libvpx.a" -lc++)
 else
     echo "aviso: sem libvpx em $vpx; o ajudante de câmera fica sem VP8 (brew install libvpx)"
-    xcrun clang -c -O2 crates/zapspace-ui/helper/vp8-none.c -o "$objects/vp8-none.o"
+    xcrun clang -c "${cflags[@]}" crates/zapspace-ui/helper/vp8-none.c -o "$objects/vp8-none.o"
     vp8=("$objects/vp8-none.o")
 fi
 xcrun swiftc "${flags[@]}" -import-objc-header crates/zapspace-ui/helper/vp8.h \

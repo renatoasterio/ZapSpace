@@ -114,6 +114,16 @@ cat > "$app/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
+# Every binary must run on the oldest macOS the bundle promises: macOS refuses to start one
+# built for a newer system (error -10825), and a Mac a version behind loses the feature.
+for binary in "$app/Contents/MacOS/"* "$avisos/Contents/MacOS/zapspace-notify"; do
+    minos=$(vtool -show-build "$binary" | awk '/minos/ { print $2; exit }')
+    if [ "$(printf '%s\n12.0\n' "$minos" | sort -V | tail -1)" != 12.0 ]; then
+        echo "$binary pede o macOS $minos, acima do 12.0 do pacote" >&2
+        exit 1
+    fi
+done
+
 # What is inside is signed first, then the bundle around it.
 codesign --force --sign - "$app/Contents/MacOS/zapspace-film"
 codesign --force --sign - "$app/Contents/MacOS/zapspace-camera"
