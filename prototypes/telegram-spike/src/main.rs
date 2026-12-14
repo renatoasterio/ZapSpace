@@ -1,7 +1,8 @@
 //! Throwaway probes for the Telegram plan. See README.md.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
+mod call;
 mod keys;
 mod link;
 mod probes;
@@ -37,6 +38,16 @@ sondas (pedem uma sessão ativa):
   bot @nome [--start] [--press]
                           lê os teclados de um bot; aperta um botão
   sponsored @canal        mensagens patrocinadas e postagens de um canal
+
+chamadas de voz e vídeo (versão 10.0.0; use fones de ouvido):
+  call @nome [--video] [--fake-camera] [--vp8] [--seconds N]
+                          liga para @nome e desliga depois de N segundos (padrão 30);
+                          --video faz chamada de vídeo
+  answer [--fake-camera] [--vp8] [--wait N] [--seconds N]
+                          espera uma chamada por N segundos (padrão 120) e atende;
+                          a câmera abre se a chamada for de vídeo
+  (--fake-camera troca a câmera por imagens inventadas; --vp8 oferece só VP8,
+  sem H.264; imagens do outro lado ficam em <pasta de dados>/chamada-video)
 ";
 
 fn default_data() -> PathBuf {
@@ -127,6 +138,26 @@ async fn run() -> Result<(), Failure> {
         "logout" => {
             args.done()?;
             probes::logout(Link::connect(&data, false)?, &data).await?;
+        }
+        "call" | "answer" => {
+            let seconds =
+                args.value("--seconds")?.map(|text| text.parse()).transpose().map_err(|_| "--seconds é um número")?;
+            let wait = args.value("--wait")?.map(|text| text.parse()).transpose().map_err(|_| "--wait é um número")?;
+            let video = call::Video {
+                wanted: args.flag("--video"),
+                pretend: args.flag("--fake-camera"),
+                folder: data.join("chamada-video"),
+                only_vp8: args.flag("--vp8"),
+            };
+            let name = if command == "call" { Some(args.next().ok_or("falta o @nome")?) } else { None };
+            args.done()?;
+            let mut link = Link::connect(&data, true)?;
+            let outcome = match name {
+                Some(name) => call::place(&mut link, &name, seconds.unwrap_or(30), &video).await,
+                None => call::answer(&mut link, wait.unwrap_or(120), seconds.unwrap_or(120), &video).await,
+            };
+            link.close().await;
+            outcome?;
         }
         "whoami" | "dialogs" | "echo" | "watch" | "media" | "bots" | "bot" | "sponsored" => {
             // Everything is understood before the store is opened or anything

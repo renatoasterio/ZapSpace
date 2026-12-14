@@ -278,3 +278,86 @@ Os 16 novos: os seis `grammers-*`, `crypto-bigint`, `crypto-primes`,
 
 O protótipo usa só parte da biblioteca, então o peso no programa tende a ser um
 pouco maior que o medido aqui. Memória e CPU em repouso saem do passo 8.
+
+## Chamadas de voz e vídeo (protótipo do caminho em Rust)
+
+Pergunta: dá para fazer uma ligação de voz entre o ZapSpace e o aplicativo
+oficial do Telegram sem a biblioteca C++ dos clientes oficiais?
+
+O que está em `src/call`:
+
+| Arquivo | Papel |
+| --- | --- |
+| `dh.rs` | chave da chamada: Diffie-Hellman no grupo de `messages.getDhConfig`, conferência dos valores e impressão da chave |
+| `wire.rs` | sinalização da versão 10.0.0: mensagens numeradas, confirmadas e reenviadas, cifradas com AES-256-CTR e `msg_key` derivados da chave da chamada |
+| `media.rs` | sessão WebRTC com o `str0m` (ICE, DTLS-SRTP, canal "data"), endereço visto de fora por STUN e voz em Opus |
+| `sound.rs` | microfone e alto-falante no formato de chamada do programa (16 kHz, quadros de 60 ms), sem cancelamento de eco |
+| `camera.rs` | câmera e decodificação pelo ajudante do próprio programa (`zapspace-camera`, H.264 do sistema); VP8 da imagem pequena da câmera; guarda algumas imagens do outro lado em PNG |
+| `vp8.rs`, `vp8.c` | VP8 pela libvpx (BSD-3), ligada de forma estática por `build.rs`; o único `unsafe` do protótipo, atrás de cinco funções em C que não expõem nenhuma estrutura da libvpx |
+| `mod.rs` | `phone.requestCall`, `acceptCall`, `confirmCall`, `sendSignalingData`, `discardCall` e o resumo |
+
+Escolhas:
+
+- **Só a versão 10.0.0.** É a mais simples que os aplicativos oficiais ainda
+  aceitam: oferta e resposta SDP e candidatos em JSON, sem SCTP nem gzip por
+  cima da sinalização. A 11.0.0 (padrão de produção) é a mesma coisa com essa
+  camada a mais; fica para depois de a 10 funcionar.
+- **`str0m` 0.26 com a criptografia em Rust** (`rust-crypto`): nada de C a
+  compilar além do Opus, que o programa já usa.
+- **Vídeo em H.264 e VP8.** H.264 é o que o ajudante de câmera faz e o que o
+  motor oficial prefere depois do H.265, e vem primeiro na oferta. VP8 é para
+  os aparelhos cujo Telegram não tem codificador H.264: o motor oficial só
+  aceita um formato que saiba codificar e decodificar, e no primeiro teste
+  real um celular recusou a linha de vídeo inteira por isso. O VP8 sai da
+  imagem inteira da câmera (640×480, 30 por segundo, 1 Mbit/s), que o
+  ajudante passou a escrever quando recebe a ordem `R 1` (tipo 5 na saída);
+  o ajudante instalado, mais antigo, só tem a imagem pequena (cerca de
+  212×160), e ela é usada então. O protótipo procura o ajudante ao lado do
+  próprio binário antes do instalado: compile-o com
+  `xcrun swiftc -swift-version 5 -O crates/zapspace-ui/helper/camera.swift -o prototypes/telegram-spike/target/release/zapspace-camera`. `--vp8` oferece só VP8. Ao abrir o canal de dados cada lado manda
+  `{"@type":"MediaState", "videoState":"active", …}`: é por ele que o
+  aplicativo do outro lado decide mostrar o vídeo. A rotação dos celulares
+  vem na extensão RTP de orientação e é passada ao decodificador.
+- **Sem cliente TURN.** Este lado oferece o endereço local e o visto pelo
+  STUN; o aplicativo do outro lado oferece os relés TURN dele. Se a rede dos
+  dois bloquear o caminho direto, a conexão depende desses relés. Os
+  refletores próprios do Telegram (não são TURN) não são usados.
+
+Sem conta, já respondido: os dois lados de uma chamada dentro deste computador
+se ligam e se ouvem (teste `two_ends_on_this_computer_hear_each_other`: oferta,
+resposta, ICE, DTLS, canal de dados e voz nos dois sentidos em menos de 2 s), e
+com vídeo também (`two_ends_on_this_computer_see_each_other`: o ajudante com
+imagens inventadas, H.264 nos dois sentidos, 640×480 decodificado dos dois
+lados e o estado "vídeo ativo" recebido por cada um), e em VP8 quando o lado que
+atende não tem H.264 (`two_ends_see_each_other_in_vp8_when_one_has_no_h264`).
+
+Primeiro teste real (contra o aplicativo oficial num celular): a versão 10.0.0
+foi aceita, a conexão saiu em menos de 1 s e a voz passou nos dois sentidos;
+o vídeo foi recusado pelo celular, sem H.264 em comum, o que levou ao VP8.
+
+Com conta, só você pode rodar (use fones de ouvido; o macOS pede o microfone
+para o Terminal na primeira vez):
+
+```text
+target/release/telegram-spike call @nome --video --seconds 60
+target/release/telegram-spike answer --wait 120 --seconds 60
+```
+
+Custo medido: o binário de release foi de 6,6 MiB para 12 MiB (12,5 MiB com a
+libvpx estática), e o `Cargo.lock` do protótipo ganhou 192 pacotes (str0m,
+criptografia em Rust, cpal, Opus); a libvpx vem do sistema na compilação
+(`brew install libvpx`, ou `LIBVPX_PREFIX`). Boa parte já está no workspace (cpal, Opus, AES, SHA).
+
+A câmera é a do ajudante instalado com o ZapSpace
+(`/Applications/ZapSpace.app/Contents/MacOS/zapspace-camera`, ou o caminho em
+`ZAPSPACE_CAMERA`); o macOS pede a câmera para o Terminal na primeira vez.
+`--fake-camera` manda imagens inventadas no lugar dela. Até 8 imagens do outro
+lado, uma a cada 5 s, ficam em `chamada-video/` na pasta de dados do
+protótipo; apague-as depois de olhar.
+
+`call` liga para a pessoa (com `--video`, chamada de vídeo) e desliga sozinho; `answer` espera você ligar do
+celular para a conta do protótipo e atende, com câmera se a chamada for de
+vídeo. A saída diz cada passo, a versão
+combinada, quantos servidores vieram, os tipos de candidato, os estados do ICE,
+quando conectou e quantos pacotes de voz foram e vieram. Nunca nomes, números
+ou endereços.

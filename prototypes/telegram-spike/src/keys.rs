@@ -21,6 +21,13 @@ fn random_key() -> Result<Key, String> {
     Ok(key)
 }
 
+/// Fills `out` with the system's random bytes.
+pub fn fill_random(out: &mut [u8]) -> Result<(), String> {
+    File::open("/dev/urandom")
+        .and_then(|mut source| source.read_exact(out))
+        .map_err(|error| format!("não foi possível gerar bytes aleatórios: {error}"))
+}
+
 /// A random 64-bit number from the system, for the ids the probes invent.
 pub fn random_i64() -> Result<i64, String> {
     let mut bytes = [0u8; 8];

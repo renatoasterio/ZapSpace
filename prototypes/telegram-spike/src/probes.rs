@@ -48,7 +48,7 @@ async fn myself(link: &Link) -> Result<PeerRef, Failure> {
 }
 
 async fn resolve(link: &Link, username: &str) -> Result<Option<Peer>, Failure> {
-    let peer = link.client.resolve_username(username.trim_start_matches('@')).await.map_err(explain)?;
+    let peer = link.client.resolve_username(username.trim().trim_start_matches(['@', '＠'])).await.map_err(explain)?;
     if peer.is_none() {
         println!("Esse nome de usuário não existe.");
     }
