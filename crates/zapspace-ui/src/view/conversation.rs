@@ -155,6 +155,14 @@ const QUOTE_GAP: f32 = 5.0;
 /// The room the arrow takes before "Encaminhada".
 const FORWARDED_MARK: f32 = 16.0;
 const QUOTE_INSET: f32 = 11.0;
+/// How wide the card of a shared contact is, at most.
+const CARD_WIDTH: f32 = 260.0;
+/// The part of that card with the face, the name and the number.
+const CARD_HEAD: f32 = 54.0;
+/// The radius of the face on it.
+const CARD_FACE: f32 = 21.0;
+/// The line under the card that opens a chat with the person.
+const CARD_BUTTON: f32 = 38.0;
 /// For how long a message gone to from its answer stands out.
 const JUMP_SHOWN: f64 = 1.6;
 
@@ -1651,6 +1659,8 @@ struct Bubble<'a> {
     inline: bool,
     /// What takes the place of the text: a picture, or the card of a sound or of a file.
     media: Option<media::Plan<'a>>,
+    /// What takes the place of the text of a shared contact: its card.
+    contact: Option<ContactCard>,
     /// The message is a picture and nothing else, so its time is written on the picture.
     stamped: bool,
     /// The message is a sound and nothing else, so its time shares the line that says how long it is.
@@ -1681,7 +1691,9 @@ impl<'a> Bubble<'a> {
             .map(|topic| painter.layout_job(one_line(topic.to_owned(), fonts::medium(12.0), palette.link(), inner)));
         let forwarded = (message.forwarded && message.kind != MessageKind::Revoked)
             .then(|| painter.layout_no_wrap("Encaminhada".to_owned(), fonts::regular(12.0), palette.weak));
-        let label = (message.kind != MessageKind::Text && media.is_none()).then(|| {
+        let contact =
+            (message.kind == MessageKind::Contact).then(|| ContactCard::build(painter, message, inner, palette));
+        let label = (message.kind != MessageKind::Text && media.is_none() && contact.is_none()).then(|| {
             let name = format::kind_label(message.kind);
             painter.layout(
                 if message.kind == MessageKind::Revoked { name.to_owned() } else { format!("[{name}]") },
@@ -1701,7 +1713,8 @@ impl<'a> Bubble<'a> {
         let quote_room = if quote.is_some() { QUOTE_HEIGHT + QUOTE_GAP } else { 0.0 };
         let quote_width =
             quote.as_ref().map_or(0.0, |(who, said)| who.size().x.max(said.size().x).max(110.0) + QUOTE_INSET + 8.0);
-        let words = message.text.as_deref().filter(|text| !text.is_empty());
+        // The words of a contact card are its name and number: the card says them.
+        let words = message.text.as_deref().filter(|text| !text.is_empty() && contact.is_none());
         // Words the service dressed say themselves what is an address; in the others it is looked for.
         let spans = extra.map(|extra| extra.spans.as_slice()).filter(|spans| !spans.is_empty());
         let links = if spans.is_some() { Vec::new() } else { words.map(format::links).unwrap_or_default() };
@@ -1800,6 +1813,7 @@ impl<'a> Bubble<'a> {
                     .map(|galley| galley.size().x)
                     .fold(0.0, f32::max);
                 let widest = media.as_ref().map_or(widest, |plan| widest.max(plan.size.x)).max(quote_width.min(inner));
+                let widest = contact.as_ref().map_or(widest, |card| widest.max(card.width));
                 let widest = forwarded.as_ref().map_or(widest, |galley| widest.max(FORWARDED_MARK + galley.size().x));
                 let content = match (inline, last_line) {
                     (true, Some(end)) => widest.max(end + 10.0 + foot),
@@ -1820,6 +1834,9 @@ impl<'a> Bubble<'a> {
                 }
                 if let Some(body) = &body {
                     height += body.size().y;
+                }
+                if let Some(card) = &contact {
+                    height += CARD_HEAD + if card.phone.is_some() { CARD_BUTTON } else { 0.0 };
                 }
                 if !inline && !tucked {
                     height += time.size().y + 1.0;
@@ -1843,6 +1860,7 @@ impl<'a> Bubble<'a> {
             mark_width,
             inline,
             media,
+            contact,
             stamped,
             tucked,
             size,
@@ -1856,6 +1874,92 @@ impl<'a> Bubble<'a> {
             + if row.starts_day { DAY_HEIGHT } else { 0.0 }
             + if row.reactions.is_empty() { 0.0 } else { REACTIONS_ROOM }
             + self.buttons_room
+    }
+}
+
+/// The card of a shared contact: a face, the name and the number, and under them a line
+/// that opens the chat with the person, as the phone shows it.
+struct ContactCard {
+    /// How wide the card is.
+    width: f32,
+    name: Arc<Galley>,
+    /// The number, when the card has one: written, and its digits.
+    phone: Option<CardPhone>,
+    initials: String,
+    tint: usize,
+    /// Whose picture goes on the card, when the number is known.
+    jid: Option<Jid>,
+}
+
+struct CardPhone {
+    shown: Arc<Galley>,
+    digits: String,
+}
+
+impl ContactCard {
+    fn build(painter: &Painter, message: &Message, inner: f32, palette: &Palette) -> Self {
+        let (name, digits) = message.text.as_deref().map_or(("", None), zapspace_model::card_parts);
+        let name = if name.is_empty() {
+            digits.map(format::pretty_digits).unwrap_or_else(|| "Contato".to_owned())
+        } else {
+            name.to_owned()
+        };
+        let width = CARD_WIDTH.min(inner);
+        let room = width - 2.0 * CARD_FACE - 12.0;
+        let jid = digits.map(|digits| Jid::new(format!("{digits}@s.whatsapp.net")));
+        // The same colour the person's initials have everywhere else, when the number is known.
+        let tint = format::tint_index(jid.as_ref().unwrap_or(&Jid::new(&name)), AVATARS.len());
+        Self {
+            width,
+            initials: format::initials(&name),
+            name: painter.layout_job(one_line(name, fonts::semibold(BODY), palette.text, room)),
+            phone: digits.map(|digits| CardPhone {
+                shown: painter.layout_job(one_line(
+                    format::pretty_digits(digits),
+                    fonts::regular(12.5),
+                    palette.weak,
+                    room,
+                )),
+                digits: digits.to_owned(),
+            }),
+            tint,
+            jid,
+        }
+    }
+
+    /// The face, the name and the number, from `at` (the top left of the text).
+    fn paint_head(&self, painter: &Painter, at: egui::Pos2, face: Option<egui::TextureId>) {
+        let center = pos2(at.x + CARD_FACE, at.y + CARD_HEAD / 2.0);
+        match face {
+            Some(texture) => paint::face(painter, center, CARD_FACE, texture),
+            None => paint::avatar(painter, center, CARD_FACE, self.tint, &self.initials),
+        }
+        let left = center.x + CARD_FACE + 12.0;
+        match &self.phone {
+            Some(phone) => {
+                let name_top = center.y - 1.0 - self.name.size().y;
+                painter.galley(pos2(left, name_top), self.name.clone(), Color32::PLACEHOLDER);
+                painter.galley(pos2(left, center.y + 1.0), phone.shown.clone(), Color32::PLACEHOLDER);
+            }
+            None => {
+                painter.galley(
+                    pos2(left, center.y - self.name.size().y / 2.0),
+                    self.name.clone(),
+                    Color32::PLACEHOLDER,
+                );
+            }
+        }
+    }
+
+    /// The line at the bottom of the bubble that opens the chat, in `block`.
+    fn paint_button(&self, painter: &Painter, block: Rect, hovered: bool, palette: &Palette) {
+        if hovered {
+            let corners = egui::CornerRadius { nw: 0, ne: 0, sw: RADIUS, se: RADIUS };
+            painter.rect_filled(block, corners, palette.text.gamma_multiply(0.06));
+        }
+        painter
+            .line_segment([block.left_top(), block.right_top()], Stroke::new(1.0, palette.text.gamma_multiply(0.12)));
+        painter.text(block.center(), egui::Align2::CENTER_CENTER, "Conversar", fonts::medium(BODY), palette.link());
     }
 }
 
@@ -2065,6 +2169,12 @@ fn messages(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, 
     let mut acts = Vec::new();
     let mut previews =
         Previews::new(&mut view.thumbs, &mut view.movers, &model.sticker_files, &archive, thread_ref.account);
+    // The picture of the person on a shared contact card: their WhatsApp profile picture, as
+    // the phone shows it (the card itself carries none).
+    let card_face = |ctx: &egui::Context, jid: &Jid| {
+        let tab = model.tabs.get(who.tab).filter(|_| who.channel == Channel::WhatsApp)?;
+        model.faces.borrow_mut().get(ctx, &tab.handle, jid)
+    };
     let output = area.show_viewport(ui, |ui, viewport| {
         if viewport.min.y < LOAD_AHEAD {
             // What is kept here comes first; past it, the service is asked where it can be.
@@ -2080,6 +2190,7 @@ fn messages(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, 
             who,
             &around,
             &mut previews,
+            &card_face,
             opened,
             sending,
             found,
@@ -2387,6 +2498,7 @@ fn draw_rows(
     who: &Who,
     around: &Around<'_>,
     previews: &mut Previews<'_>,
+    card_face: &dyn Fn(&egui::Context, &Jid) -> Option<egui::TextureId>,
     opened: &Opened,
     sending: &HashMap<(AccountId, MessageId), u8>,
     found: Option<i64>,
@@ -2541,6 +2653,7 @@ fn draw_rows(
             mark_width,
             inline,
             mut media,
+            contact,
             stamped,
             tucked,
             ..
@@ -2638,6 +2751,11 @@ fn draw_rows(
                 cursor += plan.size.y + media::CARD_GAP;
             }
             media_rect = Some(block);
+        }
+        if let Some(card) = &contact {
+            let face = card.jid.as_ref().and_then(|jid| card_face(ui.ctx(), jid));
+            card.paint_head(&painter, pos2(text_left, cursor), face);
+            cursor += CARD_HEAD;
         }
         let body_text = message.text.clone().filter(|text| !text.is_empty());
         let mut body_bottom = cursor;
@@ -2833,6 +2951,24 @@ fn draw_rows(
             if button.clicked() {
                 later.push(RowAct::Jump(quote.id.clone()));
             }
+        }
+        // A shared contact: the line under its card opens the chat with the person.
+        if let Some((card, phone)) = contact.as_ref().and_then(|card| Some((card, card.phone.as_ref()?)))
+            && picked.is_none()
+        {
+            let block = Rect::from_min_max(pos2(rect.left(), rect.bottom() - CARD_BUTTON), rect.max);
+            let button = ui
+                .interact(block, ui.make_persistent_id(("contact", row.seq)), Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            button.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Conversar com o contato"));
+            card.paint_button(&painter, block, button.hovered(), palette);
+            menu::context(&button, palette, menu::WIDE, &mut menu);
+            if button.clicked() {
+                later.push(RowAct::ChatWith(phone.digits.clone()));
+            }
+        } else if let Some(card) = contact.as_ref().filter(|card| card.phone.is_some()) {
+            let block = Rect::from_min_max(pos2(rect.left(), rect.bottom() - CARD_BUTTON), rect.max);
+            card.paint_button(&painter, block, false, palette);
         }
         // The words are a target of their own: dragging over them selects text (Cmd+C copies
         // it), and a web address in them opens in the browser.
