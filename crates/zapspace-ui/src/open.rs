@@ -621,6 +621,7 @@ mod tests {
             media: Some(info),
             raw: None,
             quote: None,
+            extra: None,
         }
     }
 

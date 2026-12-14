@@ -334,6 +334,7 @@ pub fn live_message(inbound: &InboundMessage) -> Option<Message> {
         media: media_info(&inbound.message),
         raw: raw_to_keep(&inbound.message, kind),
         quote: quote_of(&inbound.message, &jid(&source.chat)),
+        extra: None,
     })
 }
 
@@ -429,6 +430,7 @@ pub fn history_messages(conversation: &wa::Conversation, me: Option<&Jid>) -> Ve
             media: media_info(inner),
             raw: raw_to_keep(inner, kind),
             quote: quote_of(inner, &chat),
+            extra: None,
         });
     }
     out

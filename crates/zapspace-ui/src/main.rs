@@ -14,6 +14,7 @@ mod attach;
 mod chime;
 mod clean;
 mod desk;
+mod dress;
 mod engine;
 mod faces;
 mod film;
@@ -23,6 +24,7 @@ mod open;
 mod picker;
 mod powershell;
 mod record;
+mod service;
 mod sight;
 mod speaker;
 mod state;
@@ -60,6 +62,8 @@ Uso: zapspace-ui [opções]
   --chatter SEGUNDOS   no modo --demo, de quanto em quanto tempo chega uma mensagem (padrão 4; 0 = nenhuma)
   --history N          no modo --demo, quantas mensagens cada conversa tem (padrão 80; no máximo 20000)
   --demo-qr            no modo --demo, acrescenta uma conta que ainda espera a leitura do QR
+  --demo-telegram PASSO  no modo --demo, acrescenta uma conta do Telegram parada num passo da entrada:
+                       dados, qr, telefone, codigo, codigo-errado, espera ou senha
   --demo-vazio         no modo --demo, começa sem conta nenhuma, como na primeira vez de quem instala
   --demo-atualizacao VERSÃO  no modo --demo, faz de conta que essa versão acabou de sair (nada é baixado)
   --data PASTA         onde ficam os dados (padrão: Library/Application Support/ZapSpace no Mac,
@@ -134,6 +138,16 @@ fn parse_args() -> Result<Option<Args>, String> {
             "--demo-qr" => {
                 args.demo = true;
                 args.scene = Scene::Pairing;
+            }
+            "--demo-telegram" => {
+                let word = value("--demo-telegram")?;
+                let step = engine::TelegramStep::from_word(&word).ok_or_else(|| {
+                    format!(
+                        "--demo-telegram: \"{word}\" não é dados, qr, telefone, codigo, codigo-errado, espera nem senha"
+                    )
+                })?;
+                args.demo = true;
+                args.scene = Scene::Telegram(step);
             }
             "--demo-vazio" => {
                 args.demo = true;

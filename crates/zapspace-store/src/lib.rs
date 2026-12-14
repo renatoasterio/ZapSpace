@@ -1,4 +1,4 @@
-//! The encrypted message archive of one WhatsApp account.
+//! The encrypted message archive of one account.
 //!
 //! One account, one file: `archive.db`, a SQLCipher database opened with a raw
 //! 256-bit key. Inside it live the chat list, the messages and a full-text

@@ -21,6 +21,10 @@ pub enum CoreError {
 
     #[error("there is no such account")]
     NoSuchAccount,
+
+    /// The account is of a channel this build was not given a backend for.
+    #[error("this version cannot open accounts of that kind")]
+    NoSuchChannel,
 }
 
 impl CoreError {

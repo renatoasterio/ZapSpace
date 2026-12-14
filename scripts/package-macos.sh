@@ -5,6 +5,11 @@
 #   scripts/package-macos.sh --install  also copy it to /Applications
 #   scripts/package-macos.sh --dmg      also make the disk image people download
 #
+# A Telegram account is entered without asking for an api_id and an api_hash when the
+# build carries the project's own: ZAPSPACE_TELEGRAM_API_ID and ZAPSPACE_TELEGRAM_API_HASH,
+# from the environment or from ~/.config/zapspace/telegram-app.env (two lines, NAME=value).
+# They are never in the repository. Without them the build asks each user for theirs.
+#
 # Needs CMake (the calls' sound codec is built with it) and Xcode's `swiftc` (the helper that
 # decodes films). Nothing is downloaded (`--offline`). The bundle is signed ad hoc, which is enough to run
 # on the machine that built it; giving it to somebody else needs a Developer ID and notarization.
@@ -14,6 +19,19 @@ cd "$(dirname "$0")/.."
 export PATH="$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin:/opt/homebrew/bin:$PATH"
 version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
 app="target/release/bundle/ZapSpace.app"
+
+# The values of the project's Telegram application, when this machine has them.
+telegram_env="${ZAPSPACE_TELEGRAM_ENV:-$HOME/.config/zapspace/telegram-app.env}"
+if [ -z "${ZAPSPACE_TELEGRAM_API_ID:-}" ] && [ -f "$telegram_env" ]; then
+    ZAPSPACE_TELEGRAM_API_ID=$(sed -n 's/^ZAPSPACE_TELEGRAM_API_ID=//p' "$telegram_env" | head -1 | tr -d '[:space:]"')
+    ZAPSPACE_TELEGRAM_API_HASH=$(sed -n 's/^ZAPSPACE_TELEGRAM_API_HASH=//p' "$telegram_env" | head -1 | tr -d '[:space:]"')
+    export ZAPSPACE_TELEGRAM_API_ID ZAPSPACE_TELEGRAM_API_HASH
+fi
+if [[ "${ZAPSPACE_TELEGRAM_API_ID:-}" =~ ^[0-9]+$ && "${ZAPSPACE_TELEGRAM_API_HASH:-}" =~ ^[0-9a-fA-F]{32}$ ]]; then
+    echo "Telegram: esta compilação leva os dados do aplicativo; a conta entra só com QR code ou telefone"
+else
+    echo "Telegram: sem dados do aplicativo nesta compilação; cada conta vai pedir api_id e api_hash"
+fi
 
 if [ "${SKIP_BUILD:-0}" != 1 ]; then
     # The symbols are taken out below with the system's `strip`, not by the compiler: on the
@@ -29,7 +47,8 @@ cp target/release/zapspace-ui "$app/Contents/MacOS/ZapSpace"
 strip -x "$app/Contents/MacOS/ZapSpace"
 # The helper that plays films inside the window: the app looks for it beside itself.
 cp target/release/zapspace-film "$app/Contents/MacOS/zapspace-film"
-# And the one that is the camera and the screen of a video call.
+# And the one that is the camera and the screen of a video call. It carries VP8 (for Telegram)
+# only when libvpx was there to link when it was built: `brew install libvpx`.
 cp target/release/zapspace-camera "$app/Contents/MacOS/zapspace-camera"
 # And the one that converts a video before it is sent.
 cp target/release/zapspace-video "$app/Contents/MacOS/zapspace-video"

@@ -3,7 +3,7 @@ use rusqlite::Connection;
 use crate::error::StoreError;
 
 /// The schema version this build writes and understands.
-pub(crate) const LATEST: i64 = 12;
+pub(crate) const LATEST: i64 = 13;
 
 /// "ZAPS", so a file can be told apart from other SQLite databases.
 const APPLICATION_ID: i64 = 0x5A41_5053;
@@ -231,6 +231,23 @@ const V11: &str = "ALTER TABLE message ADD COLUMN forwarded INTEGER;";
 /// it was read (which is the order they come in after a time away).
 const V12: &str = "ALTER TABLE chat ADD COLUMN read_until INTEGER;";
 
+/// Version 13: what the services that say more of a message say of it.
+///
+/// * `message.extra` is a small JSON text: how the words are dressed, the buttons under
+///   the message, how many saw it (see `zapspace_model::Extra`).
+/// * `reaction.count` is how many people a row stands for: a service that only tells the
+///   totals gets one row an emoji, under a sender that is not an address.
+/// * `chat.flags` are the bits of `zapspace_model::ChatFlags`.
+/// * `message_short_id` finds a message by its id alone, for a service that says "these
+///   were deleted" without saying where. Only short ids are in it: the long ones are of
+///   the services that always say the chat, so their archives gain nothing in size.
+const V13: &str = "
+ALTER TABLE message ADD COLUMN extra TEXT;
+ALTER TABLE reaction ADD COLUMN count INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE chat ADD COLUMN flags INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX message_short_id ON message (id) WHERE length(id) < 12;
+";
+
 /// Brings the file to [`LATEST`]. Refuses files from the future.
 pub(crate) fn migrate(conn: &Connection) -> Result<(), StoreError> {
     let current: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
@@ -277,6 +294,9 @@ pub(crate) fn migrate(conn: &Connection) -> Result<(), StoreError> {
     }
     if current < 12 {
         tx.execute_batch(V12)?;
+    }
+    if current < 13 {
+        tx.execute_batch(V13)?;
     }
     tx.execute_batch(&format!("PRAGMA user_version = {LATEST};"))?;
     tx.commit()?;

@@ -34,6 +34,10 @@ pub struct Row {
     pub mentions: Vec<std::ops::Range<usize>>,
     /// Who wrote the message this one answers, as the view names them.
     pub quote_who: Option<String>,
+    /// The topic of the group it was written in is named above it: the first of a run in that topic.
+    pub show_topic: bool,
+    /// What the message hides until it is clicked is shown. Owned by the view.
+    pub revealed: bool,
     /// Height in points as last laid out, zero while unknown. Owned by the view.
     pub height: f32,
     /// What `height` was measured for (see [`Row::layout_key`]). Owned by the view.
@@ -48,6 +52,13 @@ impl Row {
             | u8::from(self.show_sender) << 1
             | u8::from(self.starts_run) << 2
             | u8::from(!self.reactions.is_empty()) << 3
+            | u8::from(self.show_topic) << 4
+            | u8::from(self.revealed) << 5
+    }
+
+    /// The topic of the group the message was written in, where the group has them.
+    pub fn topic(&self) -> Option<&str> {
+        self.message.extra.as_ref()?.topic.as_deref().filter(|topic| !topic.trim().is_empty())
     }
 
     /// Where the row sits in the history: time first, then the archive's order.
@@ -149,6 +160,8 @@ impl Thread {
             starts_run: false,
             mentions: Vec::new(),
             quote_who: None,
+            show_topic: false,
+            revealed: false,
             height: 0.0,
             measured_key: 0,
         }
@@ -172,6 +185,8 @@ impl Thread {
                 && previous.is_none_or(|previous| {
                     row.starts_day || previous.message.from_me || previous.message.sender != row.message.sender
                 });
+            row.show_topic =
+                row.topic().is_some_and(|topic| row.starts_day || previous.and_then(Row::topic) != Some(topic));
         }
     }
 
@@ -235,6 +250,7 @@ impl Thread {
                         if row.message.text != stored.message.text
                             || row.message.kind != stored.message.kind
                             || row.message.media != stored.message.media
+                            || row.message.extra != stored.message.extra
                         {
                             row.height = 0.0;
                             // Whoever it pointed at is told again with the new words.
@@ -320,6 +336,7 @@ mod tests {
                 media: None,
                 raw: None,
                 quote: None,
+                extra: None,
             },
         }
     }
@@ -547,5 +564,44 @@ mod tests {
         assert_eq!(Appended(1).then(Appended(2)), Appended(3));
         assert_eq!(Appended(1).then(Reset), Reset);
         assert_eq!(Reset.then(Updated), Reset);
+    }
+
+    fn in_topic(seq: i64, minutes: i64, topic: &str) -> StoredMessage {
+        let mut stored = stored(CHAT, seq, minutes * MINUTE, false, CHAT);
+        let topic = (!topic.is_empty()).then(|| topic.to_owned());
+        stored.message.extra = Some(zapspace_model::Extra { topic, ..zapspace_model::Extra::default() });
+        stored
+    }
+
+    #[test]
+    fn the_topic_is_named_over_the_first_message_of_a_run_in_it() {
+        let mut thread = thread();
+        thread.merge_newest(page(
+            vec![in_topic(1, 1, "Suporte"), in_topic(2, 2, "Suporte"), in_topic(3, 3, "Vendas"), in_topic(4, 4, "")],
+            None,
+        ));
+        let shown: Vec<bool> = thread.rows().iter().map(|row| row.show_topic).collect();
+        assert_eq!(shown, [true, false, true, false]);
+        assert_eq!(thread.rows()[2].topic(), Some("Vendas"));
+        assert_eq!(thread.rows()[3].topic(), None);
+        // Naming it changes how tall the row is.
+        assert_ne!(thread.rows()[0].layout_key(), thread.rows()[1].layout_key());
+    }
+
+    #[test]
+    fn what_the_service_adds_to_a_message_has_it_measured_again_and_keeps_what_was_revealed() {
+        let mut thread = thread();
+        thread.merge_newest(page(vec![in_topic(1, 1, ""), in_topic(2, 2, "")], None));
+        for row in thread.rows_mut() {
+            row.height = 40.0;
+            row.revealed = true;
+        }
+        // The post was seen by more people: the number beside its time grows.
+        let mut seen = in_topic(2, 2, "");
+        seen.message.extra = Some(zapspace_model::Extra { views: Some(1200), ..zapspace_model::Extra::default() });
+        assert_eq!(thread.merge_newest(page(vec![in_topic(1, 1, ""), seen], None)), Change::Updated);
+        assert_eq!(thread.rows()[0].height, 40.0);
+        assert_eq!(thread.rows()[1].height, 0.0);
+        assert!(thread.rows()[1].revealed, "what the reader uncovered stays uncovered");
     }
 }

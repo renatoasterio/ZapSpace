@@ -8,17 +8,27 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use zapspace_model::{AccountId, Rgb};
+use zapspace_model::{AccountId, Channel, Rgb};
 
 use crate::CoreError;
 
-const VERSION: u32 = 1;
+/// The newest format this program reads.
+const VERSION: u32 = 2;
+
+/// The format of a list of WhatsApp accounts only, which is every list written before
+/// there was another channel. Such a list is still written this way, so that an older
+/// program goes on reading it.
+const VERSION_WHATSAPP_ONLY: u32 = 1;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountRecord {
     pub id: AccountId,
     pub label: String,
     pub color: Rgb,
+    /// The service the account talks to. Not written for WhatsApp, which is what a
+    /// list without it means.
+    #[serde(default, skip_serializing_if = "Channel::is_whatsapp")]
+    pub channel: Channel,
     /// The sound a message to this number makes, by the window's word for it; `None` for
     /// the usual one. Lists written before there was a choice have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -100,7 +110,12 @@ impl Registry {
     /// Writes a temporary file, flushes it, and renames it over the real one,
     /// so a crash leaves either the old list or the new one, never half.
     fn save(&self) -> Result<(), CoreError> {
-        let file = File { version: VERSION, accounts: self.accounts.clone() };
+        // An older program ignores what it does not know of a record, and would open an
+        // account of another channel as a WhatsApp number. The newer format makes it
+        // refuse the list instead.
+        let only_whatsapp = self.accounts.iter().all(|record| record.channel.is_whatsapp());
+        let version = if only_whatsapp { VERSION_WHATSAPP_ONLY } else { VERSION };
+        let file = File { version, accounts: self.accounts.clone() };
         let bytes = serde_json::to_vec_pretty(&file).map_err(|error| CoreError::Registry(error.to_string()))?;
         let io = |error| CoreError::io("save the account list", error);
 
@@ -133,7 +148,50 @@ mod tests {
     use super::*;
 
     fn record(n: u128, label: &str) -> AccountRecord {
-        AccountRecord { id: AccountId::from_u128(n), label: label.into(), color: Rgb(1, 2, 3), sound: None }
+        AccountRecord {
+            id: AccountId::from_u128(n),
+            label: label.into(),
+            color: Rgb(1, 2, 3),
+            channel: Channel::WhatsApp,
+            sound: None,
+        }
+    }
+
+    #[test]
+    fn a_list_from_before_there_were_channels_reads_as_whatsapp_and_is_written_back_the_same() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("accounts.json");
+        let mut registry = Registry::load(&path).unwrap();
+        registry.add(record(1, "Empresa")).unwrap();
+        let old = fs::read(&path).unwrap();
+        let text = String::from_utf8(old.clone()).unwrap();
+        assert!(text.contains(r#""version": 1"#) && !text.contains("channel"));
+
+        let mut reloaded = Registry::load(&path).unwrap();
+        assert_eq!(reloaded.accounts()[0].channel, Channel::WhatsApp);
+        assert!(reloaded.update(AccountId::from_u128(1), "Empresa", Rgb(1, 2, 3)).unwrap());
+        assert_eq!(fs::read(&path).unwrap(), old);
+    }
+
+    #[test]
+    fn a_list_with_another_channel_is_in_a_format_older_programs_refuse() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("accounts.json");
+        let mut registry = Registry::load(&path).unwrap();
+        registry.add(record(1, "Empresa")).unwrap();
+        registry.add(AccountRecord { channel: Channel::Telegram, ..record(2, "Pessoal") }).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains(r#""version": 2"#) && text.contains(r#""channel": "telegram""#));
+        let reloaded = Registry::load(&path).unwrap();
+        assert_eq!(reloaded.accounts()[1].channel, Channel::Telegram);
+        registry.add(AccountRecord { channel: Channel::Telegram, ..record(3, "Pessoal") }).unwrap();
+        assert!(fs::read_to_string(&path).unwrap().contains(r#""channel": "telegram""#));
+        assert_eq!(Registry::load(&path).unwrap().accounts()[2].channel, Channel::Telegram);
+        assert!(registry.remove(AccountId::from_u128(3)).unwrap());
+
+        // Without it the list is again one any version reads.
+        assert!(registry.remove(AccountId::from_u128(2)).unwrap());
+        assert!(fs::read_to_string(&path).unwrap().contains(r#""version": 1"#));
     }
 
     #[test]

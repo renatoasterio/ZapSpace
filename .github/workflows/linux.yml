@@ -71,6 +71,12 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked --keep-going -- -D warnings
 
       - name: Release build of the window
+        # The project's Telegram application, so that an account is entered without asking
+        # for an api_id. Empty where the secrets are not given (a fork, a pull request from
+        # one): that build asks each user for theirs.
+        env:
+          ZAPSPACE_TELEGRAM_API_ID: ${{ secrets.ZAPSPACE_TELEGRAM_API_ID }}
+          ZAPSPACE_TELEGRAM_API_HASH: ${{ secrets.ZAPSPACE_TELEGRAM_API_HASH }}
         run: cargo build --release --locked -p zapspace-ui -p zapspace-cli -p zapspace-webcam
 
       - name: What the window links against

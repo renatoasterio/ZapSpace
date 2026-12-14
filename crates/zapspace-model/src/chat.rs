@@ -13,6 +13,45 @@ pub enum Origin {
     History,
 }
 
+/// What a conversation is, beyond what its address tells: small facts the service
+/// gives, kept as bits so that a new one costs nothing in the archive.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ChatFlags(pub u32);
+
+impl ChatFlags {
+    pub const NONE: Self = Self(0);
+    /// The account may read it but not write in it: a channel it does not run, a
+    /// group whose owners closed it.
+    pub const READ_ONLY: Self = Self(1);
+    /// The other side is a program.
+    pub const BOT: Self = Self(1 << 1);
+    /// A group whose messages are sorted into topics.
+    pub const FORUM: Self = Self(1 << 2);
+    /// The account is not in it: a channel or a group it is only looking at.
+    pub const NOT_JOINED: Self = Self(1 << 3);
+    /// A program that has not been started yet: it hears nothing until it is.
+    pub const NOT_STARTED: Self = Self(1 << 4);
+
+    pub const fn has(self, flag: Self) -> bool {
+        self.0 & flag.0 == flag.0
+    }
+
+    #[must_use]
+    pub const fn with(self, flag: Self) -> Self {
+        Self(self.0 | flag.0)
+    }
+
+    #[must_use]
+    pub const fn without(self, flag: Self) -> Self {
+        Self(self.0 & !flag.0)
+    }
+
+    #[must_use]
+    pub const fn set(self, flag: Self, on: bool) -> Self {
+        if on { self.with(flag) } else { self.without(flag) }
+    }
+}
+
 /// A chat as the chat list shows it.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Chat {
@@ -31,6 +70,7 @@ pub struct Chat {
     pub muted_until: Option<Timestamp>,
     /// The phone number (digits only) of a person whose address does not carry it.
     pub phone: Option<String>,
+    pub flags: ChatFlags,
 }
 
 impl Chat {
@@ -63,11 +103,22 @@ pub struct ChatMeta {
     /// The account read the chat on another of its devices at this moment: nothing
     /// that came before it is unread, whether it is archived already or arrives later.
     pub read_until: Option<Timestamp>,
+    /// All the flags at once, when the service told them.
+    pub flags: Option<ChatFlags>,
 }
 
 impl ChatMeta {
     pub fn new(jid: Jid) -> Self {
-        Self { jid, name: None, pinned: None, archived: None, muted_until: None, unread: None, read_until: None }
+        Self {
+            jid,
+            name: None,
+            pinned: None,
+            archived: None,
+            muted_until: None,
+            unread: None,
+            read_until: None,
+            flags: None,
+        }
     }
 }
 

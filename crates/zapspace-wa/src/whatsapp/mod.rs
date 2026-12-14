@@ -90,6 +90,7 @@ impl Sight {
             while let Ok(frame) = pictures.recv().await {
                 let unit = crate::VideoUnit {
                     data: frame.data,
+                    format: crate::VideoFormat::H264,
                     whole: frame.keyframe,
                     turns: upright_turns(frame.orientation),
                     from: frame.sender.as_ref().map(convert::jid),
@@ -105,6 +106,10 @@ impl Sight {
         let camera = video.camera.clone();
         tokio::spawn(async move {
             while let Ok(unit) = camera.recv().await {
+                // WhatsApp's calls are H.264 only, and this side never asks for another.
+                if unit.format != crate::VideoFormat::H264 {
+                    continue;
+                }
                 let frame = TimedVideoFrame::builder().data(unit.data).timestamp(unit.stamp).build();
                 if timed.send(frame).await.is_err() {
                     return;
@@ -800,6 +805,7 @@ impl Bridge {
             phone: client.pn().map(|jid| jid.user().to_owned()),
             push_name: Some(push_name.trim().to_owned()).filter(|name| !name.is_empty()),
             business: None,
+            address: None,
         };
         self.emit(Event::Profile(profile)).await;
         self.online.send_replace(true);
@@ -1288,6 +1294,19 @@ async fn session(context: AccountContext, mut commands: mpsc::Receiver<Command>,
                 Some(Command::SetPresence { online }) => {
                     let _ = controls.try_send(Control::Presence(online));
                 }
+                // What WhatsApp has none of.
+                Some(
+                    command @ (Command::Login(_)
+                    | Command::History { .. }
+                    | Command::Typing { .. }
+                    | Command::FindHandle { .. }
+                    | Command::Join { .. }
+                    | Command::PressButton { .. }
+                    | Command::BotCommands { .. }
+                    | Command::Sponsored { .. }
+                    | Command::SponsoredSeen { .. }
+                    | Command::SponsoredClicked { .. }),
+                ) => command.not_here(),
             },
             outcome = &mut handle => {
                 debug!(?outcome, "the protocol client stopped");
@@ -1367,7 +1386,7 @@ async fn send_loop(client: Arc<Client>, bridge: Arc<Bridge>, mut jobs: mpsc::Rec
             Outgoing::Text { chat, id, text, reply } => {
                 let message = text_message(&client, &chat, text, reply).await;
                 if deliver(&client, &bridge, &chat, &id, message).await {
-                    Event::Accepted { chat, id, timestamp: Timestamp::now(), raw: None }
+                    Event::Accepted { chat, id, timestamp: Timestamp::now(), raw: None, server_id: None }
                 } else {
                     Event::Rejected { chat, id }
                 }
@@ -1376,7 +1395,7 @@ async fn send_loop(client: Arc<Client>, bridge: Arc<Bridge>, mut jobs: mpsc::Rec
                 let message = outgoing::contact(&name, &phone);
                 let sent = whatsapp_rust::waproto::codec::message_to_vec(&message);
                 if deliver(&client, &bridge, &chat, &id, message).await {
-                    Event::Accepted { chat, id, timestamp: Timestamp::now(), raw: Some(sent) }
+                    Event::Accepted { chat, id, timestamp: Timestamp::now(), raw: Some(sent), server_id: None }
                 } else {
                     Event::Rejected { chat, id }
                 }
@@ -1385,7 +1404,7 @@ async fn send_loop(client: Arc<Client>, bridge: Arc<Bridge>, mut jobs: mpsc::Rec
                 Some(message) => {
                     let sent = whatsapp_rust::waproto::codec::message_to_vec(&message);
                     if deliver(&client, &bridge, &chat, &id, message).await {
-                        Event::Accepted { chat, id, timestamp: Timestamp::now(), raw: Some(sent) }
+                        Event::Accepted { chat, id, timestamp: Timestamp::now(), raw: Some(sent), server_id: None }
                     } else {
                         Event::Rejected { chat, id }
                     }
@@ -1404,7 +1423,9 @@ async fn send_loop(client: Arc<Client>, bridge: Arc<Bridge>, mut jobs: mpsc::Rec
                 let sent = timeout(MEDIA_JOB_MAX, deliver_media(&client, &bridge, &chat, &id, &media, Some(&to))).await;
                 bridge.forget_cancel(&id);
                 match sent {
-                    Ok(Some(raw)) => Event::Accepted { chat, id, timestamp: Timestamp::now(), raw: Some(raw) },
+                    Ok(Some(raw)) => {
+                        Event::Accepted { chat, id, timestamp: Timestamp::now(), raw: Some(raw), server_id: None }
+                    }
                     Ok(None) => Event::Rejected { chat, id },
                     Err(_) => {
                         warn!("the status took too long and was given up on");
@@ -1415,7 +1436,9 @@ async fn send_loop(client: Arc<Client>, bridge: Arc<Bridge>, mut jobs: mpsc::Rec
             Outgoing::StatusText { id, text, background, link, to } => {
                 let chat = Jid::new(Jid::STATUS);
                 match deliver_status_text(&client, &bridge, &id, &text, background, link.as_ref(), &to).await {
-                    Some(raw) => Event::Accepted { chat, id, timestamp: Timestamp::now(), raw: Some(raw) },
+                    Some(raw) => {
+                        Event::Accepted { chat, id, timestamp: Timestamp::now(), raw: Some(raw), server_id: None }
+                    }
                     None => Event::Rejected { chat, id },
                 }
             }
@@ -1423,7 +1446,9 @@ async fn send_loop(client: Arc<Client>, bridge: Arc<Bridge>, mut jobs: mpsc::Rec
                 let sent = timeout(MEDIA_JOB_MAX, deliver_media(&client, &bridge, &chat, &id, &media, None)).await;
                 bridge.forget_cancel(&id);
                 match sent {
-                    Ok(Some(raw)) => Event::Accepted { chat, id, timestamp: Timestamp::now(), raw: Some(raw) },
+                    Ok(Some(raw)) => {
+                        Event::Accepted { chat, id, timestamp: Timestamp::now(), raw: Some(raw), server_id: None }
+                    }
                     Ok(None) => Event::Rejected { chat, id },
                     Err(_) => {
                         warn!("the attachment took too long and was given up on");
@@ -2444,6 +2469,8 @@ async fn change_own(client: &Client, chat: &Jid, id: &MessageId, change: &Change
             timeout(SEND_ATTEMPT, client.edit_message(request)).await
         }
         Change::Revoked => timeout(SEND_ATTEMPT, client.revoke_message(&target)).await,
+        // What a service says of a message, not something an account asks for.
+        Change::Rewritten { .. } | Change::ReactionsSet(_) | Change::Seen(_) => return false,
     };
     match sent {
         Ok(Ok(_)) => true,

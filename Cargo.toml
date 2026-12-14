@@ -2,13 +2,15 @@
 resolver = "3"
 members = ["crates/*"]
 # Third-party code carried with a fix (see vendor/README.md): not ours to lint or format.
-exclude = ["vendor"]
+# Prototypes are throwaway programs with a lock file of their own.
+exclude = ["vendor", "prototypes"]
 # `cargo build` and `cargo test` leave the window out: it pulls in a GPU stack
 # that the engine never needs. Build it with `cargo build --release -p zapspace-ui`.
 default-members = [
     "crates/zapspace-model",
     "crates/zapspace-store",
     "crates/zapspace-wa",
+    "crates/zapspace-tg",
     "crates/zapspace-core",
     "crates/zapspace-media",
     "crates/zapspace-editor",
@@ -16,7 +18,7 @@ default-members = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 # Minimum supported Rust version of whatsapp-rust 0.8.
 rust-version = "1.95"
@@ -28,6 +30,7 @@ publish = false
 zapspace-model = { path = "crates/zapspace-model" }
 zapspace-store = { path = "crates/zapspace-store" }
 zapspace-wa = { path = "crates/zapspace-wa" }
+zapspace-tg = { path = "crates/zapspace-tg" }
 zapspace-core = { path = "crates/zapspace-core" }
 zapspace-media = { path = "crates/zapspace-media" }
 zapspace-editor = { path = "crates/zapspace-editor" }
@@ -61,6 +64,10 @@ diesel = { version = "2.4", default-features = false, features = ["sqlite"] }
 # nothing, silently: the device keys would sit on disk in clear. The device
 # store also refuses to open on anything but SQLCipher (see `device.rs`).
 libsqlite3-sys = { version = "0.40", features = ["bundled-sqlcipher"] }
+
+# The Telegram protocol library (MTProto, pure Rust). Exact version on purpose, and
+# without features: the default set brings no storage of its own.
+grammers-client = "=0.12.0"
 
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"
@@ -98,6 +105,21 @@ async-channel = "2"
 # noise suppression, AGC2), ported to Rust: nothing to compile but Rust, the same on the Mac
 # and on Windows.
 sonora = "0.3"
+
+# Telegram's calls. Their media is WebRTC: str0m does ICE, DTLS-SRTP and the data
+# channel in Rust, with RustCrypto for its cryptography (no OpenSSL). Exact version:
+# it is pre-1.0. The key of a call is agreed with Diffie-Hellman over a 2048-bit group
+# (num-bigint), checked with SHA-1 and SHA-256, and the signaling is encrypted with
+# AES-256-CTR: the RustCrypto crates grammers already brings, at the same versions.
+str0m = { version = "=0.26.0", default-features = false, features = ["rust-crypto"] }
+num-bigint = "0.4"
+sha1 = "0.10"
+sha2 = "0.10"
+aes = "0.8"
+ctr = "0.9"
+# The secret of a call's key and its random ids, from the system. Already in the build
+# through grammers.
+getrandom = "0.4"
 
 # The picture editor draws with these, on the CPU, offline: strokes and shapes
 # (tiny-skia) and the outlines of the letters (ab_glyph).

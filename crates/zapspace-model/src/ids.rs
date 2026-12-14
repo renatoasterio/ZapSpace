@@ -6,7 +6,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-/// Stable local identifier of one linked WhatsApp number.
+/// Stable local identifier of one linked account: a WhatsApp number or a
+/// Telegram account.
 ///
 /// It is generated here and never derived from the phone number, so it
 /// survives a number change and never leaks into file names.
@@ -53,8 +54,11 @@ impl FromStr for AccountId {
     }
 }
 
-/// A WhatsApp address: a person (`…@s.whatsapp.net` or `…@lid`), a group
-/// (`…@g.us`), a broadcast list, a newsletter.
+/// The address of a conversation or of who wrote in it. On WhatsApp: a person
+/// (`…@s.whatsapp.net` or `…@lid`), a group (`…@g.us`), a broadcast list, a
+/// newsletter. On Telegram: a person or a bot (`…@user.tg`), a
+/// small group (`…@chat.tg`), a big one (`…@super.tg`) or a channel
+/// (`…@channel.tg`), by the number Telegram gives each.
 ///
 /// Cloning is a reference-count bump. `Display` prints the full address (the UI
 /// needs it); `Debug` keeps only the last four characters of the user part.
@@ -65,6 +69,40 @@ pub struct Jid(Arc<str>);
 impl Jid {
     /// The address statuses arrive under.
     pub const STATUS: &'static str = "status@broadcast";
+
+    /// What comes after `@` in the address of a person or a bot on Telegram.
+    pub const TG_USER: &'static str = "user.tg";
+    /// The same for a small group, the kind Telegram calls a "basic group".
+    pub const TG_CHAT: &'static str = "chat.tg";
+    /// The same for a big group ("supergroup"), one with topics included.
+    pub const TG_SUPER: &'static str = "super.tg";
+    /// The same for a channel: only its owners write in it.
+    pub const TG_CHANNEL: &'static str = "channel.tg";
+
+    /// The address of a person or a bot on Telegram.
+    pub fn tg_user(id: i64) -> Self {
+        Self(Arc::from(format!("{id}@{}", Self::TG_USER)))
+    }
+
+    /// The address of a small group on Telegram.
+    pub fn tg_chat(id: i64) -> Self {
+        Self(Arc::from(format!("{id}@{}", Self::TG_CHAT)))
+    }
+
+    /// The address of a big group on Telegram.
+    pub fn tg_super(id: i64) -> Self {
+        Self(Arc::from(format!("{id}@{}", Self::TG_SUPER)))
+    }
+
+    /// The address of a channel on Telegram.
+    pub fn tg_channel(id: i64) -> Self {
+        Self(Arc::from(format!("{id}@{}", Self::TG_CHANNEL)))
+    }
+
+    /// The number Telegram knows this address by; `None` for an address of another service.
+    pub fn tg_id(&self) -> Option<i64> {
+        if self.is_telegram() { self.user().parse().ok() } else { None }
+    }
 
     pub fn new(value: impl AsRef<str>) -> Self {
         Self(Arc::from(value.as_ref()))
@@ -86,7 +124,16 @@ impl Jid {
     }
 
     pub fn is_group(&self) -> bool {
-        self.server() == "g.us"
+        matches!(self.server(), "g.us" | Self::TG_CHAT | Self::TG_SUPER)
+    }
+
+    /// A conversation only its owners write in, which the others follow.
+    pub fn is_channel(&self) -> bool {
+        self.server() == Self::TG_CHANNEL
+    }
+
+    pub fn is_telegram(&self) -> bool {
+        matches!(self.server(), Self::TG_USER | Self::TG_CHAT | Self::TG_SUPER | Self::TG_CHANNEL)
     }
 
     /// Where what people post for a day ("status", stories) arrives: every contact's
@@ -104,7 +151,7 @@ impl Jid {
     }
 
     pub fn is_person(&self) -> bool {
-        matches!(self.server(), "s.whatsapp.net" | "lid")
+        matches!(self.server(), "s.whatsapp.net" | "lid" | Self::TG_USER)
     }
 }
 
@@ -134,7 +181,7 @@ impl From<String> for Jid {
     }
 }
 
-/// A WhatsApp message id. Unique only inside one chat of one account.
+/// A message id, as the service gives it. Unique only inside one chat of one account.
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Debug, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct MessageId(Arc<str>);
@@ -226,6 +273,23 @@ mod tests {
         assert!(person.is_person() && !person.is_group());
         assert!(Jid::new("120363@g.us").is_group());
         assert!(Jid::new("status@broadcast").is_broadcast());
+    }
+
+    #[test]
+    fn telegram_addresses_say_what_they_are_of() {
+        let (person, small, big, channel) =
+            (Jid::tg_user(777000), Jid::tg_chat(4001), Jid::tg_super(1500000001), Jid::tg_channel(1005640892));
+        assert_eq!(person.as_str(), "777000@user.tg");
+        assert_eq!(big.as_str(), "1500000001@super.tg");
+        assert!(person.is_person() && !person.is_group() && !person.is_channel());
+        assert!(small.is_group() && big.is_group() && !small.is_person() && !big.is_channel());
+        assert!(channel.is_channel() && !channel.is_group() && !channel.is_person());
+        for jid in [&person, &small, &big, &channel] {
+            assert!(jid.is_telegram() && !jid.is_status() && !jid.is_broadcast());
+        }
+        assert_eq!(channel.tg_id(), Some(1005640892));
+        assert_eq!(Jid::new("5511999998888@s.whatsapp.net").tg_id(), None);
+        assert!(!Jid::new("120363@g.us").is_telegram());
     }
 
     #[test]

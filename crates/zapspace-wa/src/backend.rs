@@ -4,8 +4,9 @@ use std::path::PathBuf;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use zapspace_model::{
-    AccountDirs, AccountId, ChatMeta, ContactInfo, DeliveryStatus, FetchError, Jid, LinkPreview, LinkState, MediaPart,
-    Message, MessageChange, MessageId, Origin, OutgoingMedia, Quote, ReadTarget, SecretKey, Timestamp,
+    AccountDirs, AccountId, ChatMeta, ContactInfo, DeliveryStatus, FetchError, Jid, LinkPreview, LinkState, LoginInput,
+    MediaPart, Message, MessageChange, MessageId, Origin, OutgoingMedia, Quote, ReadTarget, Secret, SecretKey, Span,
+    Timestamp,
 };
 
 /// Everything a backend needs to start a connection for one account.
@@ -20,6 +21,10 @@ pub struct AccountContext {
     /// When set and the account is not linked yet, pair by typing a code on the
     /// phone for this number instead of scanning a QR code.
     pub pair_phone: Option<String>,
+    /// Something the user has just typed to link the account, for a channel that is
+    /// linked that way (the values of an application). It comes once: the backend that wants it
+    /// keeps it, encrypted, in the account's folder.
+    pub credential: Option<Secret>,
 }
 
 impl fmt::Debug for AccountContext {
@@ -27,6 +32,7 @@ impl fmt::Debug for AccountContext {
         f.debug_struct("AccountContext")
             .field("id", &self.id)
             .field("pair_phone", &self.pair_phone.as_ref().map(|_| "<set>"))
+            .field("credential", &self.credential.as_ref().map(|_| "<set>"))
             .finish_non_exhaustive()
     }
 }
@@ -399,10 +405,169 @@ pub enum Command {
     SetPresence {
         online: bool,
     },
+    /// What the user typed, or chose, at a step of entering the account: the answer to
+    /// a [`zapspace_model::PairingPrompt::Ask`]. What comes of it is told by
+    /// [`Event::State`]: first the same step marked `busy`, while the service is asked,
+    /// then the next step, the same one with what went wrong, or online.
+    Login(LoginInput),
+    /// Bring a page of what a chat has from before the message `before` (from its
+    /// newest, with `None`), for a service that keeps the history and gives it when
+    /// asked. The messages come as [`Event::Messages`] with [`Origin::History`] and are
+    /// stored (see [`Committed`]) before `reply` hears whether there may be more.
+    History {
+        chat: Jid,
+        before: Option<MessageId>,
+        reply: oneshot::Sender<Result<bool, ()>>,
+    },
+    /// The user is writing in a chat, right now. Said again every few seconds while
+    /// they are; the service forgets it by itself.
+    Typing {
+        chat: Jid,
+    },
+    /// Find who or what answers by a name chosen on the service ("@name": a person, a
+    /// program, a group, a channel). `Ok(None)` when nobody does; `Err` when the
+    /// question could not be asked. `reply` hears what was found as the chat it is,
+    /// with its name and what kind of thing it is, so that it exists before anybody
+    /// is told it was found.
+    FindHandle {
+        handle: String,
+        reply: oneshot::Sender<Result<Option<ChatMeta>, ()>>,
+    },
+    /// Join a channel or a group the account is only looking at. `reply` hears whether
+    /// the service took it; [`Event::Chats`] brings the chat's new flags.
+    Join {
+        chat: Jid,
+        reply: oneshot::Sender<bool>,
+    },
+    /// Press a button under a message of a program: `data` is what the button holds
+    /// (see `zapspace_model::ButtonAction::Callback`).
+    PressButton {
+        chat: Jid,
+        id: MessageId,
+        data: Vec<u8>,
+        reply: oneshot::Sender<Result<ButtonAnswer, ()>>,
+    },
+    /// The commands a program says it takes, for the list shown when "/" is typed.
+    BotCommands {
+        chat: Jid,
+        reply: oneshot::Sender<Result<Vec<BotCommand>, ()>>,
+    },
+    /// The sponsored messages the service wants shown in a channel, now. They are not
+    /// kept: they are asked for each time the channel is opened.
+    Sponsored {
+        chat: Jid,
+        reply: oneshot::Sender<Result<Vec<Sponsored>, ()>>,
+    },
+    /// A sponsored message was on screen.
+    SponsoredSeen {
+        chat: Jid,
+        token: Vec<u8>,
+    },
+    /// A sponsored message was clicked.
+    SponsoredClicked {
+        chat: Jid,
+        token: Vec<u8>,
+    },
     /// Unlink this device from the phone, then stop.
     Logout,
     /// Disconnect cleanly and stop.
     Shutdown,
+}
+
+impl Command {
+    /// Answers, as a service that has none of it, a command only some services take:
+    /// the step-by-step login, the history on demand, the programs and the channels.
+    /// Whoever waits for an answer hears that there is none. Any other command is
+    /// dropped: this is only for the ones matched by [`Command::is_for_some_services`].
+    pub fn not_here(self) {
+        match self {
+            Self::History { reply, .. } => {
+                let _ = reply.send(Err(()));
+            }
+            Self::FindHandle { reply, .. } => {
+                let _ = reply.send(Err(()));
+            }
+            Self::Join { reply, .. } => {
+                let _ = reply.send(false);
+            }
+            Self::PressButton { reply, .. } => {
+                let _ = reply.send(Err(()));
+            }
+            Self::BotCommands { reply, .. } => {
+                let _ = reply.send(Err(()));
+            }
+            Self::Sponsored { reply, .. } => {
+                let _ = reply.send(Ok(Vec::new()));
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether this is one of the commands [`Command::not_here`] answers.
+    pub fn is_for_some_services(&self) -> bool {
+        matches!(
+            self,
+            Self::Login(_)
+                | Self::History { .. }
+                | Self::Typing { .. }
+                | Self::FindHandle { .. }
+                | Self::Join { .. }
+                | Self::PressButton { .. }
+                | Self::BotCommands { .. }
+                | Self::Sponsored { .. }
+                | Self::SponsoredSeen { .. }
+                | Self::SponsoredClicked { .. }
+        )
+    }
+}
+
+/// What a program answers when one of its buttons is pressed.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct ButtonAnswer {
+    /// Words to show for a moment; nothing when the program only changed the message.
+    pub text: Option<String>,
+    /// The words are to be shown in a box that has to be closed, not in passing.
+    pub alert: bool,
+    /// An address to open.
+    pub url: Option<String>,
+}
+
+impl fmt::Debug for ButtonAnswer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ButtonAnswer").field("alert", &self.alert).finish_non_exhaustive()
+    }
+}
+
+/// One command of a program: the word after "/", and what it says it does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BotCommand {
+    pub command: String,
+    pub description: String,
+}
+
+/// A sponsored message of a channel, as the service wants it shown.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Sponsored {
+    /// What the service knows it by: it goes back with [`Command::SponsoredSeen`] and
+    /// [`Command::SponsoredClicked`].
+    pub token: Vec<u8>,
+    pub title: String,
+    pub text: String,
+    pub spans: Vec<Span>,
+    /// Where a click goes.
+    pub url: String,
+    /// The words of its button.
+    pub button: String,
+    /// The service calls it a recommendation, not an ad.
+    pub recommended: bool,
+    /// Who pays for it, when the service says.
+    pub sponsor: Option<String>,
+}
+
+impl fmt::Debug for Sponsored {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Sponsored").field("recommended", &self.recommended).finish_non_exhaustive()
+    }
 }
 
 /// The message a file belongs to.
@@ -427,8 +592,9 @@ pub struct CallAudio {
     pub speaker: async_channel::Sender<Vec<i16>>,
 }
 
-/// Where a call's pictures come from and go to. They travel encoded, as H.264: this
-/// crate neither opens a camera nor draws anything.
+/// Where a call's pictures come from and go to. They travel encoded, as H.264 or, for
+/// the services whose apps may have no H.264, VP8: this crate neither opens a camera nor
+/// draws anything.
 #[derive(Clone)]
 pub struct CallVideo {
     /// What the camera sees: one whole encoded picture at a time, up to thirty a second.
@@ -439,6 +605,21 @@ pub struct CallVideo {
     pub refresh: async_channel::Sender<()>,
     /// Hears when the decoder here lost its way and needs one from the other side.
     pub ask: async_channel::Receiver<()>,
+    /// What the camera can encode and the screen decode. H.264 always, first.
+    pub formats: Vec<VideoFormat>,
+    /// Asks the camera to encode in another of its `formats` (it starts in H.264). A
+    /// backend that only speaks H.264 never uses it.
+    pub encode_as: async_channel::Sender<VideoFormat>,
+}
+
+/// How a call's pictures are encoded.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum VideoFormat {
+    /// Annex-B access units; a picture that stands alone carries its parameter sets.
+    #[default]
+    H264,
+    /// One VP8 frame each.
+    Vp8,
 }
 
 impl fmt::Debug for CallVideo {
@@ -450,8 +631,10 @@ impl fmt::Debug for CallVideo {
 /// One encoded picture of the camera.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CameraUnit {
-    /// An Annex-B access unit. A picture that stands alone carries its parameter sets.
+    /// An Annex-B access unit (a picture that stands alone carries its parameter sets),
+    /// or a VP8 frame: `format` says which.
     pub data: Vec<u8>,
+    pub format: VideoFormat,
     /// When it was taken, on a clock of 90 000 ticks a second that wraps around. The
     /// other side shows the pictures by it, so it has to be the camera's own time: the
     /// camera does not keep an even pace.
@@ -461,8 +644,9 @@ pub struct CameraUnit {
 /// One encoded picture of the other side of a call.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VideoUnit {
-    /// An Annex-B access unit.
+    /// An Annex-B access unit or a VP8 frame: `format` says which.
     pub data: Vec<u8>,
+    pub format: VideoFormat,
     /// It stands alone: a decoder can start from it.
     pub whole: bool,
     /// Quarter turns clockwise the picture needs to be upright, 0 to 3.
@@ -546,9 +730,17 @@ pub enum Event {
     /// The server accepted an outgoing message. `raw` is the backend's own
     /// record of what it sent, when that is worth keeping (for an attachment,
     /// the keys to download it again): it is stored as [`Message::raw`] is.
-    Accepted { chat: Jid, id: MessageId, timestamp: Timestamp, raw: Option<Vec<u8>> },
+    ///
+    /// `server_id` is the id the service gave the message, for a service that numbers
+    /// the messages itself: from here on the message is known by it, in everything the
+    /// backend says and hears. `None` when the id it was sent under is the one it keeps.
+    Accepted { chat: Jid, id: MessageId, timestamp: Timestamp, raw: Option<Vec<u8>>, server_id: Option<MessageId> },
     /// An outgoing message could not be sent.
     Rejected { chat: Jid, id: MessageId },
+    /// An outgoing message could not be sent, for a reason worth telling the user: the
+    /// service refuses it and trying again will not help. It counts as an
+    /// [`Event::Rejected`] too.
+    Refused { chat: Jid, id: MessageId, reason: SendRefusal },
     /// How much of an attachment has gone up, 0 to 100. Told as it changes; a slow
     /// listener misses some.
     Progress { chat: Jid, id: MessageId, percent: u8 },
@@ -569,6 +761,28 @@ pub enum Event {
     AvatarChanged(Jid),
     /// History sync progress, 0 to 100.
     HistoryProgress(u8),
+    /// The other side read what this account sent to a chat, up to this message and
+    /// everything before it: how a service that numbers the messages of a chat tells it.
+    ReadThrough { chat: Jid, through: MessageId },
+    /// These messages are no more, whoever deleted them: the service says so, and is
+    /// obeyed. `chat` is `None` when it does not say where they were.
+    Gone { chat: Option<Jid>, ids: Vec<MessageId>, committed: Option<Committed> },
+    /// Somebody is writing in a chat, right now: `who` in a group, with the name they
+    /// go by when it is known. It holds for a few seconds, or until their message comes.
+    Typing { chat: Jid, who: Option<Jid>, name: Option<String> },
+    /// Chats not worth showing: one with an account that was deleted, or with nothing in it
+    /// but the notice that somebody joined the service. They go from here, with what was
+    /// kept of them; nothing is asked of the service, where they stay.
+    Unwanted(Vec<Jid>),
+}
+
+/// Why a service refuses to take a message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SendRefusal {
+    /// The file is bigger than the service takes.
+    TooLarge,
+    /// The service does not carry this kind of message, or not for this account.
+    NotAllowed,
 }
 
 /// The app's answer about a batch of messages: "they are stored".
@@ -604,6 +818,9 @@ pub struct Profile {
     pub phone: Option<String>,
     pub push_name: Option<String>,
     pub business: Option<bool>,
+    /// The address the account itself writes under, for a service where it is not
+    /// made of the phone number.
+    pub address: Option<Jid>,
 }
 
 impl fmt::Debug for Profile {
@@ -629,7 +846,7 @@ impl fmt::Debug for Session {
     }
 }
 
-/// Something that can connect accounts to WhatsApp.
+/// Something that can connect accounts to a messaging service.
 ///
 /// `start` is synchronous and returns at once: the connection is made by the
 /// task it spawns, and progress is reported through the session's events. That
