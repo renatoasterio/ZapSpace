@@ -1294,12 +1294,20 @@ async fn pretend_telegram(
         meta(&trails, "Trilhas do Brasil", ChatFlags::READ_ONLY.with(ChatFlags::NOT_JOINED)),
         meta(&orders, "Pedidos da Padaria", ChatFlags::BOT),
     ]);
-    // Folders made on the phone: one by hand, one that takes every channel.
+    // Folders made on the phone: one by hand, one that takes every channel, and Telegram's
+    // own "Não Lido", which the window leaves out for its own "Não lidas".
     let mut work = Folder::new("2", "Trabalho");
     work.chats = vec![friend.clone(), group.clone(), orders.clone()];
     let mut reading = Folder::new("3", "Leituras");
     reading.rules = FolderRules::CHANNELS;
-    server.set_folders(vec![work, reading]);
+    let mut unread = Folder::new("4", "Não Lido");
+    unread.rules = FolderRules::CONTACTS
+        .with(FolderRules::NON_CONTACTS)
+        .with(FolderRules::GROUPS)
+        .with(FolderRules::CHANNELS)
+        .with(FolderRules::BOTS)
+        .with(FolderRules::NO_READ);
+    server.set_folders(vec![work, reading, unread]);
     server.tell_contacts(
         TG_PEOPLE
             .iter()

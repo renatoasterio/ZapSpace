@@ -1663,13 +1663,16 @@ impl Model {
         Some((tab, folder))
     }
 
-    /// The folders of the accounts in view, each with the position of its account.
+    /// The folders of the accounts in view, each with the position of its account. A folder
+    /// of every unread chat is left out: the "Não lidas" filter already shows the same.
     pub fn folders_in_scope(&self) -> Vec<(usize, &Folder)> {
         let tabs = match self.scope {
             Scope::All => 0..self.tabs.len(),
             Scope::Account(index) => index..(index + 1).min(self.tabs.len()),
         };
-        tabs.flat_map(|tab| self.tabs[tab].folders.iter().map(move |folder| (tab, folder))).collect()
+        tabs.flat_map(|tab| self.tabs[tab].folders.iter().map(move |folder| (tab, folder)))
+            .filter(|(_, folder)| !folder.is_every_unread())
+            .collect()
     }
 
     /// Changes a folder of the account at `tab`, on the service.
@@ -4026,7 +4029,7 @@ mod tests {
     use tokio::sync::broadcast;
     use tokio::time::{sleep, timeout};
     use zapspace_core::{StaticKeys, WorkspaceConfig};
-    use zapspace_model::DeliveryStatus;
+    use zapspace_model::{DeliveryStatus, FolderRules};
     use zapspace_wa::mock::{MockBackend, MockServer, fake_history};
 
     use super::*;
@@ -4552,6 +4555,34 @@ mod tests {
         assert!(fixture.model.list.len() > 1);
         fixture.model.set_folder(PESSOAL, "1");
         assert!(fixture.model.folder.is_none(), "there is no such folder any more");
+    }
+
+    #[test]
+    fn a_folder_of_every_unread_chat_is_not_a_second_unread_filter() {
+        let mut fixture = Fixture::new();
+        fixture.settle();
+        let every = FolderRules::CONTACTS
+            .with(FolderRules::NON_CONTACTS)
+            .with(FolderRules::GROUPS)
+            .with(FolderRules::CHANNELS)
+            .with(FolderRules::BOTS)
+            .with(FolderRules::NO_READ);
+        let mut unread = Folder::new("1", "Não Lido");
+        unread.rules = every.with(FolderRules::NO_ARCHIVED);
+        // Without the muted ones it is not the same as the filter, and stays.
+        let mut quiet = Folder::new("2", "Não lidas sem silêncio");
+        quiet.rules = every.with(FolderRules::NO_MUTED);
+        let mut picked = Folder::new("3", "Escolhidas");
+        picked.rules = every;
+        picked.chats.push(jid(BRUNO));
+        fixture.servers[PESSOAL].set_folders(vec![unread, quiet, picked]);
+        fixture.settle();
+        let names = |fixture: &Fixture| {
+            fixture.model.folders_in_scope().iter().map(|(_, folder)| folder.name.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(names(&fixture), ["Não lidas sem silêncio", "Escolhidas"]);
+        fixture.model.set_scope(Scope::Account(PESSOAL));
+        assert_eq!(names(&fixture), ["Não lidas sem silêncio", "Escolhidas"]);
     }
 
     #[test]

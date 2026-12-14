@@ -180,6 +180,18 @@ impl Folder {
         Self { id: id.into(), name: name.into(), chats: Vec::new(), left_out: Vec::new(), rules: FolderRules::NONE }
     }
 
+    /// Whether the folder is every chat with something unread, and nothing else: what
+    /// Telegram suggests as "Unread". It holds what the app's own unread filter shows.
+    pub fn is_every_unread(&self) -> bool {
+        let every = FolderRules::CONTACTS
+            .with(FolderRules::NON_CONTACTS)
+            .with(FolderRules::GROUPS)
+            .with(FolderRules::CHANNELS)
+            .with(FolderRules::BOTS)
+            .with(FolderRules::NO_READ);
+        self.chats.is_empty() && self.left_out.is_empty() && self.rules.set(FolderRules::NO_ARCHIVED, false) == every
+    }
+
     /// Whether `chat` is in the folder at `now`.
     pub fn holds(&self, chat: &Chat, now: Timestamp) -> bool {
         if self.chats.contains(&chat.jid) {
