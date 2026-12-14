@@ -109,6 +109,10 @@ pub struct ZapApp {
     updates: Updater,
     /// The window was told to close for the new version to take its place.
     leaving: bool,
+    /// The notes of the newer version are open; and the last version they opened by
+    /// themselves for, once a run.
+    notes_open: bool,
+    notes_shown: Option<crate::update::Version>,
     /// Files are being dragged over the window.
     drop_hover: bool,
     title: String,
@@ -168,6 +172,8 @@ impl ZapApp {
             worker,
             updates,
             leaving: false,
+            notes_open: false,
+            notes_shown: None,
             drop_hover: false,
             title: String::new(),
             last_input: 0.0,

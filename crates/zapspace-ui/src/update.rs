@@ -118,6 +118,8 @@ pub struct Release {
     pub page: String,
     /// The first line of its notes, as plain text. May be empty.
     pub note: String,
+    /// Its notes, line by line, as plain text: what changed.
+    pub notes: Vec<Note>,
     /// The file for this system, when the release has one that can be trusted.
     pub asset: Option<Asset>,
 }
@@ -129,6 +131,15 @@ impl Release {
             version,
             page: format!("{PAGES}v{version}"),
             note: "Aviso de atualização dentro do aplicativo e outras melhorias.".to_owned(),
+            notes: read_notes(
+                "## Novidades\n\
+                 - Links do wa.me e do t.me abrem a conversa no ZapSpace, com a mensagem já escrita.\n\
+                 - Uma roda com todas as cores para a conta, além das seis prontas.\n\
+                 - As janelas Adicionar conta e Contas de cara nova.\n\
+                 ## Correções\n\
+                 - Os avisos do sistema voltam a mostrar o ZapSpace no macOS 26.\n\
+                 - A pasta Não lidas do Telegram não aparece duas vezes.",
+            ),
             asset: system.map(|system| {
                 let name = system.file_name(version);
                 Asset { url: format!("{FILES}v{version}/{name}"), name, size: 19_404_832, sha256: None }
@@ -175,8 +186,10 @@ pub fn read_release(json: &str, system: Option<System>) -> Result<Release, NotAR
         };
         Some(Asset { name, url: expected, size, sha256 })
     });
-    let note = answer.get("body").and_then(|body| body.as_str()).map(first_line).unwrap_or_default();
-    Ok(Release { version, page: format!("{PAGES}{tag}"), note, asset })
+    let body = answer.get("body").and_then(|body| body.as_str()).unwrap_or_default();
+    let note = first_line(body);
+    let notes = read_notes(body);
+    Ok(Release { version, page: format!("{PAGES}{tag}"), note, notes, asset })
 }
 
 /// `sha256:` and sixty-four hexadecimal digits, as GitHub writes the digest of a file.
@@ -207,6 +220,118 @@ pub fn first_line(notes: &str) -> String {
     }
     let mut short: String = plain.chars().take(NOTE_LENGTH - 1).collect();
     short.truncate(short.trim_end().len());
+    short.push('…');
+    short
+}
+
+/// One line of the notes of a release, as the window shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Note {
+    /// The title of a part: "Novidades", "Correções".
+    Heading(String),
+    /// One item of a list.
+    Item(String),
+    /// A paragraph.
+    Text(String),
+}
+
+/// The most lines of the notes that are shown, and the most characters of one.
+const MOST_NOTES: usize = 60;
+const NOTE_LINE: usize = 400;
+
+/// The notes of a release, from the Markdown GitHub keeps, as plain lines: titles, items and
+/// paragraphs. Tables, code, pictures and HTML are left out; a link keeps only its words.
+/// Nothing of it is ever followed or run: it is shown, and nothing else.
+pub fn read_notes(body: &str) -> Vec<Note> {
+    let mut notes: Vec<Note> = Vec::new();
+    let mut code = false;
+    let mut paragraph = false;
+    for line in body.lines() {
+        let line = line.trim();
+        if line.starts_with("```") || line.starts_with("~~~") {
+            code = !code;
+            paragraph = false;
+            continue;
+        }
+        if code || line.is_empty() || line.starts_with('|') || line.starts_with('<') || line.starts_with("---") {
+            paragraph = false;
+            continue;
+        }
+        let heading = line.strip_prefix('#').map(|rest| rest.trim_start_matches('#'));
+        let item = ["- ", "* ", "+ "].iter().find_map(|mark| line.strip_prefix(mark)).or_else(|| {
+            let digits = line.bytes().take_while(u8::is_ascii_digit).count();
+            (digits > 0).then(|| line[digits..].strip_prefix(". ")).flatten()
+        });
+        let (kind, words): (fn(String) -> Note, &str) = match (heading, item) {
+            (Some(words), _) => (Note::Heading, words),
+            (None, Some(words)) => (Note::Item, words),
+            (None, None) => (Note::Text, line.trim_start_matches('>')),
+        };
+        let words = plain_markdown(words);
+        if words.is_empty() {
+            continue;
+        }
+        // The lines of one paragraph come together.
+        if let (true, None, None, Some(Note::Text(last))) = (paragraph, heading, item, notes.last_mut()) {
+            if last.chars().count() + words.chars().count() < NOTE_LINE {
+                last.push(' ');
+                last.push_str(&words);
+            }
+            continue;
+        }
+        paragraph = heading.is_none() && item.is_none();
+        notes.push(kind(words));
+        if notes.len() == MOST_NOTES {
+            break;
+        }
+    }
+    notes
+}
+
+/// A line of Markdown with its marks taken out: `**`, `_`, `` ` ``, `~~`, pictures, and links,
+/// which keep their words. Cut at [`NOTE_LINE`] characters.
+fn plain_markdown(line: &str) -> String {
+    let mut out = String::new();
+    let mut rest = line;
+    while let Some(at) = rest.find(['[', '!', '*', '_', '`', '~']) {
+        out.push_str(&rest[..at]);
+        let tail = &rest[at..];
+        if let Some(after) = tail.strip_prefix("![") {
+            // A picture: gone, words and address.
+            rest = after
+                .find("](")
+                .and_then(|end| after[end..].find(')').map(|close| &after[end + close + 1..]))
+                .unwrap_or("");
+        } else if let Some(after) = tail.strip_prefix('[') {
+            match after.find("](").filter(|end| after[end + 2..].contains(')')) {
+                Some(end) => {
+                    out.push_str(&after[..end]);
+                    let close = after[end + 2..].find(')').unwrap_or(0);
+                    rest = &after[end + 2 + close + 1..];
+                }
+                None => {
+                    out.push('[');
+                    rest = after;
+                }
+            }
+        } else if tail.starts_with('_') && !(out.ends_with(char::is_whitespace) || out.is_empty()) {
+            // A word_with_underscores keeps them.
+            out.push('_');
+            rest = &tail[1..];
+        } else if let Some(after) = tail.strip_prefix('!') {
+            out.push('!');
+            rest = after;
+        } else {
+            rest = &tail[1..];
+        }
+    }
+    out.push_str(rest);
+    let plain: String = out.chars().filter(|letter| !letter.is_control()).collect();
+    let plain = plain.split_whitespace().collect::<Vec<_>>().join(" ");
+    if plain.chars().count() <= NOTE_LINE {
+        return plain;
+    }
+    let mut short: String = plain.chars().take(NOTE_LINE - 1).collect();
     short.push('…');
     short
 }
@@ -534,5 +659,36 @@ mod tests {
             .stderr(std::process::Stdio::null())
             .status();
         assert!(!old.exists());
+    }
+
+    #[test]
+    fn the_notes_become_titles_items_and_paragraphs_of_plain_text() {
+        let notes = read_notes(
+            "## Novidades\n\nO ZapSpace agora **avisa** quando sai uma versão nova,\ne mostra o que mudou.\n\n\
+             - Links do [wa.me](https://wa.me) abrem aqui\n* `tg://` também\n1. Primeiro\n\n\
+             | Sistema | Arquivo |\n|---|---|\n```\ncodigo()\n```\n![foto](https://x/y.png)\n<img src=x>\n\
+             ### Correções\n- nome_com_traço continua",
+        );
+        assert_eq!(
+            notes,
+            vec![
+                Note::Heading("Novidades".into()),
+                Note::Text("O ZapSpace agora avisa quando sai uma versão nova, e mostra o que mudou.".into()),
+                Note::Item("Links do wa.me abrem aqui".into()),
+                Note::Item("tg:// também".into()),
+                Note::Item("Primeiro".into()),
+                Note::Heading("Correções".into()),
+                Note::Item("nome_com_traço continua".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn long_notes_are_cut() {
+        let body = (0..200).map(|n| format!("- item {n}")).collect::<Vec<_>>().join("\n");
+        assert_eq!(read_notes(&body).len(), MOST_NOTES);
+        let long = format!("- {}", "a".repeat(1000));
+        let Note::Item(line) = &read_notes(&long)[0] else { panic!("an item") };
+        assert_eq!(line.chars().count(), NOTE_LINE);
     }
 }

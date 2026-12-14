@@ -101,6 +101,8 @@ pub enum Icon {
     Hash,
     /// A folder: where the account sorts its chats.
     Folder,
+    /// An arrow going down into a tray: a newer version to bring.
+    Download,
 }
 
 /// Draws `icon` as a thing of its own in a layout, `size` points tall.
@@ -263,6 +265,11 @@ pub fn draw(painter: &Painter, center: Pos2, size: f32, icon: Icon, color: Color
             (-0.36, -0.10),
             (-0.34, -0.28),
         ]),
+        Icon::Download => {
+            line(&[(0.0, -0.36), (0.0, 0.12)]);
+            line(&[(-0.17, -0.04), (0.0, 0.13), (0.17, -0.04)]);
+            line(&[(-0.34, 0.10), (-0.34, 0.32), (0.34, 0.32), (0.34, 0.10)]);
+        }
         Icon::Megaphone => {
             let horn = [(-0.38, -0.10), (-0.16, -0.10), (0.26, -0.34), (0.26, 0.34), (-0.16, 0.10), (-0.38, 0.10)];
             line(&horn);
