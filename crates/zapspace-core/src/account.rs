@@ -79,6 +79,9 @@ const AVATARS_PER_RUN: usize = 600;
 
 /// The most hidden phone numbers looked up when an account connects.
 const HIDDEN_NUMBERS_AT_ONCE: usize = 4000;
+/// Chats shown as a bare number whose names are asked of the server at each start:
+/// the newest ones, which is where a store's order updates are.
+const NAMELESS_AT_ONCE: usize = 200;
 
 /// Set in the archive once the address book was asked for, so that it is asked once.
 const ADDRESS_BOOK_ASKED: &str = "contacts.address_book_asked";
@@ -1973,7 +1976,8 @@ impl Actor {
     }
 
     /// Once per run, when the account connects: finds the phone numbers behind the
-    /// addresses that hide them, and, for an account that knows nobody's saved name,
+    /// addresses that hide them, the names of the companies among the chats that show
+    /// only a number, and, for an account that knows nobody's saved name,
     /// asks for the address book. That one is asked once in the life of the archive:
     /// an account whose phone has no contacts saved is not asked at every start.
     async fn meet_people(&mut self, live: &mut Live) {
@@ -1986,15 +1990,21 @@ impl Actor {
         let found = self
             .blocking(|archive| {
                 let hidden = archive.hidden_numbers(HIDDEN_NUMBERS_AT_ONCE)?;
+                let nameless = archive.nameless_people(NAMELESS_AT_ONCE)?;
                 let ask = !archive.knows_the_address_book()? && archive.meta(ADDRESS_BOOK_ASKED)?.is_none();
-                Ok((hidden, ask))
+                Ok((hidden, nameless, ask))
             })
             .await;
-        let Some((hidden, ask)) = self.checked(found) else {
+        let Some((hidden, nameless, ask)) = self.checked(found) else {
             return;
         };
         if !hidden.is_empty() {
             let _ = live.commands.try_send(Command::ResolveNumbers { jids: hidden });
+        }
+        // A company that wrote before its name was looked for (an order update, say)
+        // is named by the server, not left as a number until it writes again.
+        if !nameless.is_empty() {
+            let _ = live.commands.try_send(Command::NameBusinesses { jids: nameless });
         }
         if ask {
             let commands = live.commands.clone();

@@ -203,6 +203,21 @@ const HIDDEN_NUMBERS: &str = "
     WHERE NOT EXISTS (SELECT 1 FROM contact AS k WHERE k.jid = who.jid AND k.phone IS NOT NULL)
     LIMIT :limit";
 
+/// People whose chat has no name at all, newest first: no subject, no saved name, no
+/// name they gave themselves, under this address or the one that hides its number.
+/// These are the chats shown as a bare number; companies often are among them.
+const NAMELESS_PEOPLE: &str = "
+    SELECT c.jid FROM chat AS c
+    WHERE c.is_group = 0 AND c.name IS NULL
+      AND (c.jid LIKE '%@s.whatsapp.net' OR c.jid LIKE '%@lid')
+      AND NOT EXISTS (SELECT 1 FROM contact AS k
+                      WHERE k.jid = c.jid AND (k.name IS NOT NULL OR k.push_name IS NOT NULL))
+      AND NOT EXISTS (SELECT 1 FROM contact AS o
+                      WHERE o.phone = substr(c.jid, 1, instr(c.jid, '@') - 1)
+                        AND (o.name IS NOT NULL OR o.push_name IS NOT NULL))
+    ORDER BY c.last_ts DESC
+    LIMIT :limit";
+
 const PAGE: &str = "
     SELECT m.seq, m.id, m.sender, COALESCE(k.name, p.name, m.sender_name, k.push_name, p.push_name),
            m.from_me, m.ts, m.kind, m.status, m.body,
@@ -1243,6 +1258,43 @@ impl Archive {
         Ok(looked)
     }
 
+    /// Reads again the messages kept as ones this app could not show, now that it may:
+    /// `reads` gives the words of one from the backend's own record of it, `None` while
+    /// it still cannot. A message that becomes words becomes text, is found by search,
+    /// and is what its chat's entry says when it is the newest. Returns how many changed.
+    pub fn fill_unsupported(&self, reads: impl Fn(&[u8]) -> Option<String>) -> Result<usize, StoreError> {
+        let mut conn = self.write();
+        let tx = conn.transaction()?;
+        let mut changed = 0;
+        {
+            let mut unread = tx.prepare(
+                "SELECT r.seq, r.data FROM message_raw AS r JOIN message AS m ON m.seq = r.seq WHERE m.kind = ?1",
+            )?;
+            let mut tell = tx.prepare("UPDATE message SET kind = ?2, body = ?3 WHERE seq = ?1")?;
+            // The chat's entry, when this message is what it shows.
+            let mut summary = tx.prepare(
+                "UPDATE chat SET last_kind = ?2, last_text = ?3
+                 FROM message AS m
+                 WHERE m.seq = ?1 AND chat.jid = m.chat AND chat.last_ts = m.ts AND chat.last_kind = ?4",
+            )?;
+            let mut rows = unread.query([MessageKind::Unsupported.code()])?;
+            while let Some(row) = rows.next()? {
+                let Some(text) = reads(row.get_ref(1)?.as_blob().unwrap_or_default()) else { continue };
+                let seq: i64 = row.get(0)?;
+                tell.execute(rusqlite::params![seq, MessageKind::Text.code(), text])?;
+                summary.execute(rusqlite::params![
+                    seq,
+                    MessageKind::Text.code(),
+                    excerpt(&text),
+                    MessageKind::Unsupported.code()
+                ])?;
+                changed += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
     /// Keeps the backend's own record of a message we sent (for an attachment,
     /// the keys to download it again), as [`Message::raw`] does for one that
     /// arrived. Returns whether the message was there.
@@ -1363,6 +1415,16 @@ impl Archive {
     pub fn hidden_numbers(&self, limit: usize) -> Result<Vec<Jid>, StoreError> {
         let conn = self.read();
         let mut stmt = conn.prepare_cached(HIDDEN_NUMBERS)?;
+        let rows = stmt.query_map(named_params! { ":limit": limit.clamp(1, MAX_CHATS) as i64 }, |row| {
+            Ok(Jid::from(row.get::<_, String>(0)?))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The people whose chat shows only a number, newest first: see [`NAMELESS_PEOPLE`].
+    pub fn nameless_people(&self, limit: usize) -> Result<Vec<Jid>, StoreError> {
+        let conn = self.read();
+        let mut stmt = conn.prepare_cached(NAMELESS_PEOPLE)?;
         let rows = stmt.query_map(named_params! { ":limit": limit.clamp(1, MAX_CHATS) as i64 }, |row| {
             Ok(Jid::from(row.get::<_, String>(0)?))
         })?;
@@ -2700,6 +2762,33 @@ mod tests {
     }
 
     #[test]
+    fn the_chats_that_show_only_a_number_are_the_ones_asked_about_newest_first() {
+        let (_dir, archive) = open_temp();
+        let store = Jid::from("551141302366@s.whatsapp.net");
+        let older = Jid::from("5511900001111@s.whatsapp.net");
+        let friend = Jid::from("5511922223333@s.whatsapp.net");
+        archive
+            .ingest(
+                Origin::Live,
+                &[
+                    text(older.as_str(), "o", 10, false, "oi"),
+                    text(store.as_str(), "s", 30, false, "pedido"),
+                    text(friend.as_str(), "f", 20, false, "e aí"),
+                    text(GROUP, "g", 40, false, "reunião"),
+                ],
+            )
+            .unwrap();
+        archive.learn_contacts(&[named(friend.as_str(), Some("Bia"), None, None)]).unwrap();
+        assert_eq!(archive.nameless_people(10).unwrap(), vec![store.clone(), older.clone()]);
+        assert_eq!(archive.nameless_people(1).unwrap(), vec![store.clone()]);
+
+        // Once the server names the company, it is not asked about again.
+        archive.learn_contacts(&[named(store.as_str(), None, Some("Amazon Brasil"), None)]).unwrap();
+        assert_eq!(archive.chat(&store).unwrap().unwrap().name.as_deref(), Some("Amazon Brasil"));
+        assert_eq!(archive.nameless_people(10).unwrap(), vec![older]);
+    }
+
+    #[test]
     fn a_chat_is_called_by_the_best_name_known_for_the_person() {
         let (_dir, archive) = open_temp();
         let hidden = Jid::from("79595088924837@lid");
@@ -3187,6 +3276,42 @@ mod tests {
             conn.execute("DELETE FROM message WHERE id = '1'", []).unwrap();
         }
         assert!(archive.search("maca", None, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn messages_that_could_not_be_shown_are_read_again_once_they_can() {
+        let (_dir, archive) = open_temp();
+        let mut older = text(ALICE, "A", 10, false, "x");
+        older.kind = MessageKind::Unsupported;
+        older.text = None;
+        older.raw = Some(vec![1]);
+        let mut newest = older.clone();
+        newest.id = MessageId::new("B");
+        newest.timestamp = Timestamp::from_secs(20);
+        newest.raw = Some(vec![2]);
+        let mut unknown = older.clone();
+        unknown.id = MessageId::new("C");
+        unknown.timestamp = Timestamp::from_secs(15);
+        unknown.raw = Some(vec![3]);
+        archive.ingest(Origin::Live, &[older, unknown, newest]).unwrap();
+
+        let reads = |raw: &[u8]| match raw {
+            [1] => Some("Recebemos seu pedido".to_owned()),
+            [2] => Some("Seu pedido foi enviado".to_owned()),
+            _ => None,
+        };
+        assert_eq!(archive.fill_unsupported(reads).unwrap(), 2, "what still cannot be read stays as it was");
+        assert_eq!(archive.fill_unsupported(reads).unwrap(), 0, "and the rest is read once");
+
+        let alice = Jid::new(ALICE);
+        let page = archive.page(&alice, None, 10).unwrap();
+        let shown: Vec<_> =
+            page.messages.iter().map(|m| (m.message.id.as_str(), m.message.kind, m.message.text.as_deref())).collect();
+        assert!(shown.contains(&("A", MessageKind::Text, Some("Recebemos seu pedido"))));
+        assert!(shown.contains(&("C", MessageKind::Unsupported, None)));
+        let chat = archive.chat(&alice).unwrap().unwrap();
+        assert_eq!((chat.last_kind, chat.last_text.as_deref()), (MessageKind::Text, Some("Seu pedido foi enviado")));
+        assert_eq!(archive.search("enviado", None, 10).unwrap().len(), 1, "and search finds it");
     }
 
     #[test]

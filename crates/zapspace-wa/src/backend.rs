@@ -268,6 +268,12 @@ pub enum Command {
     ResolveNumbers {
         jids: Vec<Jid>,
     },
+    /// Ask the server which of these people are companies, and the name each one's
+    /// certificate gives it (what WhatsApp shows next to the check mark). The names
+    /// come as [`Event::Contacts`], as the names those companies call themselves.
+    NameBusinesses {
+        jids: Vec<Jid>,
+    },
     /// Ask for the phone's address book again. The names come as [`Event::Contacts`].
     SyncAddressBook,
     /// Bring the small profile picture of a person or a group. `Ok(None)` means there

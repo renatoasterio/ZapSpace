@@ -1678,6 +1678,8 @@ async fn on_command(
                 events.send(Event::Contacts(contacts)).await.ok()?;
             }
         }
+        // The pretend server has no companies.
+        Command::NameBusinesses { .. } => {}
         Command::GroupNames => {
             let names = {
                 let mut inner = server.lock();

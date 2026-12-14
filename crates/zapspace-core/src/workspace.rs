@@ -397,6 +397,14 @@ impl Inner {
         {
             tracing::warn!(%error, "could not tell which of the old messages were sent on");
         }
+        // Messages kept as ones this app could not show (a company's order update, say):
+        // read again, since this build may show them.
+        if record.channel.is_whatsapp()
+            && let Some(reads) = zapspace_wa::words_reader()
+            && let Err(error) = archive.fill_unsupported(reads)
+        {
+            tracing::warn!(%error, "could not read again the messages that were not shown");
+        }
         let profile = load_profile(record, &archive);
         let shared = Arc::new(Shared::new(dirs, archive, self.events.clone(), profile));
         let (commands, receiver) = mpsc::unbounded_channel();

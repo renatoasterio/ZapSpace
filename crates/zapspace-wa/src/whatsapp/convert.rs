@@ -137,6 +137,32 @@ pub fn describe(message: &wa::Message) -> Option<(MessageKind, Option<String>)> 
         }
     }
 
+    // What companies send: order updates, receipts, codes. A template, a message
+    // with buttons, a list. What the person reads is its words; the buttons that
+    // open a link keep the link, the others are only shortcuts for a reply.
+    if let Some(text) = business_text(base) {
+        return Some((MessageKind::Text, Some(text)));
+    }
+    // A choice a person made on one of those: what the button said.
+    let replies = [
+        base.buttons_response_message.as_option().and_then(|reply| match reply.response.as_ref()? {
+            wa::message::buttons_response_message::Response::SelectedDisplayText(text) => non_empty(Some(text)),
+            #[allow(unreachable_patterns)]
+            _ => None,
+        }),
+        base.template_button_reply_message
+            .as_option()
+            .and_then(|reply| non_empty(reply.selected_display_text.as_deref())),
+        base.list_response_message.as_option().and_then(|reply| non_empty(reply.title.as_deref())),
+        base.interactive_response_message
+            .as_option()
+            .and_then(|reply| reply.body.as_option())
+            .and_then(|body| non_empty(body.text.as_deref())),
+    ];
+    if let Some(text) = replies.into_iter().flatten().next() {
+        return Some((MessageKind::Text, Some(text)));
+    }
+
     // Traffic that rides on the message channel but is not a chat message.
     // (Edits and revokes are protocol messages too: see `live_change`.)
     let protocol_only = base.protocol_message.is_set()
@@ -164,6 +190,163 @@ pub fn describe(message: &wa::Message) -> Option<(MessageKind, Option<String>)> 
     bare.message_context_info = Default::default();
     let has_content = !whatsapp_rust::waproto::codec::message_to_vec(&bare).is_empty();
     has_content.then_some((MessageKind::Unsupported, None))
+}
+
+/// The parts of a message a company wrote, one paragraph each, in the order they
+/// are read: title, body, footer, then the links behind its buttons. `None` when
+/// none of them has words.
+fn paragraphs(parts: impl IntoIterator<Item = Option<String>>) -> Option<String> {
+    let parts: Vec<String> = parts.into_iter().flatten().collect();
+    (!parts.is_empty()).then(|| parts.join("\n\n"))
+}
+
+/// A button that opens a page, as its label and the link: the link is what the
+/// person needs from it (to follow an order, say).
+fn link_button(label: Option<&str>, url: Option<&str>) -> Option<String> {
+    let url = non_empty(url)?;
+    Some(match non_empty(label) {
+        Some(label) if label != url => format!("{label}: {url}"),
+        _ => url,
+    })
+}
+
+fn hydrated_template_text(template: &wa::message::template_message::HydratedFourRowTemplate) -> Option<String> {
+    use wa::hydrated_template_button::HydratedButton;
+    use wa::message::template_message::hydrated_four_row_template::Title;
+    let title = match &template.title {
+        Some(Title::HydratedTitleText(text)) => non_empty(Some(text)),
+        Some(Title::DocumentMessage(document)) => {
+            non_empty(document.caption.as_deref()).or_else(|| non_empty(document.file_name.as_deref()))
+        }
+        Some(Title::ImageMessage(image)) => non_empty(image.caption.as_deref()),
+        Some(Title::VideoMessage(video)) => non_empty(video.caption.as_deref()),
+        Some(Title::LocationMessage(place)) => {
+            non_empty(place.name.as_deref()).or_else(|| non_empty(place.address.as_deref()))
+        }
+        _ => None,
+    };
+    let links = template.hydrated_buttons.iter().filter_map(|button| match button.hydrated_button.as_ref()? {
+        HydratedButton::UrlButton(button) => link_button(button.display_text.as_deref(), button.url.as_deref()),
+        _ => None,
+    });
+    paragraphs(
+        [
+            title,
+            non_empty(template.hydrated_content_text.as_deref()),
+            non_empty(template.hydrated_footer_text.as_deref()),
+        ]
+        .into_iter()
+        .chain(links.map(Some)),
+    )
+}
+
+fn structured_text(message: &wa::message::HighlyStructuredMessage) -> Option<String> {
+    message.hydrated_hsm.as_option().and_then(template_text)
+}
+
+fn four_row_template_text(template: &wa::message::template_message::FourRowTemplate) -> Option<String> {
+    use wa::message::template_message::four_row_template::Title;
+    let title = match &template.title {
+        Some(Title::HighlyStructuredMessage(title)) => structured_text(title),
+        Some(Title::DocumentMessage(document)) => non_empty(document.caption.as_deref()),
+        Some(Title::ImageMessage(image)) => non_empty(image.caption.as_deref()),
+        Some(Title::VideoMessage(video)) => non_empty(video.caption.as_deref()),
+        _ => None,
+    };
+    let content = template.content.as_option().and_then(structured_text);
+    let footer = template.footer.as_option().and_then(structured_text);
+    paragraphs([title, content, footer])
+}
+
+fn template_text(template: &wa::message::TemplateMessage) -> Option<String> {
+    use wa::message::template_message::Format;
+    let by_format = match &template.format {
+        Some(Format::HydratedFourRowTemplate(hydrated)) => hydrated_template_text(hydrated),
+        Some(Format::InteractiveMessageTemplate(interactive)) => interactive_text(interactive),
+        Some(Format::FourRowTemplate(four_rows)) => four_row_template_text(four_rows),
+        _ => None,
+    };
+    by_format.or_else(|| template.hydrated_template.as_option().and_then(hydrated_template_text))
+}
+
+/// The address a native-flow button opens, read from its parameters without a JSON
+/// parser: `"url":"…"`, with the escaped slashes JSON allows.
+fn flow_button_link(params: &str) -> Option<String> {
+    let field = |key: &str| -> Option<String> {
+        let start = params.find(&format!("\"{key}\""))?;
+        let rest = params[start + key.len() + 2..].trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?;
+        let end = rest.find('"')?;
+        Some(rest[..end].replace("\\/", "/"))
+    };
+    link_button(field("display_text").as_deref(), field("url").as_deref())
+}
+
+fn interactive_text(message: &wa::message::InteractiveMessage) -> Option<String> {
+    use wa::message::interactive_message::InteractiveMessage as Kind;
+    use wa::message::interactive_message::header::Media;
+    let header = message.header.as_option();
+    let title = header.and_then(|header| non_empty(header.title.as_deref()));
+    let caption = header.and_then(|header| match header.media.as_ref()? {
+        Media::ImageMessage(image) => non_empty(image.caption.as_deref()),
+        Media::VideoMessage(video) => non_empty(video.caption.as_deref()),
+        Media::DocumentMessage(document) => non_empty(document.caption.as_deref()),
+        _ => None,
+    });
+    let body = message.body.as_option().and_then(|body| non_empty(body.text.as_deref()));
+    let footer = message.footer.as_option().and_then(|footer| non_empty(footer.text.as_deref()));
+    let mut links = Vec::new();
+    match &message.interactive_message {
+        Some(Kind::NativeFlowMessage(flow)) => {
+            links.extend(
+                flow.buttons.iter().filter_map(|button| flow_button_link(button.button_params_json.as_deref()?)),
+            );
+        }
+        Some(Kind::CarouselMessage(carousel)) => {
+            links.extend(carousel.cards.iter().filter_map(interactive_text));
+        }
+        _ => {}
+    }
+    paragraphs([title, caption, body, footer].into_iter().chain(links.into_iter().map(Some)))
+}
+
+/// The words of what a company sent: a template, a message with buttons, a list.
+fn business_text(base: &wa::Message) -> Option<String> {
+    if let Some(template) = base.template_message.as_option()
+        && let Some(text) = template_text(template)
+    {
+        return Some(text);
+    }
+    if let Some(interactive) = base.interactive_message.as_option()
+        && let Some(text) = interactive_text(interactive)
+    {
+        return Some(text);
+    }
+    if let Some(buttons) = base.buttons_message.as_option() {
+        use wa::message::buttons_message::Header;
+        let header = match &buttons.header {
+            Some(Header::Text(text)) => non_empty(Some(text)),
+            Some(Header::ImageMessage(image)) => non_empty(image.caption.as_deref()),
+            Some(Header::VideoMessage(video)) => non_empty(video.caption.as_deref()),
+            Some(Header::DocumentMessage(document)) => non_empty(document.caption.as_deref()),
+            _ => None,
+        };
+        let text =
+            paragraphs([header, non_empty(buttons.content_text.as_deref()), non_empty(buttons.footer_text.as_deref())]);
+        if text.is_some() {
+            return text;
+        }
+    }
+    if let Some(list) = base.list_message.as_option() {
+        let text = paragraphs([
+            non_empty(list.title.as_deref()),
+            non_empty(list.description.as_deref()),
+            non_empty(list.footer_text.as_deref()),
+        ]);
+        if text.is_some() {
+            return text;
+        }
+    }
+    base.highly_structured_message.as_option().and_then(structured_text)
 }
 
 fn mime(declared: Option<&str>, fallback: &str) -> String {
@@ -312,6 +495,23 @@ pub fn raw_is_forwarded(raw: &[u8]) -> bool {
     whatsapp_rust::waproto::codec::message_decode(raw).is_ok_and(|message| is_forwarded(&message))
 }
 
+/// What the author of an arriving message is called: a company by the name its
+/// certificate says (what WhatsApp shows next to the check mark), anyone else by
+/// the name they gave themselves.
+fn live_sender_name(info: &whatsapp_rust::types::message::MessageInfo) -> Option<String> {
+    let verified = info.verified_name.as_ref().and_then(|verified| non_empty(verified.name.as_deref()));
+    verified.or_else(|| non_empty(Some(info.push_name.as_str())))
+}
+
+/// The words of a message kept as one this app could not show, when it now can.
+pub fn raw_words(raw: &[u8]) -> Option<String> {
+    let message = whatsapp_rust::waproto::codec::message_decode(raw).ok()?;
+    match describe(&message)? {
+        (MessageKind::Text, Some(text)) => Some(text),
+        _ => None,
+    }
+}
+
 /// A message that arrived over the open connection (or from the offline queue).
 pub fn live_message(inbound: &InboundMessage) -> Option<Message> {
     let info = &inbound.info;
@@ -322,7 +522,7 @@ pub fn live_message(inbound: &InboundMessage) -> Option<Message> {
         id: MessageId::new(info.id.as_str()),
         chat: jid(&source.chat),
         sender: jid(&source.sender),
-        sender_name: if from_me { None } else { non_empty(Some(info.push_name.as_str())) },
+        sender_name: if from_me { None } else { live_sender_name(info) },
         from_me,
         timestamp: timestamp(info.timestamp),
         kind,
@@ -419,7 +619,13 @@ pub fn history_messages(conversation: &wa::Conversation, me: Option<&Jid>) -> Ve
             id: MessageId::new(id),
             chat: chat.clone(),
             sender,
-            sender_name: if from_me { None } else { non_empty(web.push_name.as_deref()) },
+            // A company's verified name is the one WhatsApp shows, and the one it
+            // signs: a name it chose for itself may be anything, or nothing.
+            sender_name: if from_me {
+                None
+            } else {
+                non_empty(web.verified_biz_name.as_deref()).or_else(|| non_empty(web.push_name.as_deref()))
+            },
             from_me,
             timestamp: seconds(web.message_timestamp),
             kind,
@@ -516,6 +722,13 @@ pub fn live_contact(inbound: &InboundMessage) -> Option<ContactInfo> {
         return hidden_number(&jid(&source.chat), &jid(source.recipient_alt.as_ref()?));
     }
     hidden_number(&jid(&source.sender), &jid(source.sender_alt.as_ref()?))
+}
+
+/// What the server says of a person asked about, when it is a company with a verified
+/// name: that name, as the name it calls itself.
+pub fn business_name(asked: &whatsapp_rust::Jid, info: &whatsapp_rust::UserInfo) -> Option<ContactInfo> {
+    let name = non_empty(info.verified_name.as_ref()?.name.as_deref())?;
+    Some(ContactInfo { push_name: Some(name), ..ContactInfo::new(jid(asked)) })
 }
 
 /// The two addresses of the person a conversation of the history is with.
@@ -938,6 +1151,96 @@ mod tests {
         assert_eq!(describe(&message), Some((MessageKind::Unsupported, None)));
     }
 
+    fn url_button(label: &str, url: &str) -> wa::HydratedTemplateButton {
+        use wa::hydrated_template_button::{HydratedButton, HydratedURLButton};
+        let mut link = HydratedURLButton::default();
+        link.display_text = Some(label.into());
+        link.url = Some(url.into());
+        let mut button = wa::HydratedTemplateButton::default();
+        button.hydrated_button = Some(HydratedButton::UrlButton(Box::new(link)));
+        button
+    }
+
+    #[test]
+    fn what_a_company_sends_is_read_as_text_with_the_links_of_its_buttons() {
+        use wa::message::template_message::{Format, HydratedFourRowTemplate, hydrated_four_row_template::Title};
+        let mut hydrated = HydratedFourRowTemplate::default();
+        hydrated.title = Some(Title::HydratedTitleText("Pedido enviado".into()));
+        hydrated.hydrated_content_text = Some("Olá! Recebemos seu pedido 702-6130124.".into());
+        hydrated.hydrated_footer_text = Some("Amazon.com.br".into());
+        hydrated.hydrated_buttons = vec![url_button("Ver pedido", "https://www.amazon.com.br/pedido")];
+        let mut template = wa::message::TemplateMessage::default();
+        template.format = Some(Format::HydratedFourRowTemplate(Box::new(hydrated.clone())));
+        let mut message = wa::Message::default();
+        message.template_message = MessageField::some(template);
+        let expected = "Pedido enviado\n\nOlá! Recebemos seu pedido 702-6130124.\n\nAmazon.com.br\n\n\
+                        Ver pedido: https://www.amazon.com.br/pedido";
+        assert_eq!(describe(&message), Some((MessageKind::Text, Some(expected.to_owned()))));
+
+        // The same template kept outside the oneof, as older senders do.
+        let mut template = wa::message::TemplateMessage::default();
+        template.hydrated_template = MessageField::some(hydrated);
+        let mut message = wa::Message::default();
+        message.template_message = MessageField::some(template);
+        assert_eq!(describe(&message).unwrap().1.as_deref(), Some(expected));
+
+        // And what was kept as unsupported reads the same now.
+        let raw = whatsapp_rust::waproto::codec::message_to_vec(&message);
+        assert_eq!(raw_words(&raw).as_deref(), Some(expected));
+        assert_eq!(raw_words(&whatsapp_rust::waproto::codec::message_to_vec(&text("oi"))).as_deref(), Some("oi"));
+    }
+
+    #[test]
+    fn interactive_messages_buttons_and_lists_are_read_by_their_words() {
+        use wa::message::interactive_message::{Body, Footer, Header, InteractiveMessage as Kind, NativeFlowMessage};
+        let mut flow = NativeFlowMessage::default();
+        let mut button = wa::message::interactive_message::native_flow_message::NativeFlowButton::default();
+        button.name = Some("cta_url".into());
+        button.button_params_json = Some(
+            r#"{"display_text":"Rastrear","url":"https:\/\/www.amazon.com.br\/rastreio","merchant_url":""}"#.into(),
+        );
+        flow.buttons = vec![button];
+        let mut interactive = wa::message::InteractiveMessage::default();
+        let mut header = Header::default();
+        header.title = Some("Seu pedido saiu".into());
+        interactive.header = MessageField::some(header);
+        let mut body = Body::default();
+        body.text = Some("Chega amanhã.".into());
+        interactive.body = MessageField::some(body);
+        let mut footer = Footer::default();
+        footer.text = Some(" ".into());
+        interactive.footer = MessageField::some(footer);
+        interactive.interactive_message = Some(Kind::NativeFlowMessage(Box::new(flow)));
+        let mut message = wa::Message::default();
+        message.interactive_message = MessageField::some(interactive);
+        assert_eq!(
+            describe(&message).unwrap(),
+            (
+                MessageKind::Text,
+                Some("Seu pedido saiu\n\nChega amanhã.\n\nRastrear: https://www.amazon.com.br/rastreio".into())
+            )
+        );
+
+        let mut buttons = wa::message::ButtonsMessage::default();
+        buttons.content_text = Some("Confirma a entrega?".into());
+        let mut message = wa::Message::default();
+        message.buttons_message = MessageField::some(buttons);
+        assert_eq!(describe(&message).unwrap(), (MessageKind::Text, Some("Confirma a entrega?".into())));
+
+        let mut list = wa::message::ListMessage::default();
+        list.title = Some("Escolha".into());
+        list.description = Some("Como prefere receber?".into());
+        let mut message = wa::Message::default();
+        message.list_message = MessageField::some(list);
+        assert_eq!(describe(&message).unwrap().1.as_deref(), Some("Escolha\n\nComo prefere receber?"));
+
+        let mut reply = wa::message::TemplateButtonReplyMessage::default();
+        reply.selected_display_text = Some("Sim".into());
+        let mut message = wa::Message::default();
+        message.template_button_reply_message = MessageField::some(reply);
+        assert_eq!(describe(&message).unwrap(), (MessageKind::Text, Some("Sim".into())));
+    }
+
     // -- live messages -----------------------------------------------------------
 
     #[test]
@@ -960,6 +1263,26 @@ mod tests {
         assert_eq!(message.text.as_deref(), Some("bom dia"));
         assert_eq!(message.status, DeliveryStatus::Delivered);
         assert_eq!(message.raw, None, "a bare text is not stored twice");
+    }
+
+    #[test]
+    fn a_company_is_called_by_its_verified_name() {
+        let mut inbound = inbound(text("pedido enviado"), dm_from(ALICE), "3EB0BBBB", 1_700_000_000);
+        let mut info = (*inbound.info).clone();
+        info.push_name = "".into();
+        info.verified_name = Some(Box::new(whatsapp_rust::VerifiedName {
+            name: Some("Amazon Brasil".into()),
+            serial: None,
+            issuer: None,
+            certificate: None,
+        }));
+        inbound.info = Arc::new(info);
+        assert_eq!(live_message(&inbound).unwrap().sender_name.as_deref(), Some("Amazon Brasil"));
+
+        let mut info = (*inbound.info).clone();
+        info.push_name = "amz".into();
+        inbound.info = Arc::new(info);
+        assert_eq!(live_message(&inbound).unwrap().sender_name.as_deref(), Some("Amazon Brasil"), "over its push name");
     }
 
     #[test]

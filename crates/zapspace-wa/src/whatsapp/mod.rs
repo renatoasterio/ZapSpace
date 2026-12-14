@@ -18,7 +18,7 @@
 //! sends in bulk. Nothing here automates messaging.
 
 mod convert;
-pub use convert::raw_is_forwarded;
+pub use convert::{raw_is_forwarded, raw_words};
 mod device;
 mod fetch;
 mod outgoing;
@@ -231,6 +231,8 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(8);
 /// Messages and chats of a history sync are handed over in batches of this size.
 const HISTORY_BATCH_MESSAGES: usize = 500;
 const HISTORY_BATCH_CHATS: usize = 100;
+/// People asked about in one question to the server, when looking for companies.
+const BUSINESSES_AT_ONCE: usize = 50;
 
 /// The kinds of event the bridge listens to. Everything else the library
 /// reports (typing, who is seen online…) is not materialised at all.
@@ -675,6 +677,26 @@ impl Bridge {
             }
         }
         debug!(found = contacts.len(), "looked up phone numbers this device knows");
+        if !contacts.is_empty() {
+            self.emit(Event::Contacts(contacts)).await;
+        }
+    }
+
+    /// The verified names of the companies among `jids`, asked of the server a few at a
+    /// time. A batch that fails is let go: the next message from a company names it too.
+    async fn name_businesses(&self, client: &Client, jids: Vec<Jid>) {
+        let addresses: Vec<whatsapp_rust::Jid> = jids.iter().filter_map(convert::wa_jid).collect();
+        let mut contacts = Vec::new();
+        for batch in addresses.chunks(BUSINESSES_AT_ONCE) {
+            match timeout(NUMBER_WAIT, client.contacts().get_user_info(batch)).await {
+                Ok(Ok(found)) => {
+                    contacts.extend(found.iter().filter_map(|(jid, info)| convert::business_name(jid, info)))
+                }
+                Ok(Err(error)) => debug!(%error, "could not ask which people are companies"),
+                Err(_) => debug!("asking which people are companies took too long"),
+            }
+        }
+        debug!(found = contacts.len(), "looked up the names of companies");
         if !contacts.is_empty() {
             self.emit(Event::Contacts(contacts)).await;
         }
@@ -1193,6 +1215,10 @@ async fn session(context: AccountContext, mut commands: mpsc::Receiver<Command>,
                 Some(Command::ResolveNumbers { jids }) => {
                     let (client, bridge) = (client.clone(), bridge.clone());
                     tokio::spawn(async move { bridge.resolve(&client, jids).await });
+                }
+                Some(Command::NameBusinesses { jids }) => {
+                    let (client, bridge) = (client.clone(), bridge.clone());
+                    tokio::spawn(async move { bridge.name_businesses(&client, jids).await });
                 }
                 Some(Command::SyncAddressBook) => {
                     let (client, bridge) = (client.clone(), bridge.clone());
