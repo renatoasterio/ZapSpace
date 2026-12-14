@@ -174,6 +174,8 @@ enum Outcome {
     Hear(Chime),
     /// Change a folder of the account at this position.
     Folder(usize, zapspace_core::FolderChange),
+    /// Let calls ring when they arrive, or make them arrive silently.
+    SilentCalls(bool),
 }
 
 /// For how long a chat is to keep quiet.
@@ -486,6 +488,7 @@ impl Dialogs {
             Outcome::Hear(chime) => {
                 model.chimes.play(chime);
             }
+            Outcome::SilentCalls(silent) => model.set_calls_silent(silent),
             Outcome::Save(tab) => {
                 model.set_appearance(tab, self.label.trim(), self.color);
                 model.set_chime(tab, self.chime);
@@ -2014,6 +2017,14 @@ fn manage_list(ui: &mut Ui, model: &Model, palette: &Palette, update_asked: &mut
             outcome = chosen;
         }
     }
+    ui.add_space(8.0);
+    // For a meeting: calls still show, in a band and a banner, without a sound.
+    let mut ring = !model.calls_silent;
+    super::attach::tick_box(ui, palette, palette.accent, "Tocar quando alguém ligar", &mut ring);
+    if ring == model.calls_silent {
+        outcome = Outcome::SilentCalls(!ring);
+    }
+    hint(ui, palette, "Desligado, a ligação continua aparecendo no topo da janela e no aviso do sistema, sem som.");
     ui.add_space(14.0);
     ui.horizontal(|ui| {
         if primary(ui, "Adicionar número", palette.accent, true).clicked() {

@@ -38,6 +38,8 @@ pub struct Alert {
     pub chat: String,
     /// The label of the number it arrived at.
     pub account: String,
+    /// What arrived: "Nova mensagem", "Ligação de voz".
+    pub what: String,
     /// Where a click on the banner leads: the number and the chat.
     pub target: (AccountId, Jid),
 }
@@ -562,9 +564,10 @@ fn part(text: &str) -> String {
 /// The line that asks the helper for a banner.
 fn banner_line(token: u64, alert: &Alert) -> String {
     format!(
-        "N\u{1f}{token}\u{1f}{}\u{1f}{}\u{1f}Nova mensagem\n",
+        "N\u{1f}{token}\u{1f}{}\u{1f}{}\u{1f}{}\n",
         part(&alert.chat),
-        part(&format!("ZapSpace · {}", alert.account))
+        part(&format!("ZapSpace · {}", alert.account)),
+        part(&alert.what)
     )
 }
 
@@ -620,7 +623,7 @@ fn quoted(text: &str) -> String {
 fn banner_script(alert: &Alert) -> String {
     format!(
         "display notification {} with title {} subtitle {}\n",
-        quoted("Nova mensagem"),
+        quoted(&alert.what),
         quoted(&alert.chat),
         quoted(&format!("ZapSpace · {}", alert.account)),
     )
@@ -781,7 +784,7 @@ mod linux_text {
 
     pub fn body(alert: &Alert) -> String {
         let mut out = String::new();
-        for ch in format!("Nova mensagem · {}", part(&alert.account)).chars() {
+        for ch in format!("{} · {}", part(&alert.what), part(&alert.account)).chars() {
             match ch {
                 '&' => out.push_str("&amp;"),
                 '<' => out.push_str("&lt;"),
@@ -803,6 +806,7 @@ mod linux_text {
             let alert = Alert {
                 chat: "Ana <b>\nx".into(),
                 account: "Empresa & <i>Cia</i>\n".into(),
+                what: "Nova mensagem".into(),
                 target: (AccountId::new(), Jid::new("5511911110001@s.whatsapp.net")),
             };
             assert_eq!(summary(&alert), "Ana <b>x");
@@ -842,7 +846,7 @@ mod toast {
     }
 
     /// The script that shows one notification for each alert: the chat, the number it
-    /// came to, and "Nova mensagem", as the Mac's banners say it.
+    /// came to, and what arrived, as the Mac's banners say it.
     pub fn script(alerts: &[&Alert], app_id: &str) -> String {
         let mut out = String::from(
             "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null\n\
@@ -854,9 +858,10 @@ mod toast {
         ));
         for alert in alerts {
             let body = format!(
-                "<toast><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text><text>Nova mensagem</text></binding></visual><audio silent=\"true\"/></toast>",
+                "<toast><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text><text>{}</text></binding></visual><audio silent=\"true\"/></toast>",
                 xml(&part(&alert.chat)),
                 xml(&part(&format!("ZapSpace · {}", alert.account))),
+                xml(&part(&alert.what)),
             );
             out.push_str(&format!(
                 "$xml = New-Object Windows.Data.Xml.Dom.XmlDocument\n\
@@ -903,6 +908,7 @@ mod toast {
             Alert {
                 chat: chat.into(),
                 account: account.into(),
+                what: "Nova mensagem".into(),
                 target: (AccountId::new(), Jid::new("5511911110001@s.whatsapp.net")),
             }
         }
@@ -938,7 +944,12 @@ mod tests {
     #[test]
     fn a_name_cannot_write_script() {
         let target = (AccountId::new(), Jid::new("5511911110001@s.whatsapp.net"));
-        let alert = Alert { chat: "Ana \"a\\b\"\ndo shell script \"x\"".into(), account: "Empresa".into(), target };
+        let alert = Alert {
+            chat: "Ana \"a\\b\"\ndo shell script \"x\"".into(),
+            account: "Empresa".into(),
+            what: "Nova mensagem".into(),
+            target,
+        };
         let line = banner_line(7, &alert);
         assert_eq!((line.lines().count(), line.matches('\u{1f}').count()), (1, 4), "one banner, five parts");
         assert!(line.starts_with("N\u{1f}7\u{1f}Ana "));
@@ -1004,7 +1015,7 @@ mod tests {
         let orders = Arc::new(Mutex::new(Orders::default()));
         let notifier = Notifier { way: Way::Pipe(orders.clone()), shared: Arc::new(NotifierShared::default()) };
         let target = (AccountId::new(), Jid::new("5511911110001@s.whatsapp.net"));
-        let alert = Alert { chat: "Ana".into(), account: "Empresa".into(), target };
+        let alert = Alert { chat: "Ana".into(), account: "Empresa".into(), what: "Nova mensagem".into(), target };
         // The helper is still coming up: the banner is kept for it.
         assert_eq!(notifier.post(1, &alert), Posted::Sent);
         assert_eq!(lock(&orders).held.len(), 1);
@@ -1033,7 +1044,7 @@ mod tests {
         let mut desk = Desk::new(true);
         desk.show(&Counts { chats: 2, accounts: vec![("Empresa".into(), 2)] });
         let target = (AccountId::new(), Jid::new("5511911110001@s.whatsapp.net"));
-        desk.alert(&[Alert { chat: "Ana".into(), account: "Empresa".into(), target }]);
+        desk.alert(&[Alert { chat: "Ana".into(), account: "Empresa".into(), what: "Nova mensagem".into(), target }]);
         assert_eq!(desk.shown, None);
     }
 }

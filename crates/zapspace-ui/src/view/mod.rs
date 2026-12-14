@@ -40,6 +40,7 @@ use crate::picker;
 use crate::state::{Model, Msg, Scope, Show};
 use crate::theme::{Palette, account_color, mix, on_color};
 use crate::updater::Updater;
+use icons::Icon;
 
 /// How long the caret goes on blinking after the last thing the user did, in seconds.
 const CARET_BLINKS_FOR: f64 = 5.0;
@@ -112,6 +113,8 @@ pub struct ZapApp {
     /// When the user last did anything to the window, in the window's own time.
     last_input: f64,
     caret_blinks: bool,
+    /// The Dock icon was asked to bounce for a call that rings.
+    asking_attention: bool,
 }
 
 impl ZapApp {
@@ -134,6 +137,7 @@ impl ZapApp {
         model.opened.quiet = options.play.is_some();
         model.pretend_sound |= options.play.is_some();
         model.chimes.quiet = options.play.is_some();
+        model.calls_silent = crate::theme::silent_calls();
         Self {
             model,
             inbox,
@@ -166,6 +170,7 @@ impl ZapApp {
             title: String::new(),
             last_input: 0.0,
             caret_blinks: true,
+            asking_attention: false,
         }
     }
 
@@ -391,6 +396,11 @@ impl eframe::App for ZapApp {
             let chime = self.model.chime_of(alerts[0].target.0);
             self.model.chimes.ring(chime);
             self.desk.alert(&alerts);
+        }
+        // A call has its own sound, the ring: its banner comes alone.
+        let calls = self.model.take_call_alerts();
+        if !calls.is_empty() {
+            self.desk.alert(&calls);
         }
         // A banner was clicked: the window comes to the front, on the chat it was about.
         self.desk.attach(ctx);
@@ -718,70 +728,122 @@ impl ZapApp {
         let mut refuse = None;
         let mut dismiss = None;
         let mut answer = None;
+        let mut hush = None;
+        let sounding = self.model.ring_wanted();
         for ringing in &self.model.ringing {
             let account = self.model.tabs.iter().find(|tab| tab.handle.id() == ringing.account);
             let tint = account.map_or(palette.accent, |tab| account_color(tab.profile.color));
             let label = account.map_or("", |tab| tab.profile.label.as_str());
-            let kind = match (ringing.video, ringing.group) {
-                (true, true) => "Ligação de vídeo em grupo",
-                (true, false) => "Ligação de vídeo",
-                (false, true) => "Ligação de voz em grupo",
-                (false, false) => "Ligação de voz",
-            };
+            let kind = crate::state::call_kind(ringing.video, ringing.group);
+            let rings = sounding && !ringing.hushed;
             egui::Panel::top(egui::Id::unique(("call", &ringing.id)))
-                .exact_size(46.0)
-                .frame(egui::Frame::new().fill(palette.raised).inner_margin(egui::Margin::symmetric(16, 6)))
+                .exact_size(RING_BAND)
+                .frame(
+                    egui::Frame::new()
+                        .fill(mix(palette.raised, tint, 0.16))
+                        .inner_margin(egui::Margin::symmetric(16, 0)),
+                )
                 .show(ui, |ui| {
-                    ui.horizontal_centered(|ui| {
-                        let (dot, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
-                        ui.painter().circle_filled(dot.center(), 5.0, tint);
-                        ui.label(
-                            egui::RichText::new(format!("{kind} de {}", ringing.name))
-                                .font(fonts::semibold(13.5))
-                                .color(palette.text),
+                    let room = ui.max_rect();
+                    // The colour of the number, down the edge: whose call it is, at a glance.
+                    ui.painter().rect_filled(
+                        egui::Rect::from_min_size(pos2(room.left() - 16.0, room.top()), vec2(4.0, room.height())),
+                        0.0,
+                        tint,
+                    );
+                    // The phone, in a circle whose ripples spread for as long as it rings.
+                    let center = pos2(room.left() + 22.0, room.center().y);
+                    let beat = crate::theme::beat(ui.ctx(), 1.4);
+                    for wave in [beat, (beat + 0.5).fract()] {
+                        let fade = (1.0 - wave) * 0.5;
+                        ui.painter().circle_stroke(
+                            center,
+                            20.0 + 10.0 * wave,
+                            egui::Stroke::new(2.0, tint.gamma_multiply(fade)),
                         );
-                        ui.label(
-                            egui::RichText::new(format!("na conta {label}."))
-                                .font(fonts::regular(12.5))
-                                .color(palette.weak),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .button("Dispensar")
-                                .on_hover_text("Tira o aviso; a ligação continua tocando no celular")
-                                .clicked()
-                            {
-                                dismiss = Some(ringing.id.clone());
-                            }
-                            if ui.button("Recusar").on_hover_text("Recusa a ligação em todos os aparelhos").clicked()
-                            {
-                                refuse = Some(ringing.id.clone());
-                            }
-                            {
-                                if ringing.video
-                                    && ui
-                                        .button("Atender sem vídeo")
-                                        .on_hover_text("Atende aqui só com voz, pelo microfone deste computador")
-                                        .clicked()
-                                {
-                                    answer = Some((ringing.id.clone(), false));
-                                }
-                                let (text, hint) = if ringing.video {
-                                    ("Atender com vídeo", "Atende aqui, pela câmera e pelo microfone deste computador")
-                                } else {
-                                    ("Atender", "Atende aqui, pelo microfone deste computador")
-                                };
-                                let button = egui::Button::new(
-                                    egui::RichText::new(text).font(fonts::semibold(13.0)).color(egui::Color32::WHITE),
-                                )
-                                .fill(palette.accent);
-                                if ui.add(button).on_hover_text(hint).clicked() {
-                                    answer = Some((ringing.id.clone(), ringing.video));
-                                }
-                            }
-                        });
+                    }
+                    ui.painter().circle_filled(center, 20.0, tint);
+                    let icon = if ringing.video { Icon::Camera } else { Icon::Phone };
+                    icons::draw(ui.painter(), center, 20.0, icon, on_color(tint));
+                    let text_left = center.x + 34.0;
+                    ui.painter().text(
+                        pos2(text_left, room.center().y - 10.0),
+                        Align2::LEFT_CENTER,
+                        format!("{kind} de {}", ringing.name),
+                        fonts::semibold(15.0),
+                        palette.text,
+                    );
+                    let state = if rings { "tocando" } else { "sem toque" };
+                    ui.painter().text(
+                        pos2(text_left, room.center().y + 11.0),
+                        Align2::LEFT_CENTER,
+                        format!("na conta {label} · {state}"),
+                        fonts::regular(12.5),
+                        palette.weak,
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let (text, hint, icon) = if ringing.video {
+                            (
+                                "Atender com vídeo",
+                                "Atende aqui, pela câmera e pelo microfone deste computador",
+                                Icon::Camera,
+                            )
+                        } else {
+                            ("Atender", "Atende aqui, pelo microfone deste computador", Icon::Phone)
+                        };
+                        if band_button(ui, palette, Some(icon), text, Some(palette.accent), hint) {
+                            answer = Some((ringing.id.clone(), ringing.video));
+                        }
+                        if ringing.video
+                            && band_button(
+                                ui,
+                                palette,
+                                Some(Icon::Phone),
+                                "Sem vídeo",
+                                Some(palette.accent),
+                                "Atende aqui só com voz, pelo microfone deste computador",
+                            )
+                        {
+                            answer = Some((ringing.id.clone(), false));
+                        }
+                        if band_button(
+                            ui,
+                            palette,
+                            Some(Icon::Close),
+                            "Recusar",
+                            Some(palette.alert),
+                            "Recusa a ligação em todos os aparelhos",
+                        ) {
+                            refuse = Some(ringing.id.clone());
+                        }
+                        if rings
+                            && band_button(
+                                ui,
+                                palette,
+                                Some(Icon::Muted),
+                                "Silenciar",
+                                None,
+                                "Para o toque neste computador; a ligação continua aqui para atender ou recusar",
+                            )
+                        {
+                            hush = Some(ringing.id.clone());
+                        }
+                        if band_button(
+                            ui,
+                            palette,
+                            None,
+                            "Dispensar",
+                            None,
+                            "Tira o aviso; a ligação continua tocando no celular",
+                        ) {
+                            dismiss = Some(ringing.id.clone());
+                        }
                     });
                 });
+        }
+        if let Some(id) = hush {
+            self.model.hush_call(&id);
         }
         if let Some(id) = refuse {
             self.model.reject_call(&id);
@@ -791,6 +853,15 @@ impl ZapApp {
         }
         if let Some((id, video)) = answer {
             self.model.answer_call(&id, video);
+        }
+        self.model.tend_ring(self.model.chimes.quiet);
+        // Until the call is answered or gone, the Dock icon (the taskbar button) keeps asking
+        // to be looked at: the band is only seen by whoever looks at the window.
+        let asking = !self.model.ringing.is_empty() && !self.model.chimes.quiet;
+        if asking != self.asking_attention {
+            self.asking_attention = asking;
+            let kind = if asking { egui::UserAttentionType::Critical } else { egui::UserAttentionType::Reset };
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(kind));
         }
     }
 
@@ -1165,4 +1236,41 @@ impl ZapApp {
             palette.weak,
         );
     }
+}
+
+/// How tall the band of a call that rings is: taller than the others, to be seen.
+const RING_BAND: f32 = 64.0;
+
+/// A button of the band of a call: a pill with an icon and its words, filled with `fill` or
+/// plain. Whether it was clicked.
+fn band_button(
+    ui: &mut Ui,
+    palette: &Palette,
+    icon: Option<Icon>,
+    text: &str,
+    fill: Option<egui::Color32>,
+    hint: &str,
+) -> bool {
+    let ink = fill.map_or(palette.text, on_color);
+    let font = if fill.is_some() { fonts::semibold(13.0) } else { fonts::medium(13.0) };
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), font, ink);
+    let lead = if icon.is_some() { 22.0 } else { 0.0 };
+    let (rect, response) = ui.allocate_exact_size(vec2(galley.size().x + 32.0 + lead, 36.0), Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, text));
+    let hovered = response.hovered();
+    let painter = ui.painter();
+    match fill {
+        Some(fill) => {
+            painter.rect_filled(rect, 18.0, if hovered { mix(fill, palette.text, 0.12) } else { fill });
+        }
+        None => {
+            painter.rect_filled(rect, 18.0, if hovered { palette.hover } else { palette.raised });
+            painter.rect_stroke(rect, 18.0, egui::Stroke::new(1.0, palette.line), egui::StrokeKind::Inside);
+        }
+    }
+    if let Some(icon) = icon {
+        icons::draw(painter, pos2(rect.left() + 16.0 + 7.0, rect.center().y), 15.0, icon, ink);
+    }
+    painter.galley(pos2(rect.left() + 16.0 + lead, rect.center().y - galley.size().y / 2.0), galley, ink);
+    response.on_hover_text(hint).on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }

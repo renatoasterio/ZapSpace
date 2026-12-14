@@ -139,6 +139,29 @@ pub fn keep_narrow_list(narrow: bool) {
     }
 }
 
+/// The file beside the look's that says calls arrive without ringing.
+fn silent_calls_file() -> Option<PathBuf> {
+    KEPT.get()?.as_ref().map(|file| file.with_file_name("ligacoes-sem-toque"))
+}
+
+/// Whether calls were left to arrive without ringing in the last run.
+pub fn silent_calls() -> bool {
+    silent_calls_file().is_some_and(|file| file.is_file())
+}
+
+/// Keeps for the next runs whether calls arrive without ringing.
+pub fn keep_silent_calls(silent: bool) {
+    let Some(file) = silent_calls_file() else {
+        return;
+    };
+    let kept = if silent { std::fs::write(&file, "1") } else { std::fs::remove_file(&file) };
+    if let Err(error) = kept
+        && (silent || error.kind() != std::io::ErrorKind::NotFound)
+    {
+        tracing::warn!(%error, "whether calls ring could not be kept");
+    }
+}
+
 /// Changes the look of the window, now and for the next runs.
 pub fn set_look(ctx: &Context, look: Look) {
     use_look(ctx, look);

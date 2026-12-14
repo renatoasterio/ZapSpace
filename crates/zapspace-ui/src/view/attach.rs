@@ -894,7 +894,7 @@ fn footer(
 
 /// A box to tick, with what it means beside it. Painted by hand: the stock one is a dark square
 /// that all but disappears into a dark panel.
-fn tick_box(ui: &mut Ui, palette: &Palette, accent: Color32, label: &str, on: &mut bool) {
+pub(super) fn tick_box(ui: &mut Ui, palette: &Palette, accent: Color32, label: &str, on: &mut bool) {
     let galley = ui.painter().layout_no_wrap(label.to_owned(), fonts::regular(13.0), palette.text);
     let (rect, response) = ui.allocate_exact_size(vec2(18.0 + 9.0 + galley.size().x + 4.0, 34.0), Sense::click());
     if response.clicked() {

@@ -453,6 +453,16 @@ pub struct SoundElsewhere {
     pub done: f32,
 }
 
+/// What a call is, in words: "Ligação de voz", "Ligação de vídeo em grupo".
+pub fn call_kind(video: bool, group: bool) -> &'static str {
+    match (video, group) {
+        (true, true) => "Ligação de vídeo em grupo",
+        (true, false) => "Ligação de vídeo",
+        (false, true) => "Ligação de voz em grupo",
+        (false, false) => "Ligação de voz",
+    }
+}
+
 /// A call that is ringing on one of the accounts.
 pub struct Ringing {
     pub account: AccountId,
@@ -461,6 +471,8 @@ pub struct Ringing {
     pub name: String,
     pub video: bool,
     pub group: bool,
+    /// Silenced here: it shows, and no longer rings.
+    pub hushed: bool,
     since: std::time::Instant,
 }
 
@@ -644,6 +656,13 @@ pub struct Model {
     pub thumbed: Vec<(AccountId, i64)>,
     /// The calls ringing now, oldest first.
     pub ringing: Vec<Ringing>,
+    /// Calls arrive without ringing: they show, and make no sound.
+    pub calls_silent: bool,
+    /// The ring heard while a call arrives, until it is answered, refused or silenced. Inside,
+    /// nothing when no speaker could play it: it is not tried again until the next ring.
+    ring_tone: Option<Option<crate::speaker::Playing>>,
+    /// Calls that began to ring and deserve a banner, until the window hands them over.
+    call_alerts: Vec<Alert>,
     /// The call answered or placed here, if any.
     pub talk: Option<Talk>,
     /// A call to a group the user is being asked about.
@@ -741,6 +760,9 @@ impl Model {
             sticker_files: HashMap::new(),
             thumbed: Vec::new(),
             ringing: Vec::new(),
+            calls_silent: false,
+            ring_tone: None,
+            call_alerts: Vec::new(),
             talk: None,
             group_call_asked: None,
             pretend_sound: false,
@@ -833,6 +855,11 @@ impl Model {
     /// The messages that deserve a banner since the last call.
     pub fn take_alerts(&mut self) -> Vec<Alert> {
         std::mem::take(&mut self.alerts)
+    }
+
+    /// The calls that began to ring since the last call, each deserving a banner.
+    pub fn take_call_alerts(&mut self) -> Vec<Alert> {
+        std::mem::take(&mut self.call_alerts)
     }
 
     /// The sound a message to this number makes.
@@ -1141,12 +1168,21 @@ impl Model {
                         if self.ringing.len() >= 4 {
                             self.ringing.remove(0);
                         }
+                        if !was_ringing && let Some(tab) = self.tabs.iter().find(|tab| tab.handle.id() == account) {
+                            self.call_alerts.push(Alert {
+                                chat: name.clone(),
+                                account: tab.profile.label.clone(),
+                                what: call_kind(call.video, call.group).to_owned(),
+                                target: (account, call.from.clone()),
+                            });
+                        }
                         self.ringing.push(Ringing {
                             account,
                             id: call.id,
                             name,
                             video: call.video,
                             group: call.group,
+                            hushed: false,
                             since: std::time::Instant::now(),
                         });
                     }
@@ -1395,6 +1431,7 @@ impl Model {
                         self.alerts.push(Alert {
                             chat: title,
                             account: tab.profile.label.clone(),
+                            what: "Nova mensagem".to_owned(),
                             target: (account, chat.clone()),
                         });
                     }
@@ -3166,6 +3203,36 @@ impl Model {
         self.ringing.retain(|ringing| ringing.id != id);
     }
 
+    /// Stops the ring of a call here; it stays on screen, to be answered or refused.
+    pub fn hush_call(&mut self, id: &str) {
+        if let Some(ringing) = self.ringing.iter_mut().find(|ringing| ringing.id == id) {
+            ringing.hushed = true;
+        }
+    }
+
+    /// Lets calls ring when they arrive, or makes them arrive silently, now and in the next runs.
+    pub fn set_calls_silent(&mut self, silent: bool) {
+        self.calls_silent = silent;
+        crate::theme::keep_silent_calls(silent);
+    }
+
+    /// Whether a ring should be heard now: a call arrives that was not silenced, and no call
+    /// is going on here, whose sound it would cover.
+    pub fn ring_wanted(&self) -> bool {
+        !self.calls_silent && self.talk.is_none() && self.ringing.iter().any(|ringing| !ringing.hushed)
+    }
+
+    /// Starts the ring when one is wanted and stops it when it is not. `quiet` plays nothing
+    /// (a script at the controls).
+    pub fn tend_ring(&mut self, quiet: bool) {
+        if !self.ring_wanted() || quiet {
+            self.ring_tone = None;
+        } else if self.ring_tone.is_none() {
+            let (rate, samples) = crate::chime::ringtone();
+            self.ring_tone = Some(crate::speaker::Playing::tone(rate, samples));
+        }
+    }
+
     /// Lets go of calls that rang for too long. Returns when to look again, if any rings.
     pub fn expire_calls(&mut self) -> Option<Duration> {
         self.ringing.retain(|ringing| ringing.since.elapsed() < RING_FOR);
@@ -4354,6 +4421,50 @@ mod tests {
         assert_eq!(last.message.text.as_deref(), Some(named));
         let marked: Vec<&str> = last.mentions.iter().map(|span| &named[span.clone()]).collect();
         assert_eq!(marked, ["@Carla Obras", "@Você", "@Você", "@5511955554444"]);
+    }
+
+    #[test]
+    fn a_call_that_arrives_rings_gets_a_banner_and_can_be_silenced() {
+        use zapspace_wa::{CallNotice, CallState};
+
+        let mut fixture = Fixture::new();
+        fixture.model.pretend_sound = true;
+        fixture.settle();
+        let ring = |id: &str, video| CallNotice {
+            id: id.into(),
+            from: jid(ANA),
+            video,
+            group: false,
+            state: CallState::Ringing,
+        };
+        fixture.servers[EMPRESA].call(ring("C1", false));
+        fixture.settle();
+        assert!(fixture.model.ring_wanted());
+        let banners = fixture.model.take_call_alerts();
+        assert_eq!(banners.len(), 1);
+        assert_eq!((banners[0].chat.as_str(), banners[0].what.as_str()), ("Ana Souza", "Ligação de voz"));
+        assert_eq!(banners[0].target.1, jid(ANA), "a click on it opens the chat with whoever calls");
+        assert!(fixture.model.take_alerts().is_empty(), "nor is it taken for a message, with its sound");
+
+        // Silenced, it stays on screen to be answered, and no longer rings.
+        fixture.model.hush_call("C1");
+        assert_eq!(fixture.model.ringing.len(), 1);
+        assert!(!fixture.model.ring_wanted());
+        // Another one that comes rings again.
+        fixture.servers[PESSOAL].call(ring("C2", true));
+        fixture.settle();
+        assert!(fixture.model.ring_wanted());
+        assert_eq!(fixture.model.take_call_alerts()[0].what, "Ligação de vídeo");
+
+        // With calls set to arrive silently, nothing rings, and they still show.
+        fixture.model.set_calls_silent(true);
+        assert!(!fixture.model.ring_wanted());
+        assert_eq!(fixture.model.ringing.len(), 2);
+        fixture.model.set_calls_silent(false);
+
+        // Answered, the ring stops: the call has a sound of its own.
+        fixture.model.answer_call("C2", false);
+        assert!(!fixture.model.ring_wanted());
     }
 
     #[test]
