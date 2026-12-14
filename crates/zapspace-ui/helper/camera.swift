@@ -20,6 +20,8 @@
 //   3  a picture of the camera, small and mirrored: width, height, 0; then the pixels
 //   4  a notice: 1 the camera may not be used, 2 there is no camera, 3 the decoder needs
 //      a whole picture from the other side, 4 the encoder could not be made
+//   5  a picture of the camera, whole and not mirrored: width, height, 0; then the pixels.
+//      Only after R 1, for a caller that encodes it with another codec (VP8)
 //
 // What it reads from the standard input is one byte and a little-endian u32 length, then:
 //
@@ -28,6 +30,7 @@
 //   X  one byte: the place of a group call whose pictures stopped; its decoder is let go
 //   K  nothing: the next picture of the camera is to be a whole one
 //   C  one byte: 1 opens the camera, 0 closes it (its light goes out)
+//   R  one byte: 1 writes every picture of the camera out whole too (kind 5), 0 stops
 //   Q  nothing: leave
 //
 // When the input closes (the window went away) it leaves too: the camera never stays open
@@ -256,12 +259,17 @@ let encoder = Encoder()
 
 /// A picture of the camera: the user sees it, the other side gets it encoded.
 var taken = 0
+/// Whole pictures are written out too (R 1).
+var wholeOut = false
 
 func take(_ image: CVPixelBuffer, at: CMTime) {
     // The user's own small picture needs only half of them.
     taken += 1
     if taken % 2 == 1 {
         show(image, kind: 3, turns: 0, most: 240, mirrored: true)
+    }
+    if wholeOut {
+        show(image, kind: 5, turns: 0, most: 1920, mirrored: false)
     }
     encoder.encode(image, at: at)
 }
@@ -659,6 +667,8 @@ while let header = readExactly(5) {
         } else {
             closeCamera()
         }
+    case UInt8(ascii: "R"):
+        wholeOut = payload.first == 1
     case UInt8(ascii: "Q"):
         exit(0)
     default:
