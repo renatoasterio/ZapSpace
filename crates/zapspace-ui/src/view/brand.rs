@@ -37,6 +37,12 @@ pub fn draw(painter: &Painter, center: Pos2, size: f32, channel: Channel) {
     painter.image(texture.id(), rect, uv, Color32::WHITE);
 }
 
+/// Draws the logo as a thing of its own in a layout, `size` points tall.
+pub fn draw_at(ui: &mut egui::Ui, size: f32, channel: Channel) {
+    let (rect, _) = ui.allocate_exact_size(vec2(size, size), egui::Sense::hover());
+    draw(ui.painter(), rect.center(), size, channel);
+}
+
 type Textures = HashMap<(Channel, u32), TextureHandle>;
 
 /// The logo filled at `pixels` across, made the first time it is asked for at that size.

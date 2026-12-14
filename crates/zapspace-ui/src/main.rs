@@ -4,7 +4,9 @@
 //! The window is a client of the engine in `zapspace-core`. `--demo` runs it on
 //! pretend accounts and chats, with no network and no real account, to try it.
 
-#![forbid(unsafe_code)]
+// No `unsafe` here, but for one module: `link::mac`, which answers the Apple Event that brings
+// a link on the Mac and has no safe binding (see CONTRIBUTING.md).
+#![deny(unsafe_code)]
 // On Windows a program is a console program unless it says otherwise, and opening it
 // would bring a black terminal window along with ours. Debug builds keep the console,
 // so that the log can be read there.
@@ -20,6 +22,7 @@ mod faces;
 mod film;
 mod fonts;
 mod format;
+mod link;
 mod open;
 mod picker;
 mod powershell;
@@ -105,6 +108,8 @@ struct Args {
     theme: Option<theme::Look>,
     /// A version the demonstration pretends is out.
     pretend_update: Option<update::Version>,
+    /// Links of WhatsApp or Telegram the program was started with (see [`link`]).
+    links: Vec<String>,
 }
 
 fn pair(text: &str, flag: &str) -> Result<[f32; 2], String> {
@@ -128,6 +133,7 @@ fn parse_args() -> Result<Option<Args>, String> {
         size: None,
         theme: None,
         pretend_update: None,
+        links: Vec::new(),
     };
     let mut words = std::env::args().skip(1);
     while let Some(word) = words.next() {
@@ -239,6 +245,7 @@ fn parse_args() -> Result<Option<Args>, String> {
                         .ok_or_else(|| format!("--theme: \"{word}\" não é sistema, claro, escuro nem futurista"))?,
                 );
             }
+            other if link::is_link(other) => args.links.push(other.to_owned()),
             other => return Err(format!("opção desconhecida: {other} (veja --help)")),
         }
     }
@@ -404,10 +411,16 @@ fn main() -> ExitCode {
     let _only = if args.demo {
         None
     } else {
-        match only_copy(&args.data.clone().unwrap_or_else(zapspace_core::default_data_dir)) {
-            Ok(lock) => lock,
+        let data = args.data.clone().unwrap_or_else(zapspace_core::default_data_dir);
+        match only_copy(&data) {
+            Ok(lock) => {
+                // A link given to a second copy comes to this one through the data folder.
+                link::watch_drop(data);
+                lock
+            }
             Err(()) => {
                 tracing::warn!("ZapSpace is already open: this copy goes away");
+                link::leave(&data, &args.links);
                 return ExitCode::SUCCESS;
             }
         }
@@ -468,11 +481,18 @@ fn main() -> ExitCode {
     );
     let updates = updater::Updater::start(update_setup(&args));
     let options = args.options;
+    for url in args.links {
+        link::arrived(url);
+    }
+    // Before the window: the link the Mac started the app with arrives while it starts.
+    link::listen();
     let outcome = eframe::run_native(
         "ZapSpace",
         native,
         Box::new(move |creation| {
             let _ = context.set(creation.egui_ctx.clone());
+            link::attach(&creation.egui_ctx);
+            link::listen();
             fonts::install(&creation.egui_ctx);
             theme::use_look(&creation.egui_ctx, theme.unwrap_or(kept));
             Ok(Box::new(ZapApp::new(model, inbox, control, updates, options)))

@@ -687,6 +687,10 @@ pub struct Model {
     pub story_pictures: Vec<StoryPicture>,
     /// The number a conversation is being started with: the chat opens when it is found.
     finding: Option<(AccountId, String)>,
+    /// A link that more than one account could open: the window asks which.
+    pub link_choice: Option<crate::link::Link>,
+    /// The message a link brought, for the chat it opens: which account, who, the words.
+    link_text: Option<(AccountId, String, String)>,
     /// Who would see a status of each account, as last answered: `None` inside when it
     /// could not be asked. Nothing for an account means the answer has not come yet.
     pub status_reach: HashMap<AccountId, Option<StatusReach>>,
@@ -776,6 +780,8 @@ impl Model {
             stories_seen: std::collections::HashSet::new(),
             story_pictures: Vec::new(),
             finding: None,
+            link_choice: None,
+            link_text: None,
             status_reach: HashMap::new(),
             status_draft: None,
             link_asks: Vec::new(),
@@ -1078,6 +1084,15 @@ impl Model {
                                 self.set_scope(Scope::Account(index));
                             }
                             self.open_chat(index, &jid);
+                            // A link that came with a message leaves it written, to be sent.
+                            if let Some((_, _, text)) =
+                                self.link_text.take_if(|(on, who, _)| *on == account && *who == phone)
+                            {
+                                let draft = self.tabs[index].drafts.entry(jid.clone()).or_default();
+                                if draft.trim().is_empty() {
+                                    *draft = text;
+                                }
+                            }
                         }
                     }
                     Ok(None) if handle => self.notice = Some(format!("Ninguém usa o nome {shown} no Telegram.")),
@@ -2860,6 +2875,45 @@ impl Model {
         };
         self.finding = Some((account.handle.id(), phone.to_owned()));
         account.handle.start_chat(phone);
+    }
+
+    /// Follows a link of WhatsApp or Telegram the system handed over: the chat it points to
+    /// opens on the account of its service. With more than one such account, the one on
+    /// screen takes it; otherwise the window asks which ([`Self::link_choice`]).
+    pub fn open_link(&mut self, link: crate::link::Link) {
+        use crate::link::Link;
+        let channel = link.channel();
+        let able: Vec<usize> =
+            self.tabs.iter().enumerate().filter(|(_, tab)| tab.profile.channel == channel).map(|(i, _)| i).collect();
+        let service = format::channel_name(channel);
+        if matches!(link, Link::TelegramInvite) {
+            self.notice = Some("O ZapSpace ainda não entra em grupos e canais por link de convite.".to_owned());
+            return;
+        }
+        match able.as_slice() {
+            [] => self.notice = Some(format!("Nenhuma conta do {service} no ZapSpace para abrir o link.")),
+            [only] => self.follow_link(*only, link),
+            _ => match self.scope {
+                Scope::Account(on_screen) if able.contains(&on_screen) => self.follow_link(on_screen, link),
+                _ => self.link_choice = Some(link),
+            },
+        }
+    }
+
+    /// Opens what `link` points to from the account at `tab`.
+    pub fn follow_link(&mut self, tab: usize, link: crate::link::Link) {
+        use crate::link::Link;
+        self.link_choice = None;
+        let (who, text) = match link {
+            Link::WhatsApp { phone, text } => (phone, text),
+            Link::Telegram { who, text } => (who, text),
+            Link::TelegramInvite => return,
+        };
+        let Some(account) = self.tabs.get(tab).map(|tab| tab.handle.id()) else {
+            return;
+        };
+        self.link_text = text.map(|text| (account, who.clone(), text));
+        self.start_chat(tab, &who);
     }
 
     /// When something of a chat was sent, the short way: the hour today, then the day.

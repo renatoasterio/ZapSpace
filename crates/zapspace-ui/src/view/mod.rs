@@ -408,6 +408,21 @@ impl eframe::App for ZapApp {
         self.desk.attach(ctx);
         self.updates.attach(ctx);
         self.leave_for_update(ctx);
+        // A link of WhatsApp or Telegram from the browser: the window comes forward and opens it.
+        // It waits for the accounts, which a link given at start arrives before.
+        let ready = !self.model.tabs.is_empty() || ctx.input(|input| input.time) > 5.0;
+        let links = if ready { crate::link::take() } else { Vec::new() };
+        if !ready && crate::link::waiting() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        }
+        if !links.is_empty() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            for link in links {
+                self.model.open_link(link);
+            }
+        }
         if let Some(target) = self.desk.take_clicked() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
@@ -555,6 +570,7 @@ impl eframe::App for ZapApp {
         }
 
         self.dialogs.show(&ctx, &self.control, &mut self.model);
+        extras::link_sheet(&ctx, &mut self.model, &palette);
         if self.dialogs.take_update_ask() {
             self.updates.look_now();
         }

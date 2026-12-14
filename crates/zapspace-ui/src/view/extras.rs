@@ -586,6 +586,86 @@ pub fn sheets(ctx: &egui::Context, model: &mut Model, palette: &Palette, accent:
     }
 }
 
+/// A link of WhatsApp or Telegram that more than one account could open: which one?
+pub fn link_sheet(ctx: &egui::Context, model: &mut Model, palette: &Palette) {
+    use crate::link::Link;
+    let Some(link) = model.link_choice.clone() else {
+        return;
+    };
+    let channel = link.channel();
+    let who = match &link {
+        Link::WhatsApp { phone, .. } => crate::format::pretty_digits(phone),
+        Link::Telegram { who, .. } if who.starts_with('@') => who.clone(),
+        Link::Telegram { who, .. } => crate::format::pretty_digits(who),
+        Link::TelegramInvite => String::new(),
+    };
+    let (mut chosen, mut leave) = (None, false);
+    let frame = egui::Frame::popup(&ctx.global_style()).inner_margin(22);
+    let shown = egui::Modal::new(egui::Id::unique("link-account")).frame(frame).show(ctx, |ui| {
+        ui.set_width(380.0);
+        ui.horizontal(|ui| {
+            super::brand::draw_at(ui, 22.0, channel);
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(format!("Conversar com {who}")).font(fonts::semibold(16.0)).color(palette.text),
+            );
+        });
+        ui.add_space(6.0);
+        let service = crate::format::channel_name(channel);
+        ui.label(
+            egui::RichText::new(format!("O link veio do navegador. Por qual conta do {service} você quer conversar?"))
+                .font(fonts::regular(13.5))
+                .color(palette.weak),
+        );
+        ui.add_space(12.0);
+        for (index, tab) in model.tabs.iter().enumerate().filter(|(_, tab)| tab.profile.channel == channel) {
+            let width = ui.available_width();
+            let (rect, response) = ui.allocate_exact_size(vec2(width, 52.0), egui::Sense::click());
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &tab.profile.label));
+            let fill = if response.hovered() { palette.hover } else { palette.raised };
+            ui.painter().rect_filled(rect, 12.0, fill);
+            let color = crate::theme::account_color(tab.profile.color);
+            let tile = Rect::from_center_size(pos2(rect.left() + 28.0, rect.center().y), vec2(34.0, 34.0));
+            paint::tile(
+                ui.painter(),
+                tile,
+                10.0,
+                color,
+                &crate::format::first_letter(&tab.profile.label),
+                on_color(color),
+            );
+            paint::ellipsized(
+                ui.painter(),
+                pos2(tile.right() + 12.0, rect.center().y),
+                &tab.profile.label,
+                fonts::medium(14.5),
+                palette.text,
+                rect.right() - tile.right() - 48.0,
+            );
+            icons::draw(
+                ui.painter(),
+                pos2(rect.right() - 20.0, rect.center().y),
+                14.0,
+                Icon::ChevronRight,
+                palette.weak,
+            );
+            if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                chosen = Some(index);
+            }
+            ui.add_space(6.0);
+        }
+        ui.add_space(10.0);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            leave = super::dialogs::secondary(ui, "Cancelar").clicked();
+        });
+    });
+    if let Some(index) = chosen {
+        model.follow_link(index, link);
+    } else if leave || shown.should_close() {
+        model.link_choice = None;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use zapspace_model::SpanStyle;
