@@ -1772,6 +1772,11 @@ impl Actor {
             WaEvent::HistoryProgress(percent) => {
                 self.shared.emit(Event::HistoryProgress { account: self.shared.id, percent });
             }
+            WaEvent::Unwanted(chats) => {
+                for chat in chats {
+                    delete_here(&self.shared, chat).await;
+                }
+            }
         }
     }
 

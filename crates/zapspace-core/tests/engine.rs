@@ -2369,6 +2369,21 @@ async fn what_is_sent_takes_the_number_the_service_gives_and_is_read_up_to_one()
     assert_eq!(status_of(&account, &ana, &MessageId::new("503")), Some(DeliveryStatus::Sent));
 }
 
+/// A chat the service names as not worth keeping goes from the archive, and only
+/// from here: nothing is asked of the service.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_chat_not_worth_keeping_goes_from_here() {
+    let mut h = tg_harness(MockLogin::default()).await;
+    let (account, server) = add_telegram(&mut h, "Pessoal").await;
+    let ana = Jid::new(TG_ANA);
+    server.deliver(vec![Message { id: MessageId::new("900"), ..fake_incoming(&ana, "Ana", Duration::ZERO) }]);
+    eventually("the message to be stored", || account.archive().chat(&ana).unwrap().is_some()).await;
+
+    server.unwanted(&[ana.clone(), Jid::tg_user(404)]);
+    eventually("the chat to go", || account.archive().chat(&ana).unwrap().is_none()).await;
+    assert!(account.archive().message(&ana, &MessageId::new("900")).unwrap().is_none());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn what_the_service_says_is_gone_is_marked_and_older_history_comes_when_asked() {
     let mut h = tg_harness(MockLogin::default()).await;

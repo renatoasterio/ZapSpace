@@ -352,6 +352,7 @@ enum Inject {
     ReadThrough(Jid, MessageId),
     Gone(Option<Jid>, Vec<MessageId>),
     Typing(Jid, Option<Jid>, Option<String>),
+    Unwanted(Vec<Jid>),
 }
 
 impl MockServer {
@@ -811,6 +812,11 @@ impl MockServer {
         self.inject(Inject::Gone(chat.cloned(), ids.to_vec()));
     }
 
+    /// The service names chats not worth keeping.
+    pub fn unwanted(&self, chats: &[Jid]) {
+        self.inject(Inject::Unwanted(chats.to_vec()));
+    }
+
     /// Somebody is writing in a chat.
     pub fn typing(&self, chat: &Jid, who: Option<&Jid>, name: Option<&str>) {
         self.inject(Inject::Typing(chat.clone(), who.cloned(), name.map(str::to_owned)));
@@ -1171,6 +1177,7 @@ async fn on_inject(server: &Arc<MockServer>, events: &mpsc::Sender<Event>, what:
         Inject::ReadThrough(chat, through) => events.send(Event::ReadThrough { chat, through }).await.ok()?,
         Inject::Gone(chat, ids) => events.send(Event::Gone { chat, ids, committed: None }).await.ok()?,
         Inject::Typing(chat, who, name) => events.send(Event::Typing { chat, who, name }).await.ok()?,
+        Inject::Unwanted(chats) => events.send(Event::Unwanted(chats)).await.ok()?,
         Inject::Scan => {}
     }
     Some(Flow::Continue)

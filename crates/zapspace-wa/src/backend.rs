@@ -770,6 +770,10 @@ pub enum Event {
     /// Somebody is writing in a chat, right now: `who` in a group, with the name they
     /// go by when it is known. It holds for a few seconds, or until their message comes.
     Typing { chat: Jid, who: Option<Jid>, name: Option<String> },
+    /// Chats not worth showing: one with an account that was deleted, or with nothing in it
+    /// but the notice that somebody joined the service. They go from here, with what was
+    /// kept of them; nothing is asked of the service, where they stay.
+    Unwanted(Vec<Jid>),
 }
 
 /// Why a service refuses to take a message.

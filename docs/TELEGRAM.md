@@ -25,6 +25,7 @@ Este documento diz o que funciona, o que fica de fora, como conectar a conta e o
 - **Endereços com confirmação**: o botão de um bot, a mensagem patrocinada e o link cujo texto esconde o endereço mostram o site de destino antes de abrir no navegador. Um endereço montado para parecer outro (`banco.com@outro.site`, ou com caracteres invisíveis) não abre.
 - **Nova conversa** pelo @nome de usuário, por um endereço `t.me/nome` ou pelo número de telefone de quem permite ser achado por ele.
 - **Fixar e silenciar**, apagar a conversa e sair do grupo ou do canal.
+- **Lista sem ruído**: os avisos de que alguém "entrou no Telegram" não aparecem, e uma conversa que só tem esse aviso, ou que é com uma conta excluída, fica fora da lista. Isso vale só para o ZapSpace: no Telegram elas continuam lá. Se a pessoa escrever, a conversa aparece.
 - **Ligações de voz e de vídeo** com uma pessoa, para quem usa o aplicativo oficial no celular ou no computador: ligar pelo cabeçalho da conversa, atender, recusar, silenciar o microfone e desligar a câmera no meio da ligação. A conversa vai direto entre os dois aparelhos, cifrada de ponta a ponta.
 
 ## O que fica de fora

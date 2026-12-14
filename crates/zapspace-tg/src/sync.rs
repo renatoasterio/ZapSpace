@@ -1,6 +1,7 @@
 //! What is asked of the service rather than pushed by it: the list of chats when a
 //! connection starts, and older messages of a chat when the user scrolls up.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use grammers_client::{InvocationError, tl};
@@ -8,6 +9,7 @@ use zapspace_model::{ChatMeta, Jid, Message, MessageId, Origin};
 use zapspace_wa::{Committed, Event};
 
 use crate::convert;
+use crate::peers::Book;
 use crate::session::Ctx;
 use crate::updates::muted_until;
 use crate::wire::Wire;
@@ -39,6 +41,39 @@ fn by_time(mut messages: Vec<Message>) -> Vec<Message> {
     messages
 }
 
+/// The chats of a page whose newest message is the notice that somebody joined
+/// Telegram, with that message's number: there is nothing else to see in them.
+fn joined_only(messages: &[tl::enums::Message], book: &Book<'_>) -> HashSet<(Jid, i32)> {
+    messages
+        .iter()
+        .filter_map(|message| match message {
+            tl::enums::Message::Service(service)
+                if matches!(service.action, tl::enums::MessageAction::ContactSignUp) =>
+            {
+                Some((book.jid(&service.peer_id)?, service.id))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// A chat with an account that no longer exists.
+fn deleted(peer: &tl::enums::Peer, book: &Book<'_>) -> bool {
+    matches!(peer, tl::enums::Peer::User(user) if book.user(user.user_id).is_some_and(|user| user.deleted))
+}
+
+/// When a message of a page was sent, by its chat and number.
+fn date_of(messages: &[tl::enums::Message], book: &Book<'_>, chat: &Jid, number: i32) -> Option<i32> {
+    messages.iter().find_map(|message| {
+        let (peer, id, date) = match message {
+            tl::enums::Message::Message(message) => (&message.peer_id, message.id, message.date),
+            tl::enums::Message::Service(service) => (&service.peer_id, service.id, service.date),
+            tl::enums::Message::Empty(_) => return None,
+        };
+        (id == number && book.jid(peer).as_ref() == Some(chat)).then_some(date)
+    })
+}
+
 /// Brings the list of chats: what each is called, how much of it is unread, up to
 /// where each side read it, and its newest message.
 pub async fn dialogs<W: Wire>(ctx: &Ctx<W>) -> Result<(), InvocationError> {
@@ -68,11 +103,18 @@ pub async fn dialogs<W: Wire>(ctx: &Ctx<W>) -> Result<(), InvocationError> {
             let mut metas = Vec::new();
             let mut read: Vec<(Jid, i32)> = Vec::new();
             let mut last = None;
+            let joined = joined_only(&messages, &book);
+            let mut unwanted = Vec::new();
             {
                 let mut state = ctx.state();
                 for dialog in &dialogs {
                     let tl::enums::Dialog::Dialog(dialog) = dialog else { continue };
                     let Some(chat) = book.jid(&dialog.peer) else { continue };
+                    last = Some((chat.clone(), dialog.top_message));
+                    if joined.contains(&(chat.clone(), dialog.top_message)) || deleted(&dialog.peer, &book) {
+                        unwanted.push(chat);
+                        continue;
+                    }
                     state.read_inbox.insert(chat.clone(), dialog.read_inbox_max_id);
                     state.read_outbox.insert(chat.clone(), dialog.read_outbox_max_id);
                     state.counted.insert(chat.clone(), dialog.top_message);
@@ -89,16 +131,20 @@ pub async fn dialogs<W: Wire>(ctx: &Ctx<W>) -> Result<(), InvocationError> {
                     if dialog.read_outbox_max_id > 0 && !chat.is_channel() {
                         read.push((chat.clone(), dialog.read_outbox_max_id));
                     }
-                    last = Some((chat, dialog.top_message));
                 }
             }
             let listed = dialogs.len();
-            let (found, reactions) = ctx.messages(&messages, &book).await;
+            let (mut found, mut reactions) = ctx.messages(&messages, &book).await;
+            found.retain(|message| !unwanted.contains(&message.chat));
+            reactions.retain(|change| !unwanted.contains(&change.chat));
             // Where the next page starts: at the newest message of the last chat of this one.
             let next = last.and_then(|(chat, top)| {
-                let top = found.iter().find(|message| message.chat == chat && message.id == convert::id_of(top))?;
-                Some((i32::try_from(top.timestamp.as_secs()).ok()?, convert::number_of(&top.id)?, ctx.peer(&chat)?))
+                let date = date_of(&messages, &book, &chat, top)?;
+                Some((date, top, ctx.peer(&chat)?))
             });
+            if !unwanted.is_empty() {
+                ctx.tell(Event::Unwanted(unwanted)).await;
+            }
             if !metas.is_empty() {
                 ctx.tell(Event::Chats(metas)).await;
             }

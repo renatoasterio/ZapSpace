@@ -1524,3 +1524,56 @@ async fn the_channel_on_screen_is_looked_at_for_what_was_not_pushed() {
     // Told once: the next look asks from there on.
     assert_eq!(ctx.state().newest.get(&news()).copied(), Some(101));
 }
+
+/// A chat with nothing but the notice that somebody joined Telegram, and one with an
+/// account that was deleted, are named as not worth keeping, and nothing of them is told.
+#[tokio::test]
+async fn chats_of_joined_notices_and_deleted_accounts_are_unwanted() {
+    const BIA: i64 = 12;
+    const GONE: i64 = 13;
+    let folder = Folder::new().signed_in().await;
+    let wire = line();
+    wire.on(|request: &tl::functions::messages::GetDialogs| {
+        if request.folder_id != Some(0) {
+            return Ok(no_chats());
+        }
+        let joined = fixtures::service(30, fixtures::peer_user(BIA), tl::enums::MessageAction::ContactSignUp);
+        let gone = tl::types::User { deleted: true, ..fixtures::user(GONE, "") };
+        Ok(tl::types::messages::Dialogs {
+            dialogs: vec![
+                fixtures::dialog(fixtures::peer_user(ANA), 10).into(),
+                fixtures::dialog(fixtures::peer_user(BIA), 30).into(),
+                fixtures::dialog(fixtures::peer_user(GONE), 40).into(),
+            ],
+            messages: vec![
+                from_ana(10, "oi").into(),
+                joined.into(),
+                fixtures::message(40, fixtures::peer_user(GONE), "olá").into(),
+            ],
+            chats: vec![],
+            users: vec![
+                fixtures::me(ME).into(),
+                fixtures::user(ANA, "Ana").into(),
+                fixtures::user(BIA, "Bia").into(),
+                gone.into(),
+            ],
+        }
+        .into())
+    });
+    let (told, mut events) = mpsc::channel(64);
+    let ctx = Ctx::new(Arc::clone(&wire), Arc::new(folder.store()), told, ME);
+    sync::dialogs(&ctx).await.unwrap();
+    drop(ctx);
+    let (mut unwanted, mut listed, mut kept) = (Vec::new(), Vec::new(), Vec::new());
+    while let Some(event) = events.recv().await {
+        match event {
+            Event::Unwanted(chats) => unwanted.extend(chats),
+            Event::Chats(metas) => listed.extend(metas.into_iter().map(|meta| meta.jid)),
+            Event::Messages { messages, .. } => kept.extend(messages.into_iter().map(|message| message.chat)),
+            _ => {}
+        }
+    }
+    assert_eq!(unwanted, [Jid::tg_user(BIA), Jid::tg_user(GONE)]);
+    assert_eq!(listed, [Jid::tg_user(ANA)]);
+    assert_eq!(kept, [Jid::tg_user(ANA)]);
+}

@@ -393,7 +393,8 @@ fn notice(service: &tl::types::MessageService, book: &Book<'_>) -> Option<Parsed
         _ => None,
     };
     let text = match &service.action {
-        Action::Empty | Action::HistoryClear => return None,
+        // That somebody joined Telegram is not a line of any chat: it only fills the list.
+        Action::Empty | Action::HistoryClear | Action::ContactSignUp => return None,
         Action::ChatCreate(created) => format!("{who} criou o grupo «{}»", created.title),
         Action::ChannelCreate(created) if chat.is_channel() => format!("Canal «{}» criado", created.title),
         Action::ChannelCreate(created) => format!("{who} criou o grupo «{}»", created.title),
@@ -417,7 +418,6 @@ fn notice(service: &tl::types::MessageService, book: &Book<'_>) -> Option<Parsed
         Action::PhoneCall(_) => "Chamada de voz".to_owned(),
         Action::GroupCall(_) => "Chamada em grupo".to_owned(),
         Action::TopicCreate(topic) => format!("{who} criou o tópico «{}»", topic.title),
-        Action::ContactSignUp => format!("{who} entrou no Telegram"),
         Action::ScreenshotTaken => format!("{who} fez uma captura de tela"),
         Action::SetMessagesTtl(_) => format!("{who} mudou o tempo das mensagens temporárias"),
         // A notice this program has no words for: shown as one, without them.
@@ -918,6 +918,7 @@ mod tests {
         assert_eq!(line(call.into(), ANA).unwrap().text.as_deref(), Some("Chamada de vídeo"));
         // Nothing to show of a history that was cleared.
         assert!(line(tl::enums::MessageAction::HistoryClear, ANA).is_none());
+        assert!(line(tl::enums::MessageAction::ContactSignUp, ANA).is_none(), "that somebody joined is no line");
         assert!(parse(tl::types::MessageEmpty { id: 1, peer_id: None }.into(), &people(), &chats).is_none());
     }
 
