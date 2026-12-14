@@ -57,8 +57,8 @@ use whatsapp_rust::{
     StatusPrivacySetting, StatusSendOptions,
 };
 use zapspace_model::{
-    BlockReason, Change, ChatMeta, ContactInfo, Jid, LinkPreview, LinkState, Message, MessageChange, MessageId, Origin,
-    OutgoingMedia, PairingPrompt, ReadTarget, Timestamp,
+    BlockReason, Change, ChatMeta, ContactInfo, Folder, Jid, LinkPreview, LinkState, Message, MessageChange, MessageId,
+    Origin, OutgoingMedia, PairingPrompt, ReadTarget, Timestamp,
 };
 
 use crate::{
@@ -262,6 +262,9 @@ const KINDS: &[EventKind] = &[
     EventKind::IncomingCall,
     EventKind::MissedCall,
     EventKind::CallEndedElsewhere,
+    EventKind::LabelEditUpdate,
+    EventKind::LabelAssociationUpdate,
+    EventKind::OfflineSyncCompleted,
 ];
 
 /// Connects accounts to WhatsApp through `whatsapp-rust`.
@@ -323,6 +326,9 @@ struct Bridge {
     numbered: Mutex<std::collections::HashSet<Jid>>,
     /// The question of what the groups are called, while it is out.
     naming_groups: Mutex<NamingGroups>,
+    /// Whether the lists are about to be read again: changes to them come one by one,
+    /// by the hundred when the phone hands everything over, and are read together.
+    reading_lists: Arc<AtomicBool>,
 }
 
 #[derive(Default)]
@@ -592,6 +598,7 @@ impl Bridge {
             contacts: Mutex::default(),
             numbered: Mutex::default(),
             naming_groups: Mutex::default(),
+            reading_lists: Arc::default(),
         }
     }
 
@@ -760,6 +767,9 @@ impl Bridge {
                     self.presence(client, online).await;
                 }
             }
+            WaEvent::LabelEditUpdate(_) | WaEvent::LabelAssociationUpdate(_) | WaEvent::OfflineSyncCompleted(_) => {
+                self.read_lists_soon(client);
+            }
             WaEvent::PinUpdate(update) => {
                 self.emit(Event::Chats(vec![convert::pin_meta(update)])).await;
             }
@@ -810,6 +820,23 @@ impl Bridge {
         self.emit(Event::Profile(profile)).await;
         self.online.send_replace(true);
         self.state(LinkState::Online).await;
+        self.read_lists_soon(client);
+    }
+
+    /// Reads the account's lists a moment from now and hands them over, once for all the
+    /// changes that come before then.
+    fn read_lists_soon(&self, client: &Arc<Client>) {
+        if self.reading_lists.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let (client, events, reading) = (client.clone(), self.events.clone(), self.reading_lists.clone());
+        tokio::spawn(async move {
+            sleep(LISTS_SETTLE).await;
+            reading.store(false, Ordering::Relaxed);
+            if let Some(folders) = read_lists(&client).await {
+                let _ = events.send(Event::Folders(folders)).await;
+            }
+        });
     }
 
     /// Messages that come around the durability hook (the library recovers a
@@ -1277,6 +1304,39 @@ async fn session(context: AccountContext, mut commands: mpsc::Receiver<Command>,
                             }
                         });
                     }
+                }
+                Some(Command::SaveFolder { id, name, chat, reply }) => {
+                    let (client, events) = (client.clone(), events.clone());
+                    tokio::spawn(async move {
+                        let taken = save_list(&client, id, &name, chat.as_ref()).await;
+                        answer_lists(&client, &events, reply, taken).await;
+                    });
+                }
+                Some(Command::DeleteFolder { id, reply }) => {
+                    let (client, events) = (client.clone(), events.clone());
+                    tokio::spawn(async move {
+                        let labels = client.labels();
+                        let taken = patiently("a list could not be deleted", labels.delete_label(&id)).await;
+                        answer_lists(&client, &events, reply, taken).await;
+                    });
+                }
+                Some(Command::FolderChat { id, chat, inside, reply }) => {
+                    let (client, events) = (client.clone(), events.clone());
+                    tokio::spawn(async move {
+                        let taken = match convert::wa_jid(&chat) {
+                            Some(jid) if inside => {
+                                patiently("a chat could not be put in a list", client.labels().add_chat_label(&id, &jid))
+                                    .await
+                            }
+                            Some(jid) => {
+                                let labels = client.labels();
+                                patiently("a chat could not be taken out of a list", labels.remove_chat_label(&id, &jid))
+                                    .await
+                            }
+                            None => false,
+                        };
+                        answer_lists(&client, &events, reply, taken).await;
+                    });
                 }
                 Some(Command::SetChat { meta, reply }) => {
                     let (client, events) = (client.clone(), events.clone());
@@ -2412,6 +2472,90 @@ async fn find_number(client: &Client, phone: &str) -> Result<Option<Jid>, ()> {
         let number = result.pn_jid.unwrap_or(result.jid);
         Jid::new(format!("{}@s.whatsapp.net", number.user))
     }))
+}
+
+/// How long the changes to the lists are let come before they are read.
+const LISTS_SETTLE: Duration = Duration::from_millis(1500);
+
+/// The lists the account made, in the order the phone shows them. `None` when they
+/// could not be read.
+async fn read_lists(client: &Client) -> Option<Vec<Folder>> {
+    let view = match client.labels().view().await {
+        Ok(view) => view,
+        Err(error) => {
+            debug!(%error, "the lists could not be read");
+            return None;
+        }
+    };
+    let mut labels: Vec<_> =
+        view.labels.iter().filter(|label| label.is_custom() && label.is_active != Some(false)).collect();
+    labels.sort_by_key(|label| (label.order_index.unwrap_or(i32::MAX), label.id.parse::<u64>().unwrap_or(u64::MAX)));
+    let folders = labels
+        .into_iter()
+        .map(|label| {
+            let mut folder = Folder::new(label.id.clone(), label.name.clone());
+            folder.chats = view
+                .memberships
+                .iter()
+                .filter(|member| member.label_id == label.id)
+                .map(|member| convert::jid(&member.chat_jid))
+                .collect();
+            folder
+        })
+        .collect();
+    Some(folders)
+}
+
+/// Makes a list with a first chat in it, or renames one.
+async fn save_list(client: &Client, id: Option<String>, name: &str, chat: Option<&Jid>) -> bool {
+    let labels = client.labels();
+    let Ok(view) = labels.view().await else {
+        return false;
+    };
+    let (id, color) = match id {
+        Some(id) => {
+            let color = view.labels.iter().find(|label| label.id == id).and_then(|label| label.color);
+            (id, color.unwrap_or(0))
+        }
+        // The phone numbers its labels; the next number is free.
+        None => {
+            let last = view.labels.iter().filter_map(|label| label.id.parse::<u64>().ok()).max().unwrap_or(0);
+            (format!("{}", last + 1), (view.labels.len() % LIST_COLORS) as i32)
+        }
+    };
+    if !patiently("a list could not be saved", labels.create_label(&id, name, color)).await {
+        return false;
+    }
+    match chat.and_then(convert::wa_jid) {
+        Some(jid) => patiently("a chat could not be put in a new list", labels.add_chat_label(&id, &jid)).await,
+        None => true,
+    }
+}
+
+/// How many colors WhatsApp gives its lists.
+const LIST_COLORS: usize = 20;
+
+/// One attempt at changing the lists, with the same patience as a number looked up.
+async fn patiently<E: std::fmt::Display>(what: &str, work: impl std::future::Future<Output = Result<(), E>>) -> bool {
+    match timeout(NUMBER_WAIT, work).await {
+        Ok(Ok(())) => true,
+        Ok(Err(error)) => {
+            debug!(%error, "{what}");
+            false
+        }
+        Err(_) => {
+            debug!("{what}: it took too long");
+            false
+        }
+    }
+}
+
+/// Answers a change to the lists, and hands over all of them when it was taken.
+async fn answer_lists(client: &Client, events: &mpsc::Sender<Event>, reply: oneshot::Sender<bool>, taken: bool) {
+    if taken && let Some(folders) = read_lists(client).await {
+        let _ = events.send(Event::Folders(folders)).await;
+    }
+    let _ = reply.send(taken);
 }
 
 /// Pins or mutes a chat on every device of the account. One attempt, with the same

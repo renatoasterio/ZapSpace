@@ -18,9 +18,9 @@ use tokio::time::{sleep, timeout};
 use zapspace_core::{AccountHandle, StaticKeys, Workspace, WorkspaceConfig};
 use zapspace_media::image::{DynamicImage, Rgb as Pixel, RgbImage};
 use zapspace_model::{
-    AccountId, Button, ButtonAction, Change, ChatFlags, ChatMeta, DeliveryStatus, Extra, Jid, Keyboard, LinkState,
-    LoginAsk, LoginInput, LoginStep, MediaInfo, MediaPart, Message, MessageChange, MessageId, MessageKind,
-    PairingPrompt, Reaction, Rgb, Secret, Span, SpanStyle, Timestamp,
+    AccountId, Button, ButtonAction, Change, ChatFlags, ChatMeta, DeliveryStatus, Extra, Folder, FolderRules, Jid,
+    Keyboard, LinkState, LoginAsk, LoginInput, LoginStep, MediaInfo, MediaPart, Message, MessageChange, MessageId,
+    MessageKind, PairingPrompt, Reaction, Rgb, Secret, Span, SpanStyle, Timestamp,
 };
 use zapspace_wa::mock::{MockBackend, MockLogin, MockServer, fake_history, fake_incoming, spawn_chatter};
 use zapspace_wa::{BotCommand, ButtonAnswer, Sponsored};
@@ -832,6 +832,10 @@ async fn open_demo(
             metas.push(meta);
         }
         server.update_chats(metas);
+        // A list made on the phone: the group and the two people it is about.
+        let mut list = Folder::new("1", "Clientes");
+        list.chats = vec![Jid::new(account.group.1), person_jid(account.people[1].1), person_jid(account.people[2].1)];
+        server.set_folders(vec![list]);
     }
     sleep(Duration::from_millis(200)).await;
 
@@ -1262,6 +1266,12 @@ async fn pretend_telegram(
         meta(&trails, "Trilhas do Brasil", ChatFlags::READ_ONLY.with(ChatFlags::NOT_JOINED)),
         meta(&orders, "Pedidos da Padaria", ChatFlags::BOT),
     ]);
+    // Folders made on the phone: one by hand, one that takes every channel.
+    let mut work = Folder::new("2", "Trabalho");
+    work.chats = vec![friend.clone(), group.clone(), orders.clone()];
+    let mut reading = Folder::new("3", "Leituras");
+    reading.rules = FolderRules::CHANNELS;
+    server.set_folders(vec![work, reading]);
     server.tell_contacts(
         TG_PEOPLE
             .iter()

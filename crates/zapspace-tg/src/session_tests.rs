@@ -1751,3 +1751,100 @@ async fn what_is_written_and_read_in_a_topic_stays_in_it() {
     let count = |name: &str| asked.iter().filter(|asked| **asked == name).count();
     assert_eq!((count("ReadDiscussion"), count("SetTyping"), count("LeaveChannel")), (1, 1, 0));
 }
+
+/// A folder of the account as the service gives it: people among the contacts, and Ana by name.
+fn work_folder() -> tl::types::DialogFilter {
+    tl::types::DialogFilter {
+        contacts: true,
+        non_contacts: false,
+        groups: false,
+        broadcasts: false,
+        bots: false,
+        exclude_muted: false,
+        exclude_read: false,
+        exclude_archived: false,
+        title_noanimate: false,
+        id: 2,
+        title: tl::types::TextWithEntities { text: "Trabalho".to_owned(), entities: Vec::new() }.into(),
+        emoticon: None,
+        color: None,
+        pinned_peers: Vec::new(),
+        include_peers: vec![tl::types::InputPeerUser { user_id: ANA, access_hash: 1 }.into()],
+        exclude_peers: Vec::new(),
+    }
+}
+
+fn user_ids(peers: &[tl::enums::InputPeer]) -> Vec<i64> {
+    peers
+        .iter()
+        .filter_map(|peer| match peer {
+            tl::enums::InputPeer::User(user) => Some(user.user_id),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn the_folders_of_the_account_are_read_and_changed_on_the_service() {
+    let wire = line();
+    wire.on(|_: &tl::functions::messages::GetDialogFilters| {
+        Ok(tl::types::messages::DialogFilters {
+            tags_enabled: false,
+            filters: vec![tl::enums::DialogFilter::Default, work_folder().into()],
+        }
+        .into())
+    });
+    let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let keep = sent.clone();
+    wire.on(move |request: &tl::functions::messages::UpdateDialogFilter| {
+        keep.lock().unwrap().push(request.clone());
+        Ok(true)
+    });
+    let mut run = start(Folder::new().signed_in().await, wire);
+    let mut person = None;
+    let folders = run
+        .until(|event| match event {
+            Event::Chats(metas) => {
+                person = person.or(metas.into_iter().find(|meta| meta.jid == Jid::tg_user(ANA)).and_then(|m| m.flags));
+                None
+            }
+            Event::Folders(folders) => Some(folders),
+            _ => None,
+        })
+        .await;
+    // Ana is no contact of the account: what the rule of the folder looks at.
+    assert_eq!(person, Some(ChatFlags::NONE));
+    let mut work = zapspace_model::Folder::new("2", "Trabalho");
+    work.chats.push(Jid::tg_user(ANA));
+    work.rules = zapspace_model::FolderRules::CONTACTS;
+    assert_eq!(folders, [work]);
+    let run = run.online().await;
+
+    // Out of a folder that takes contacts whole, Ana is kept out by name.
+    let (reply, answer) = oneshot::channel();
+    run.tell(Command::FolderChat { id: "2".into(), chat: Jid::tg_user(ANA), inside: false, reply }).await;
+    assert!(heard(answer).await);
+    // A new folder takes the first number free, with its first chat in it.
+    let (reply, answer) = oneshot::channel();
+    let chat = Some(Jid::tg_user(ANA));
+    run.tell(Command::SaveFolder { id: None, name: "Estudos".into(), chat, reply }).await;
+    assert!(heard(answer).await);
+    let (reply, answer) = oneshot::channel();
+    run.tell(Command::DeleteFolder { id: "2".into(), reply }).await;
+    assert!(heard(answer).await);
+    // One that is not there is not changed.
+    let (reply, answer) = oneshot::channel();
+    run.tell(Command::SaveFolder { id: Some("9".into()), name: "Nada".into(), chat: None, reply }).await;
+    assert!(!heard(answer).await);
+
+    let sent = sent.lock().unwrap().clone();
+    let filter = |index: usize| match &sent[index].filter {
+        Some(tl::enums::DialogFilter::Filter(filter)) => filter.clone(),
+        other => panic!("not a folder: {other:?}"),
+    };
+    let (out, new) = (filter(0), filter(1));
+    assert_eq!((out.id, user_ids(&out.include_peers), user_ids(&out.exclude_peers)), (2, vec![], vec![ANA]));
+    let tl::enums::TextWithEntities::Entities(title) = &new.title;
+    assert_eq!((new.id, title.text.as_str(), user_ids(&new.include_peers)), (3, "Estudos", vec![ANA]));
+    assert_eq!((sent[2].id, sent[2].filter.is_none(), sent.len()), (2, true, 3));
+}

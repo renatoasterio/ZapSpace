@@ -58,7 +58,12 @@ pub async fn turn_down(command: Command, events: &mpsc::Sender<Event>) {
         Command::FindNumber { reply, .. } => {
             let _ = reply.send(Err(()));
         }
-        Command::DeleteChat { reply, .. } | Command::SetChat { reply, .. } | Command::ChangeSetting { reply, .. } => {
+        Command::DeleteChat { reply, .. }
+        | Command::SetChat { reply, .. }
+        | Command::ChangeSetting { reply, .. }
+        | Command::SaveFolder { reply, .. }
+        | Command::DeleteFolder { reply, .. }
+        | Command::FolderChat { reply, .. } => {
             let _ = reply.send(false);
         }
         Command::EndGroup { reply, .. } => {

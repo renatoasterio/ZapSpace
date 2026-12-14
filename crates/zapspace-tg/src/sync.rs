@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use grammers_client::{InvocationError, tl};
-use zapspace_model::{ChatMeta, Jid, Message, MessageId, Origin};
+use zapspace_model::{ChatFlags, ChatMeta, Jid, Message, MessageId, Origin};
 use zapspace_wa::{Committed, Event};
 
 use crate::convert;
@@ -138,7 +138,13 @@ pub async fn dialogs<W: Wire>(ctx: &Ctx<W>) -> Result<(), InvocationError> {
                     } else {
                         u32::try_from(dialog.unread_count).unwrap_or(0).max(u32::from(dialog.unread_mark))
                     };
+                    // A person is told as a contact or not, which folders sort by.
+                    let person = match &dialog.peer {
+                        tl::enums::Peer::User(user) => book.user(user.user_id).filter(|user| !user.bot),
+                        _ => None,
+                    };
                     metas.push(ChatMeta {
+                        flags: person.map(|user| ChatFlags::NONE.set(ChatFlags::CONTACT, user.contact)),
                         pinned: Some(dialog.pinned),
                         archived: Some(dialog.folder_id == Some(1)),
                         muted_until: Some(muted_until(&dialog.notify_settings)),
@@ -187,6 +193,7 @@ pub async fn dialogs<W: Wire>(ctx: &Ctx<W>) -> Result<(), InvocationError> {
             }
         }
     }
+    let _ = crate::folders::read(ctx).await;
     let _ = ctx.store.set_meta("chats_listed", b"1");
     let _ = ctx.store.set_meta("topics_apart", b"1");
     ctx.tell(Event::HistoryProgress(100)).await;

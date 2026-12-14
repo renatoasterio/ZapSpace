@@ -9,12 +9,13 @@ use std::time::{Duration, SystemTime};
 use tokio::sync::broadcast;
 use tokio::time::{sleep, timeout};
 use zapspace_core::{
-    AccountHandle, Backends, BackoffConfig, CoreError, Event, Focus, StaticKeys, Timing, Workspace, WorkspaceConfig,
+    AccountHandle, Backends, BackoffConfig, CoreError, Event, Focus, FolderChange, StaticKeys, Timing, Workspace,
+    WorkspaceConfig,
 };
 use zapspace_model::{
-    AccountId, Change, Channel, ChatFlags, ChatMeta, ContactInfo, DeliveryStatus, FetchError, Jid, LinkState, LoginAsk,
-    LoginInput, LoginProblem, LoginStep, MediaInfo, MediaPart, Message, MessageChange, MessageId, MessageKind,
-    OutgoingMedia, PairingPrompt, Rgb, Secret, SecretKey, Timestamp, Unread,
+    AccountId, Change, Channel, ChatFlags, ChatMeta, ContactInfo, DeliveryStatus, FetchError, Folder, Jid, LinkState,
+    LoginAsk, LoginInput, LoginProblem, LoginStep, MediaInfo, MediaPart, Message, MessageChange, MessageId,
+    MessageKind, OutgoingMedia, PairingPrompt, Rgb, Secret, SecretKey, Timestamp, Unread,
 };
 use zapspace_wa::mock::{MockBackend, MockLogin, MockServer, fake_history, fake_incoming};
 
@@ -1494,6 +1495,37 @@ async fn a_chat_is_pinned_and_muted_when_the_server_takes_it() {
     assert!(kept().muted_until.is_none());
     account.pin_chat(&chat, false);
     eventually("let go", || !kept().pinned).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn folders_come_from_the_service_and_are_changed_there() {
+    let mut h = harness().await;
+    let (account, server) = add_online(&mut h, "Empresa").await;
+    let (alice, bob) = (Jid::new(ALICE), Jid::new(BOB));
+    // Made on the phone.
+    let mut work = Folder::new("2", "Trabalho");
+    work.chats.push(alice.clone());
+    server.set_folders(vec![work]);
+    wait_for(&mut h.events, |event| matches!(event, Event::FoldersChanged { .. }).then_some(())).await;
+    let names = || account.folders().into_iter().map(|folder| folder.name).collect::<Vec<_>>();
+    assert_eq!(names(), ["Trabalho"]);
+
+    // Made here, with a first chat; then the other chat goes in and the first comes out.
+    account.change_folder(FolderChange::Save { id: None, name: "Estudos".into(), chat: Some(bob.clone()) });
+    eventually("a second folder", || names() == ["Trabalho", "Estudos"]).await;
+    account.change_folder(FolderChange::Chat { id: "2".into(), chat: bob.clone(), inside: true });
+    account.change_folder(FolderChange::Chat { id: "2".into(), chat: alice.clone(), inside: false });
+    eventually("one chat for another", || account.folders()[0].chats == [bob.clone()]).await;
+    account.change_folder(FolderChange::Save { id: Some("3".into()), name: "Cursos".into(), chat: None });
+    account.change_folder(FolderChange::Delete { id: "2".into() });
+    eventually("renamed, and the other gone", || names() == ["Cursos"]).await;
+    assert_eq!(server.folders().len(), 1);
+
+    // What the service does not take changes nothing.
+    server.fail_sends(true);
+    account.change_folder(FolderChange::Delete { id: "3".into() });
+    wait_for(&mut h.events, |event| matches!(event, Event::FolderRefused { .. }).then_some(())).await;
+    assert_eq!(names(), ["Cursos"]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -244,6 +244,10 @@ impl<W: Wire> Telling<'_, W> {
                     self.meta(ChatMeta { archived: Some(moved.folder_id == 1), ..ChatMeta::new(chat) }).await;
                 }
             }
+            // Read again whole: a change says little, and the peers of a folder come with it.
+            Update::DialogFilter(_) | Update::DialogFilterOrder(_) | Update::DialogFilters => {
+                let _ = crate::folders::read(self.ctx).await;
+            }
             Update::PhoneCall(update) => call::heard(self.ctx, &update.phone_call),
             Update::PhoneCallSignalingData(update) => call::signal(self.ctx, update.phone_call_id, update.data.clone()),
             _ => {}

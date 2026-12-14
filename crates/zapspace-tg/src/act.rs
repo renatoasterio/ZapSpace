@@ -10,6 +10,7 @@ use zapspace_model::{Change, ChatFlags, ChatMeta, FetchError, Jid, MediaPart, Me
 use zapspace_wa::{BotCommand, ButtonAnswer, Command, Event, GroupEnd, GroupMember, Sponsored};
 
 use crate::convert;
+use crate::folders;
 use crate::login::turn_down;
 use crate::media::{FileRef, Note, picture};
 use crate::peers::{GENERAL, dialog_id, input_channel, input_user};
@@ -58,6 +59,15 @@ pub async fn handle<W: Wire>(ctx: Arc<Ctx<W>>, command: Command) {
         }
         Command::FetchAvatar { jid, reply } => {
             let _ = reply.send(avatar(ctx, &jid).await);
+        }
+        Command::SaveFolder { id, name, chat, reply } => {
+            let _ = reply.send(folders::save(ctx, id.as_deref(), &name, chat.as_ref()).await);
+        }
+        Command::DeleteFolder { id, reply } => {
+            let _ = reply.send(folders::delete(ctx, &id).await);
+        }
+        Command::FolderChat { id, chat, inside, reply } => {
+            let _ = reply.send(folders::chat(ctx, &id, &chat, inside).await);
         }
         Command::SetChat { meta, reply } => {
             let done = set_chat(ctx, &meta).await;

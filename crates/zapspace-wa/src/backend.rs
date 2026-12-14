@@ -4,9 +4,9 @@ use std::path::PathBuf;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use zapspace_model::{
-    AccountDirs, AccountId, ChatMeta, ContactInfo, DeliveryStatus, FetchError, Jid, LinkPreview, LinkState, LoginInput,
-    MediaPart, Message, MessageChange, MessageId, Origin, OutgoingMedia, Quote, ReadTarget, Secret, SecretKey, Span,
-    Timestamp,
+    AccountDirs, AccountId, ChatMeta, ContactInfo, DeliveryStatus, FetchError, Folder, Jid, LinkPreview, LinkState,
+    LoginInput, MediaPart, Message, MessageChange, MessageId, Origin, OutgoingMedia, Quote, ReadTarget, Secret,
+    SecretKey, Span, Timestamp,
 };
 
 /// Everything a backend needs to start a connection for one account.
@@ -353,6 +353,27 @@ pub enum Command {
     /// same `meta` and `reply` hears `true`; otherwise nothing changes and it hears `false`.
     SetChat {
         meta: ChatMeta,
+        reply: oneshot::Sender<bool>,
+    },
+    /// Make a folder called `name` with `chat` in it (`id` is `None`), or rename the folder
+    /// `id`. A service may refuse a folder with nothing in it. When the service takes it,
+    /// [`Event::Folders`] brings all the folders again and `reply` hears `true`.
+    SaveFolder {
+        id: Option<String>,
+        name: String,
+        chat: Option<Jid>,
+        reply: oneshot::Sender<bool>,
+    },
+    /// Delete a folder. Its chats stay where they are. Answered like [`Command::SaveFolder`].
+    DeleteFolder {
+        id: String,
+        reply: oneshot::Sender<bool>,
+    },
+    /// Put a chat in a folder, or take it out. Answered like [`Command::SaveFolder`].
+    FolderChat {
+        id: String,
+        chat: Jid,
+        inside: bool,
         reply: oneshot::Sender<bool>,
     },
     /// Refuse a call that is ringing, by its id. One that is not ringing any more is
@@ -718,6 +739,9 @@ pub enum Event {
     Messages { origin: Origin, messages: Vec<Message>, committed: Option<Committed> },
     /// Chat names, pins, mutes and unread counts.
     Chats(Vec<ChatMeta>),
+    /// Every folder of the account, in the order the service keeps them: what was kept
+    /// before is replaced.
+    Folders(Vec<Folder>),
     /// Somebody is calling, or a call of this device got somewhere: it rings there, the
     /// two sides are connected, it is over. The sound goes by [`CallAudio`], not by here.
     Call(CallNotice),

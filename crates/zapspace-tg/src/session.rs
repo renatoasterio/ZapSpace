@@ -86,6 +86,8 @@ pub struct State {
     pub cancelled: HashSet<MessageId>,
     /// The channel or group on screen, looked at more often than the service tells.
     pub watching: Option<Jid>,
+    /// The account's folders as they last came, which a change is made on.
+    pub folders: Vec<tl::types::DialogFilter>,
 }
 
 impl State {

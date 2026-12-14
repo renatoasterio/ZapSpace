@@ -41,7 +41,7 @@ ZapSpace is a desktop WhatsApp client (macOS, Windows and Linux) made for people
 | | |
 | --- | --- |
 | **Accounts** | Several accounts connected at once, linked by QR code or pairing code; a name, a color and a **message sound** per account; pause, reconnect, remove |
-| **Chats** | Unified list that **shrinks to faces only** (privacy while sharing your screen), All / Unread / Groups filters, unlimited pins, mute, a draft per chat, start a chat from a phone number; a **right-click menu** on the list (mark as read, pin, mute, info, delete) and, on a group, **leave and delete the group** |
+| **Chats** | Unified list that **shrinks to faces only** (privacy while sharing your screen), All / Unread / Groups filters, **Telegram folders and WhatsApp lists** (kept in sync with the phone), unlimited pins, mute, a draft per chat, start a chat from a phone number; a **right-click menu** on the list (mark as read, pin, mute, info, delete) and, on a group, **leave and delete the group** |
 | **Search** | Search the chat list, and **search inside a chat (⌘F)** through its whole history, ignoring accents and case |
 | **Messages** | Text, **reply quoting a message** (double-click or drag it to the right), emoji reactions (full searchable list), edit, forward or **delete for everyone, several at once**, **@** mentions in groups (in an attachment's caption too), **send a contact card**, see **who read** a message you sent, clickable links |
 | **Media** | Photos, videos, audio and documents, with drag-and-drop and paste; a viewer that **steps through a chat's media with the arrow keys**; a **photo editor** (crop, rotate, draw, arrows, text, blur); a media gallery per chat |

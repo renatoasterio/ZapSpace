@@ -96,6 +96,7 @@ Duas exceções, tratadas à parte: mensagens que a biblioteca recupera depois, 
 
 ### Outros contratos
 
+- **Pastas.** `Event::Folders` traz todas as pastas da conta, em ordem, e substitui as guardadas. Uma `Folder` tem as conversas postas à mão (`chats`), as deixadas de fora (`left_out`) e as regras (`FolderRules`: contatos, não contatos, grupos, canais, programas, e sem as silenciadas, lidas ou arquivadas); `Folder::holds` decide se uma conversa está nela, e a janela filtra a lista com isso, sem ir ao disco. `SaveFolder`, `DeleteFolder` e `FolderChat` mudam a pasta no serviço; o que ele aceita volta como `Event::Folders`. No Telegram são as pastas (`messages.getDialogFilters` e `updateDialogFilter`; a pasta como veio fica no estado da conexão, para que os pares que ninguém mexeu voltem como estavam), e uma conversa com uma pessoa diz se ela é contato (`ChatFlags::CONTACT`), que é o que as regras olham. No WhatsApp são as listas (etiquetas do app state, `client.labels()`), só as criadas pela pessoa; as mudanças chegam uma a uma e são lidas juntas um instante depois.
 - `ReadTarget { id, sender }`: um recibo de leitura em grupo precisa do autor de cada mensagem, não só do id.
 - Estados terminais (`LoggedOut`, `NotLinked`, `Blocked`) **nunca** disparam nova tentativa automática: insistir num número restringido só piora a situação. Uma queda comum é diferente: o backend reconecta sozinho, e se a tarefa dele terminar sem estado terminal o motor trata como falha e reinicia com espera crescente.
 - Se o celular revoga o aparelho (ou o usuário desvincula), o arquivo de chaves do aparelho é reiniciado, com chaves novas, para que a conta possa ser vinculada de novo do zero.
@@ -186,7 +187,7 @@ Regras que o motor decide sozinho, para que toda interface se comporte igual:
 ~/Library/Application Support/ZapSpace/
   accounts.json            lista de contas (nome, cor)
   accounts/<id>/
-    archive.db             nossas mensagens, contatos e fotos de perfil: SQLCipher, FTS5 sem diferenciar acento e caixa
+    archive.db             nossas mensagens, contatos, fotos de perfil e as pastas da conta: SQLCipher, FTS5 sem diferenciar acento e caixa
     device.db              identidade e sessões do protocolo (whatsapp-rust): SQLCipher
 ```
 

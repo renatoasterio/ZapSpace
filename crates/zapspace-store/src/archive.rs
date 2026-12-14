@@ -6,9 +6,9 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, Row, TransactionBehavior, named_params, params};
 use zapspace_model::{
-    Change, Chat, ChatFilter, ChatFlags, ChatMeta, ContactInfo, Cursor, DeliveryStatus, Extra, Jid, MediaInfo, Message,
-    MessageChange, MessageId, MessageKind, MessagePage, Origin, OutgoingMedia, Quote, Reaction, ReadTarget, SearchHit,
-    SecretKey, StoredMessage, Timestamp, Unread,
+    Change, Chat, ChatFilter, ChatFlags, ChatMeta, ContactInfo, Cursor, DeliveryStatus, Extra, Folder, FolderRules,
+    Jid, MediaInfo, Message, MessageChange, MessageId, MessageKind, MessagePage, Origin, OutgoingMedia, Quote,
+    Reaction, ReadTarget, SearchHit, SecretKey, StoredMessage, Timestamp, Unread,
 };
 use zeroize::Zeroizing;
 
@@ -1298,6 +1298,55 @@ impl Archive {
         Ok(news)
     }
 
+    /// Keeps `folders` as every folder of the account, in this order, in place of the
+    /// ones kept before.
+    pub fn set_folders(&self, folders: &[Folder]) -> Result<(), StoreError> {
+        let mut conn = self.write();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch("DELETE FROM folder_chat; DELETE FROM folder;")?;
+        {
+            let mut folder_row =
+                tx.prepare_cached("INSERT OR REPLACE INTO folder (id, name, position, rules) VALUES (?1, ?2, ?3, ?4)")?;
+            let mut chat_row = tx.prepare_cached(
+                "INSERT OR IGNORE INTO folder_chat (folder, chat, inside, position) VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for (position, folder) in folders.iter().enumerate() {
+                folder_row.execute(params![folder.id, folder.name, position as i64, folder.rules.0])?;
+                let held = folder.chats.iter().map(|chat| (chat, true));
+                let out = folder.left_out.iter().map(|chat| (chat, false));
+                for (position, (chat, inside)) in held.chain(out).enumerate() {
+                    chat_row.execute(params![folder.id, chat.as_str(), inside, position as i64])?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Every folder of the account, in the order the service keeps them.
+    pub fn folders(&self) -> Result<Vec<Folder>, StoreError> {
+        let conn = self.read();
+        let mut folders: Vec<Folder> = conn
+            .prepare_cached("SELECT id, name, rules FROM folder ORDER BY position")?
+            .query_map([], |row| {
+                let mut folder = Folder::new(row.get::<_, String>(0)?, row.get::<_, String>(1)?);
+                folder.rules = FolderRules(row.get(2)?);
+                Ok(folder)
+            })?
+            .collect::<Result<_, _>>()?;
+        let mut stmt = conn.prepare_cached("SELECT folder, chat, inside FROM folder_chat ORDER BY folder, position")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, Jid::from(row.get::<_, String>(1)?), row.get::<_, bool>(2)?))
+        })?;
+        for row in rows {
+            let (id, chat, inside) = row?;
+            if let Some(folder) = folders.iter_mut().find(|folder| folder.id == id) {
+                if inside { folder.chats.push(chat) } else { folder.left_out.push(chat) }
+            }
+        }
+        Ok(folders)
+    }
+
     /// Every address that hides a phone number that is known, with the address of that
     /// number: where a chat of the first is kept.
     pub fn homes(&self) -> Result<Vec<(Jid, Jid)>, StoreError> {
@@ -2027,6 +2076,22 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let archive = Archive::open(&dir.path().join("archive.db"), &key()).unwrap();
         (dir, archive)
+    }
+
+    #[test]
+    fn folders_are_kept_whole_and_in_order_until_others_come() {
+        let (_dir, archive) = open_temp();
+        assert!(archive.folders().unwrap().is_empty());
+        let mut work = Folder::new("7", "Trabalho");
+        work.chats = vec![Jid::new(BOB), Jid::new(ALICE)];
+        work.left_out = vec![Jid::new(GROUP)];
+        work.rules = FolderRules::GROUPS.with(FolderRules::NO_MUTED);
+        let study = Folder::new("2", "Estudos");
+        archive.set_folders(&[work.clone(), study.clone()]).unwrap();
+        assert_eq!(archive.folders().unwrap(), vec![work.clone(), study]);
+
+        archive.set_folders(std::slice::from_ref(&work)).unwrap();
+        assert_eq!(archive.folders().unwrap(), vec![work]);
     }
 
     #[test]

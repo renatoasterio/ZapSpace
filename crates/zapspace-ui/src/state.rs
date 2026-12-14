@@ -15,13 +15,13 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use zapspace_core::{AccountHandle, Event, Focus, Problem, StatusReach, Workspace};
+use zapspace_core::{AccountHandle, Event, Focus, FolderChange, Problem, StatusReach, Workspace};
 use zapspace_editor::Fonts;
 use zapspace_media::Cancel;
 use zapspace_model::{
     AccountId, AccountProfile, Button, ButtonAction, Capabilities, Channel, Chat, ChatFilter, ChatFlags, Cursor,
-    DeliveryStatus, Jid, LinkPreview, LinkState, MediaPart, Message, MessageId, Quote, Rgb, StoredMessage, Timestamp,
-    Unread,
+    DeliveryStatus, Folder, Jid, LinkPreview, LinkState, MediaPart, Message, MessageId, Quote, Rgb, StoredMessage,
+    Timestamp, Unread,
 };
 use zapspace_wa::{AccountSettings, SettingChange};
 
@@ -202,6 +202,8 @@ pub struct AccountTab {
     /// What the account is set to on WhatsApp, as the server last told it.
     pub settings: Option<AccountSettings>,
     pub settings_state: SettingsState,
+    /// The folders the account sorts its chats into, as the service last told them.
+    pub folders: Vec<Folder>,
 }
 
 /// How much is known of what an account is set to on WhatsApp.
@@ -263,6 +265,7 @@ impl AccountTab {
     }
 
     fn new(handle: AccountHandle) -> Self {
+        let folders = handle.folders();
         Self {
             profile: handle.profile(),
             link: handle.link_state(),
@@ -282,6 +285,7 @@ impl AccountTab {
             pointing: HashMap::new(),
             settings: None,
             settings_state: SettingsState::Unasked,
+            folders,
         }
     }
 
@@ -589,6 +593,8 @@ pub struct Model {
     all_selected: Option<(AccountId, Jid)>,
     /// The group whose topics the list shows in the place of the chats, while it does.
     pub forum: Option<(AccountId, Jid)>,
+    /// The folder the list is narrowed to, in the place of [`Model::show`]: the account's, by its id.
+    pub folder: Option<(AccountId, String)>,
     /// The conversation on screen: the chat the scope has open.
     pub thread: Option<Thread>,
     thread_stale: bool,
@@ -717,6 +723,7 @@ impl Model {
             list_stale: true,
             all_selected: None,
             forum: None,
+            folder: None,
             thread: None,
             thread_stale: false,
             change: Change::Nothing,
@@ -1224,6 +1231,20 @@ impl Model {
                 };
                 self.notice = Some(format!("{what}{rest}"));
             }
+            Event::FoldersChanged { account } => {
+                if let Some(tab) = self.tab_mut(account) {
+                    tab.folders = tab.handle.folders();
+                }
+                // A folder deleted on the phone is not shown any more.
+                if self.folder_shown().is_none() {
+                    self.folder = None;
+                }
+                self.list_stale = true;
+            }
+            Event::FolderRefused { account } => {
+                let name = self.tab_mut(account).map(|tab| tab.profile.label.clone()).unwrap_or_default();
+                self.notice = Some(format!("Não foi possível mudar a pasta. \"{name}\" precisa estar conectada."));
+            }
             Event::ChatRefused { .. } => {
                 self.notice = Some("Não foi possível mudar a conversa. A conta precisa estar conectada.".to_owned());
             }
@@ -1395,6 +1416,9 @@ impl Model {
         if self.all_selected.as_ref().is_some_and(|(account, _)| *account == removed) {
             self.all_selected = None;
         }
+        if self.folder.as_ref().is_some_and(|(account, _)| *account == removed) {
+            self.folder = None;
+        }
         if self.forum.as_ref().is_some_and(|(account, _)| *account == removed) {
             self.forum = None;
         }
@@ -1511,8 +1535,14 @@ impl Model {
         };
         self.list.clear();
         let forum = self.forum_shown();
+        let folder =
+            if forum.is_some() { None } else { self.folder_shown().map(|(tab, folder)| (tab, folder.clone())) };
+        let now = Timestamp::now();
         for index in tabs {
             if forum.as_ref().is_some_and(|(tab, _)| *tab != index) {
+                continue;
+            }
+            if folder.as_ref().is_some_and(|(tab, _)| *tab != index) {
                 continue;
             }
             for (position, row) in self.tabs[index].chats.iter().enumerate() {
@@ -1526,6 +1556,7 @@ impl Model {
                 });
                 let shown = match self.show {
                     _ if forum.is_some() => true,
+                    _ if let Some((_, folder)) = &folder => folder.holds(&row.chat, now) || is_open,
                     Show::Everything => true,
                     Show::Unread => row.chat.unread > 0 || is_open,
                     Show::Groups => row.chat.is_group,
@@ -1593,6 +1624,12 @@ impl Model {
         self.drop_empty_drafts();
         self.scope = scope;
         self.forum = None;
+        // A folder is of one account: it stays only while that account is in view.
+        if let (Scope::Account(index), Some((account, _))) = (scope, &self.folder)
+            && self.tabs[index].handle.id() != *account
+        {
+            self.folder = None;
+        }
         // Read what the new scope needs now, so that the very next frame draws it.
         self.load_stale_chats();
         self.rebuild_list();
@@ -1601,9 +1638,44 @@ impl Model {
     }
 
     pub fn set_show(&mut self, show: Show) {
-        if self.show != show {
+        if self.show != show || self.folder.is_some() {
             self.show = show;
+            self.folder = None;
             self.rebuild_list();
+        }
+    }
+
+    /// Narrows the list to a folder of the account at `tab`.
+    pub fn set_folder(&mut self, tab: usize, id: &str) {
+        let Some(account) = self.tabs.get(tab).filter(|tab| tab.folders.iter().any(|folder| folder.id == id)) else {
+            return;
+        };
+        self.folder = Some((account.handle.id(), id.to_owned()));
+        self.forum = None;
+        self.rebuild_list();
+    }
+
+    /// The folder the list is narrowed to, with the position of its account, while it exists.
+    pub fn folder_shown(&self) -> Option<(usize, &Folder)> {
+        let (account, id) = self.folder.as_ref()?;
+        let tab = self.tabs.iter().position(|tab| tab.handle.id() == *account)?;
+        let folder = self.tabs[tab].folders.iter().find(|folder| folder.id == *id)?;
+        Some((tab, folder))
+    }
+
+    /// The folders of the accounts in view, each with the position of its account.
+    pub fn folders_in_scope(&self) -> Vec<(usize, &Folder)> {
+        let tabs = match self.scope {
+            Scope::All => 0..self.tabs.len(),
+            Scope::Account(index) => index..(index + 1).min(self.tabs.len()),
+        };
+        tabs.flat_map(|tab| self.tabs[tab].folders.iter().map(move |folder| (tab, folder))).collect()
+    }
+
+    /// Changes a folder of the account at `tab`, on the service.
+    pub fn change_folder(&mut self, tab: usize, change: FolderChange) {
+        if let Some(tab) = self.tabs.get(tab) {
+            tab.handle.change_folder(change);
         }
     }
 
@@ -4428,6 +4500,43 @@ mod tests {
         assert_eq!(fixture.model.window_title(), "(1) ZapSpace");
         fixture.model.set_scope(Scope::Account(EMPRESA));
         assert_eq!(fixture.model.unread_in_scope(), 0, "that account has nothing new");
+    }
+
+    #[test]
+    fn a_folder_narrows_the_list_to_its_chats_until_another_filter_is_chosen() {
+        let mut fixture = Fixture::new();
+        fixture.settle();
+        let group = jid("120363111111111111@g.us");
+        fixture.servers[PESSOAL].deliver(fake_history(&group, "Time Comercial", 5, 3));
+        let bruno = zapspace_wa::mock::fake_incoming(&jid(BRUNO), "Bruno Lima", Duration::ZERO);
+        fixture.servers[EMPRESA].deliver(vec![bruno]);
+        let mut clients = Folder::new("1", "Clientes");
+        clients.chats.push(group.clone());
+        fixture.servers[PESSOAL].set_folders(vec![clients]);
+        fixture.settle();
+        let folders = fixture.model.folders_in_scope();
+        assert_eq!(
+            folders.iter().map(|(tab, folder)| (*tab, folder.name.as_str())).collect::<Vec<_>>(),
+            [(PESSOAL, "Clientes")]
+        );
+
+        fixture.model.set_folder(PESSOAL, "1");
+        assert_eq!(fixture.lines(), [(PESSOAL, "Grupo sem nome".to_owned())]);
+        // Another account in view keeps the folder; one shown alone that is not its account drops it.
+        fixture.model.set_scope(Scope::Account(PESSOAL));
+        assert!(fixture.model.folder.is_some());
+        fixture.model.set_scope(Scope::Account(EMPRESA));
+        assert!(fixture.model.folder.is_none());
+        fixture.model.set_scope(Scope::All);
+
+        // A folder deleted on the phone takes the list back to everything.
+        fixture.model.set_folder(PESSOAL, "1");
+        fixture.servers[PESSOAL].set_folders(Vec::new());
+        fixture.settle();
+        assert!(fixture.model.folder.is_none());
+        assert!(fixture.model.list.len() > 1);
+        fixture.model.set_folder(PESSOAL, "1");
+        assert!(fixture.model.folder.is_none(), "there is no such folder any more");
     }
 
     #[test]

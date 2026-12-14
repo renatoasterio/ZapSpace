@@ -491,6 +491,9 @@ impl eframe::App for ZapApp {
                     self.model.open_chat(tab, &jid);
                     self.dialogs.ask_end_group(&mut self.model);
                 }
+                Some(chats::Action::NewFolder(tab, jid)) => self.dialogs.new_folder(tab, jid),
+                Some(chats::Action::RenameFolder(tab, id)) => self.dialogs.rename_folder(&self.model, tab, id),
+                Some(chats::Action::DeleteFolder(tab, id)) => self.dialogs.ask_delete_folder(tab, id),
                 Some(chats::Action::PostStatus(account)) => {
                     let target = Model::status_target(account);
                     // A script cannot use the system's window: in a demonstration the

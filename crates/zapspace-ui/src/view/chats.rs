@@ -13,6 +13,7 @@ use super::paint;
 use super::rail;
 use crate::fonts;
 use crate::format;
+use zapspace_core::FolderChange;
 use zapspace_model::{AccountId, Jid, Timestamp};
 
 use crate::state::{AccountTab, ChatRow, Model, Scope, Show};
@@ -51,6 +52,12 @@ pub enum Action {
     DeleteChat(usize, Jid),
     /// Ask before leaving, closing and deleting a group of the list.
     EndGroup(usize, Jid),
+    /// Ask the name of a new folder of the account at this position, with this chat in it.
+    NewFolder(usize, Jid),
+    /// Ask a new name for a folder of the account at this position, by its id.
+    RenameFolder(usize, String),
+    /// Ask before deleting a folder of the account at this position.
+    DeleteFolder(usize, String),
 }
 
 /// What the menu of a row asked for.
@@ -63,6 +70,9 @@ enum RowAct {
     Details,
     Delete,
     EndGroup,
+    /// Put the chat in the folder of this id, or take it out.
+    Folder(String, bool),
+    NewFolder,
 }
 
 /// An hour, in milliseconds.
@@ -110,10 +120,10 @@ pub fn show(ui: &mut Ui, model: &mut Model, request: &mut Request) -> Option<Act
     }
     attention(ui, model, &palette);
     search(ui, model, request, &palette);
-    filters(ui, model, &palette, accent);
+    let folder = filters(ui, model, &palette, accent);
     let post = stories(ui, model, &palette);
     let asked = rows(ui, model, &palette, false);
-    action.or(asked).or(post.map(|(account, made)| match made {
+    action.or(folder).or(asked).or(post.map(|(account, made)| match made {
         Made::Files => Action::PostStatus(account),
         Made::Words => Action::WriteStatus(account),
     }))
@@ -527,42 +537,127 @@ fn search(ui: &mut Ui, model: &mut Model, request: &mut Request, palette: &Palet
     }
 }
 
-fn filters(ui: &mut Ui, model: &mut Model, palette: &Palette, accent: Color32) {
-    let (outer, _) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::hover());
+/// One chip of the line above the list: a way of narrowing it, or a folder of an account.
+enum Chip {
+    Show(Show),
+    Folder(usize, String),
+}
+
+/// The chips that narrow the list, then the folders of the accounts in view. When they do not
+/// fit, the line slides sideways under the wheel. A folder's own menu renames or deletes it.
+fn filters(ui: &mut Ui, model: &mut Model, palette: &Palette, accent: Color32) -> Option<Action> {
     let unread = model.unread_in_scope();
-    let options = [
-        (Show::Everything, "Tudo".to_owned()),
+    let mut chips = vec![
+        (Chip::Show(Show::Everything), "Tudo".to_owned(), model.folder.is_none() && model.show == Show::Everything),
         (
-            Show::Unread,
+            Chip::Show(Show::Unread),
             if unread > 0 { format!("Não lidas {}", format::badge_text(unread)) } else { "Não lidas".to_owned() },
+            model.folder.is_none() && model.show == Show::Unread,
         ),
-        (Show::Groups, "Grupos".to_owned()),
+        (Chip::Show(Show::Groups), "Grupos".to_owned(), model.folder.is_none() && model.show == Show::Groups),
     ];
-    let mut x = outer.left() + 14.0;
+    // With more than one account in view, a folder carries the colour of its own.
+    let mixed = model.scope == Scope::All && model.tabs.len() > 1;
+    let shown = model.folder_shown().map(|(tab, folder)| (tab, folder.id.clone()));
+    for (tab, folder) in model.folders_in_scope() {
+        let selected = shown.as_ref().is_some_and(|(at, id)| *at == tab && *id == folder.id);
+        chips.push((Chip::Folder(tab, folder.id.clone()), folder.name.clone(), selected));
+    }
     let mut chosen = None;
-    for (show, label) in options {
-        let selected = model.show == show;
-        let (color, fill) = if selected {
-            (palette.chip_text(accent), palette.chip_fill(accent))
+    let mut asked = None;
+    // The wheel of a mouse turns up and down: over this line it slides it sideways.
+    let line = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), 42.0));
+    let over = ui.rect_contains_pointer(line);
+    let output = egui::ScrollArea::horizontal()
+        .id_salt("filters")
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+        .show(ui, |ui| {
+            let turned = ui.input(|input| input.smooth_scroll_delta.y);
+            if over && turned != 0.0 {
+                ui.scroll_with_delta(vec2(turned, 0.0));
+                ui.input_mut(|input| input.smooth_scroll_delta.y = 0.0);
+            }
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.add_space(6.0);
+                for (index, (chip, label, selected)) in chips.iter().enumerate() {
+                    let (color, fill) = if *selected {
+                        (palette.chip_text(accent), palette.chip_fill(accent))
+                    } else {
+                        (palette.weak, palette.raised)
+                    };
+                    let dot = match chip {
+                        Chip::Folder(tab, _) if mixed => Some(account_color(model.tabs[*tab].profile.color)),
+                        _ => None,
+                    };
+                    let font = if *selected { fonts::semibold(13.0) } else { fonts::medium(13.0) };
+                    let galley = ui.painter().layout_no_wrap(label.clone(), font, color);
+                    let lead = if dot.is_some() { 14.0 } else { 0.0 };
+                    let (rect, response) =
+                        ui.allocate_exact_size(vec2(galley.size().x + 28.0 + lead, 42.0), Sense::click());
+                    let rect = Rect::from_center_size(rect.center(), vec2(rect.width(), 30.0));
+                    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    response.widget_info(|| WidgetInfo::selected(Role::Button, true, *selected, label.clone()));
+                    let fill = if response.hovered() && !*selected { palette.selected } else { fill };
+                    ui.painter().rect_filled(rect, 15.0, fill);
+                    if let Some(dot) = dot {
+                        ui.painter().circle_filled(pos2(rect.left() + 17.0, rect.center().y), 4.0, dot);
+                    }
+                    let at = pos2(
+                        rect.center().x + lead / 2.0 - galley.size().x / 2.0,
+                        rect.center().y - galley.size().y / 2.0,
+                    );
+                    ui.painter().galley(at, galley, color);
+                    if response.clicked() {
+                        chosen = Some(index);
+                    }
+                    if let Chip::Folder(tab, id) = chip {
+                        menu::context(&response, palette, menu::NARROW, |ui| {
+                            if menu::item(ui, palette, Icon::Pencil, "Renomear pasta…") {
+                                asked = Some(Action::RenameFolder(*tab, id.clone()));
+                                ui.close();
+                            }
+                            if menu::danger(ui, palette, Icon::Trash, "Apagar pasta…") {
+                                asked = Some(Action::DeleteFolder(*tab, id.clone()));
+                                ui.close();
+                            }
+                        });
+                    }
+                }
+                ui.add_space(6.0);
+            });
+        });
+    // Where more of the line is hidden, its edge fades into the panel.
+    let (shown, whole, offset) = (output.inner_rect, output.content_size.x, output.state.clamped_offset().x);
+    let painter = ui.painter_at(shown);
+    let fade = |from: f32, to: f32| {
+        let mut mesh = egui::Mesh::default();
+        let rect = Rect::from_x_y_ranges(from.min(to)..=from.max(to), shown.y_range());
+        let (left, right) = if from < to {
+            (palette.panel.gamma_multiply(0.0), palette.panel)
         } else {
-            (palette.weak, palette.raised)
+            (palette.panel, palette.panel.gamma_multiply(0.0))
         };
-        let font = if selected { fonts::semibold(13.0) } else { fonts::medium(13.0) };
-        let galley = ui.painter().layout_no_wrap(label.clone(), font, color);
-        let rect = Rect::from_min_size(pos2(x, outer.center().y - 15.0), vec2(galley.size().x + 28.0, 30.0));
-        let response = ui.interact(rect, ui.make_persistent_id(("filter", show as u8)), Sense::click());
-        response.widget_info(|| WidgetInfo::selected(Role::Button, true, selected, label.clone()));
-        let fill = if response.hovered() && !selected { palette.selected } else { fill };
-        ui.painter().rect_filled(rect, 15.0, fill);
-        ui.painter().galley(rect.center() - galley.size() / 2.0, galley, color);
-        if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-            chosen = Some(show);
-        }
-        x = rect.right() + 8.0;
+        mesh.colored_vertex(rect.left_top(), left);
+        mesh.colored_vertex(rect.right_top(), right);
+        mesh.colored_vertex(rect.right_bottom(), right);
+        mesh.colored_vertex(rect.left_bottom(), left);
+        mesh.add_triangle(0, 1, 2);
+        mesh.add_triangle(0, 2, 3);
+        painter.add(mesh);
+    };
+    if offset + shown.width() < whole - 1.0 {
+        fade(shown.right() - 32.0, shown.right());
     }
-    if let Some(show) = chosen {
-        model.set_show(show);
+    if offset > 1.0 {
+        fade(shown.left() + 32.0, shown.left());
     }
+    match chosen.map(|index| &chips[index].0) {
+        Some(Chip::Show(show)) => model.set_show(*show),
+        Some(Chip::Folder(tab, id)) => model.set_folder(*tab, id),
+        None => {}
+    }
+    asked
 }
 
 // ---------------------------------------------------------------------------
@@ -630,6 +725,8 @@ fn rows(ui: &mut Ui, model: &mut Model, palette: &Palette, narrow: bool) -> Opti
         RowAct::Details => return Some(Action::Details(tab, jid)),
         RowAct::Delete => return Some(Action::DeleteChat(tab, jid)),
         RowAct::EndGroup => return Some(Action::EndGroup(tab, jid)),
+        RowAct::Folder(id, inside) => model.change_folder(tab, FolderChange::Chat { id, chat: jid, inside }),
+        RowAct::NewFolder => return Some(Action::NewFolder(tab, jid)),
     }
     None
 }
@@ -695,6 +792,20 @@ fn row_menu(
     }
     if topic {
         return act;
+    }
+    // The folders of the account, each ticked when the chat is in it.
+    if tab.profile.channel.caps().folders {
+        menu::rule(ui, palette);
+        menu::note(ui, palette, "Pastas");
+        for folder in &tab.folders {
+            let inside = folder.holds(chat, now);
+            if menu::choice(ui, palette, &folder.name, inside, true) {
+                act = Some(RowAct::Folder(folder.id.clone(), !inside));
+            }
+        }
+        if menu::item(ui, palette, Icon::Folder, "Nova pasta…") {
+            act = Some(RowAct::NewFolder);
+        }
     }
     menu::rule(ui, palette);
     // It cannot be undone: the window asks first, and says what goes with it.
