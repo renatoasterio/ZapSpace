@@ -2393,6 +2393,21 @@ impl Model {
         tab.handle.archive().picture_place(&key.chat, &key.id).ok()
     }
 
+    /// The message of the picture or video on show, when it can be sent on to other chats:
+    /// one of the chat on screen (the sheet sends from there), that reached the server.
+    pub fn viewed_forwardable(&self) -> Option<Message> {
+        let key = &self.opened.viewer.as_ref()?.key;
+        let (index, chat) = self.current_chat()?;
+        let tab = &self.tabs[index];
+        if tab.handle.id() != key.account || *chat != key.chat {
+            return None;
+        }
+        let message = tab.handle.archive().message(&key.chat, &key.id).ok()??.message;
+        let there = !matches!(message.status, DeliveryStatus::Pending | DeliveryStatus::Failed) || !message.from_me;
+        let plain = !matches!(message.kind, zapspace_model::MessageKind::Revoked | zapspace_model::MessageKind::System);
+        (there && plain).then_some(message)
+    }
+
     /// Takes the viewer to the picture or video beside the one on show, the way the chat
     /// is read: the one before, or with `newer` the one after. Returns whether there is one.
     pub fn step_viewer(&mut self, newer: bool) -> bool {
