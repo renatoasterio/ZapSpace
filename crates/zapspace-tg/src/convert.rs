@@ -2,7 +2,7 @@
 //!
 //! Everything here is a plain function of what the server said: no network, no
 //! clock, nothing kept. What a message needs from elsewhere (the message it
-//! answers, the name of its topic) is told apart, for the session to fill in.
+//! answers) is told apart, for the session to fill in.
 
 use grammers_client::tl;
 use zapspace_model::{
@@ -21,8 +21,6 @@ pub struct Parsed {
     pub answers: Option<i32>,
     /// The part of the answered message that was picked, when one was.
     pub answered_text: Option<String>,
-    /// The topic of a forum it was written under.
-    pub topic: Option<i32>,
     pub reactions: Option<Vec<Reaction>>,
 }
 
@@ -99,6 +97,7 @@ fn plain(message: &tl::types::Message, book: &Book<'_>) -> Option<Parsed> {
         }
         _ => (None, None, None),
     };
+    let chat = crate::peers::place(chat, topic, book);
     let (buttons, keyboard) = message.reply_markup.as_ref().map(markup).unwrap_or_default();
     let extra = Extra {
         spans: match (&text, &message.entities) {
@@ -132,7 +131,6 @@ fn plain(message: &tl::types::Message, book: &Book<'_>) -> Option<Parsed> {
         },
         answers,
         answered_text,
-        topic,
         reactions: message.reactions.as_ref().map(reactions),
     })
 }
@@ -430,6 +428,7 @@ fn notice(service: &tl::types::MessageService, book: &Book<'_>) -> Option<Parsed
         }
         _ => None,
     };
+    let chat = crate::peers::place(chat, topic, book);
     Some(Parsed {
         message: Message {
             id: id_of(service.id),
@@ -450,7 +449,6 @@ fn notice(service: &tl::types::MessageService, book: &Book<'_>) -> Option<Parsed
         },
         answers: None,
         answered_text: None,
-        topic,
         reactions: None,
     })
 }
@@ -831,16 +829,16 @@ mod tests {
             ..fixtures::message(20, fixtures::peer_user(ANA), "sim")
         };
         let parsed = parse(answer.into(), &people(), &[]).unwrap();
-        assert_eq!((parsed.answers, parsed.answered_text.as_deref(), parsed.topic), (Some(7), Some("só isto"), None));
+        assert_eq!((parsed.answers, parsed.answered_text.as_deref()), (Some(7), Some("só isto")));
 
-        let chats = [fixtures::channel(11, "Turma", false).into()];
+        let chats = [tl::types::Channel { forum: true, ..fixtures::channel(11, "Turma", false) }.into()];
         // Written under a topic: the topic stands where an answered message would.
         let under = tl::types::Message {
             reply_to: Some(tl::types::MessageReplyHeader { forum_topic: true, ..fixtures::answering(40) }.into()),
             ..fixtures::message(21, fixtures::peer_channel(11), "tópico")
         };
         let parsed = parse(under.into(), &[], &chats).unwrap();
-        assert_eq!((parsed.answers, parsed.topic), (None, Some(40)));
+        assert_eq!((parsed.answers, parsed.message.chat), (None, Jid::tg_topic(11, 40)));
         // An answer inside a topic names both.
         let inside = tl::types::Message {
             reply_to: Some(
@@ -854,7 +852,30 @@ mod tests {
             ..fixtures::message(22, fixtures::peer_channel(11), "resposta")
         };
         let parsed = parse(inside.into(), &[], &chats).unwrap();
-        assert_eq!((parsed.answers, parsed.topic), (Some(41), Some(40)));
+        assert_eq!((parsed.answers, parsed.message.chat), (Some(41), Jid::tg_topic(11, 40)));
+    }
+
+    #[test]
+    fn a_message_of_a_group_with_topics_goes_to_its_topic() {
+        let chats = [tl::types::Channel { forum: true, ..fixtures::channel(11, "Turma", false) }.into()];
+        let under = tl::types::Message {
+            reply_to: Some(tl::types::MessageReplyHeader { forum_topic: true, ..fixtures::answering(40) }.into()),
+            ..fixtures::message(21, fixtures::peer_channel(11), "tópico")
+        };
+        assert_eq!(parse(under.into(), &[], &chats).unwrap().message.chat, Jid::tg_topic(11, 40));
+        // Under no topic: in "General", even when it answers another message there.
+        let loose = fixtures::message(22, fixtures::peer_channel(11), "solto");
+        assert_eq!(parse(loose.into(), &[], &chats).unwrap().message.chat, Jid::tg_topic(11, 1));
+        let answer = tl::types::Message {
+            reply_to: Some(fixtures::answering(22).into()),
+            ..fixtures::message(23, fixtures::peer_channel(11), "resposta")
+        };
+        let parsed = parse(answer.into(), &[], &chats).unwrap();
+        assert_eq!((parsed.message.chat, parsed.answers), (Jid::tg_topic(11, 1), Some(22)));
+        // A group without topics keeps its messages as they are.
+        let plain = [fixtures::channel(12, "Sala", false).into()];
+        let message = fixtures::message(24, fixtures::peer_channel(12), "oi");
+        assert_eq!(parse(message.into(), &[], &plain).unwrap().message.chat, Jid::tg_super(12));
     }
 
     #[test]
@@ -923,8 +944,8 @@ mod tests {
     }
 
     #[test]
-    fn a_new_topic_is_named_by_the_message_that_made_it() {
-        let chats = [fixtures::channel(11, "Turma", false).into()];
+    fn a_new_topic_begins_with_the_message_that_made_it() {
+        let chats = [tl::types::Channel { forum: true, ..fixtures::channel(11, "Turma", false) }.into()];
         let action = tl::types::MessageActionTopicCreate {
             title_missing: false,
             title: "Provas".to_owned(),
@@ -936,7 +957,10 @@ mod tests {
             ..fixtures::service(40, fixtures::peer_channel(11), action.into())
         };
         let parsed = parse(raw.into(), &people(), &chats).unwrap();
-        assert_eq!((parsed.topic, parsed.message.text.as_deref()), (Some(40), Some("Ana criou o tópico «Provas»")));
+        assert_eq!(
+            (parsed.message.chat, parsed.message.text.as_deref()),
+            (Jid::tg_topic(11, 40), Some("Ana criou o tópico «Provas»"))
+        );
     }
 
     #[test]

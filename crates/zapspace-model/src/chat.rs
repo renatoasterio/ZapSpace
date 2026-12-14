@@ -31,6 +31,8 @@ impl ChatFlags {
     pub const NOT_JOINED: Self = Self(1 << 3);
     /// A program that has not been started yet: it hears nothing until it is.
     pub const NOT_STARTED: Self = Self(1 << 4);
+    /// A person the account keeps among its contacts, where the service tells it.
+    pub const CONTACT: Self = Self(1 << 5);
 
     pub const fn has(self, flag: Self) -> bool {
         self.0 & flag.0 == flag.0
@@ -158,6 +160,98 @@ impl fmt::Debug for ContactInfo {
     }
 }
 
+/// A folder the account sorts its chats into, as the service keeps it: a Telegram
+/// folder, a WhatsApp list. It holds the chats put in it by hand and, on Telegram,
+/// whole kinds of chat at once.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Folder {
+    /// The service's own name for it, which the folder is changed by.
+    pub id: String,
+    pub name: String,
+    /// The chats put in it by hand. They are in it whatever the rules say.
+    pub chats: Vec<Jid>,
+    /// The chats kept out of it, though a rule would take them.
+    pub left_out: Vec<Jid>,
+    pub rules: FolderRules,
+}
+
+impl Folder {
+    pub fn new(id: impl Into<String>, name: impl Into<String>) -> Self {
+        Self { id: id.into(), name: name.into(), chats: Vec::new(), left_out: Vec::new(), rules: FolderRules::NONE }
+    }
+
+    /// Whether `chat` is in the folder at `now`.
+    pub fn holds(&self, chat: &Chat, now: Timestamp) -> bool {
+        if self.chats.contains(&chat.jid) {
+            return true;
+        }
+        if self.left_out.contains(&chat.jid) {
+            return false;
+        }
+        let rules = self.rules;
+        let kind = if chat.jid.is_channel() {
+            FolderRules::CHANNELS
+        } else if chat.is_group {
+            FolderRules::GROUPS
+        } else if chat.flags.has(ChatFlags::BOT) {
+            FolderRules::BOTS
+        } else if chat.flags.has(ChatFlags::CONTACT) {
+            FolderRules::CONTACTS
+        } else {
+            FolderRules::NON_CONTACTS
+        };
+        rules.has(kind)
+            && !(rules.has(FolderRules::NO_MUTED) && chat.is_muted(now))
+            && !(rules.has(FolderRules::NO_READ) && chat.unread == 0)
+            && !(rules.has(FolderRules::NO_ARCHIVED) && chat.archived)
+    }
+}
+
+impl fmt::Debug for Folder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Folder")
+            .field("id", &self.id)
+            .field("chats", &self.chats.len())
+            .field("rules", &self.rules)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The kinds of chat a folder takes whole, and the ones it leaves out of them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct FolderRules(pub u32);
+
+impl FolderRules {
+    pub const NONE: Self = Self(0);
+    /// People among the account's contacts.
+    pub const CONTACTS: Self = Self(1);
+    /// People who are not.
+    pub const NON_CONTACTS: Self = Self(1 << 1);
+    pub const GROUPS: Self = Self(1 << 2);
+    pub const CHANNELS: Self = Self(1 << 3);
+    pub const BOTS: Self = Self(1 << 4);
+    /// Of those, not the ones that are muted,
+    pub const NO_MUTED: Self = Self(1 << 5);
+    /// nor the ones with nothing unread,
+    pub const NO_READ: Self = Self(1 << 6);
+    /// nor the archived ones.
+    pub const NO_ARCHIVED: Self = Self(1 << 7);
+
+    pub const fn has(self, rule: Self) -> bool {
+        self.0 & rule.0 == rule.0
+    }
+
+    #[must_use]
+    pub const fn with(self, rule: Self) -> Self {
+        Self(self.0 | rule.0)
+    }
+
+    #[must_use]
+    pub const fn set(self, rule: Self, on: bool) -> Self {
+        if on { Self(self.0 | rule.0) } else { Self(self.0 & !rule.0) }
+    }
+}
+
 /// Which chats a list shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct ChatFilter {
@@ -219,5 +313,56 @@ pub struct LinkPreview {
 impl fmt::Debug for LinkPreview {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LinkPreview").field("thumbnail", &self.thumbnail.as_ref().map(Vec::len)).finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chat(jid: Jid, is_group: bool, flags: ChatFlags) -> Chat {
+        Chat {
+            jid,
+            name: None,
+            is_group,
+            last_timestamp: Timestamp::from_secs(100),
+            last_kind: MessageKind::Text,
+            last_text: None,
+            last_from_me: false,
+            unread: 0,
+            pinned: false,
+            archived: false,
+            muted_until: None,
+            phone: None,
+            flags,
+        }
+    }
+
+    #[test]
+    fn a_folder_holds_what_was_put_in_it_and_the_kinds_it_takes() {
+        let now = Timestamp::from_secs(200);
+        let friend = chat(Jid::tg_user(1), false, ChatFlags::CONTACT);
+        let stranger = chat(Jid::tg_user(2), false, ChatFlags::NONE);
+        let mut group = chat(Jid::tg_super(3), true, ChatFlags::NONE);
+        let news = chat(Jid::tg_channel(4), false, ChatFlags::READ_ONLY);
+
+        let mut work = Folder::new("2", "Trabalho");
+        work.chats.push(stranger.jid.clone());
+        assert!(work.holds(&stranger, now));
+        assert!(!work.holds(&friend, now));
+
+        // Every group, but one, and only the unread.
+        work.rules = FolderRules::GROUPS.with(FolderRules::NO_READ);
+        assert!(!work.holds(&group, now));
+        group.unread = 3;
+        assert!(work.holds(&group, now));
+        work.left_out.push(group.jid.clone());
+        assert!(!work.holds(&group, now));
+        assert!(!work.holds(&news, now));
+
+        work.rules = FolderRules::CONTACTS;
+        assert!(work.holds(&friend, now));
+        // One put in by hand stays, whatever the rules.
+        assert!(work.holds(&stranger, now));
     }
 }

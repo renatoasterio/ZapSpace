@@ -99,6 +99,10 @@ pub enum Icon {
     Robot,
     /// An eye: how many saw a post.
     Eye,
+    /// A hash sign: a topic of a group, and a group whose talk is sorted into topics.
+    Hash,
+    /// A folder: where the account sorts its chats.
+    Folder,
 }
 
 /// The mark of a channel, for where accounts of more than one kind are side by side.
@@ -293,6 +297,21 @@ pub fn draw(painter: &Painter, center: Pos2, size: f32, icon: Icon, color: Color
             painter.circle_filled(at(0.13, 0.06), size * 0.055, color);
             line(&[(-0.40, 0.02), (-0.40, 0.18)]);
             line(&[(0.40, 0.02), (0.40, 0.18)]);
+        }
+        Icon::Folder => line(&[
+            (-0.38, -0.26),
+            (-0.10, -0.26),
+            (0.00, -0.14),
+            (0.38, -0.14),
+            (0.38, 0.30),
+            (-0.38, 0.30),
+            (-0.38, -0.26),
+        ]),
+        Icon::Hash => {
+            line(&[(-0.08, -0.38), (-0.18, 0.38)]);
+            line(&[(0.18, -0.38), (0.08, 0.38)]);
+            line(&[(-0.34, -0.13), (0.38, -0.13)]);
+            line(&[(-0.38, 0.13), (0.34, 0.13)]);
         }
         Icon::Eye => {
             let mut lid = arc((0.0, 0.26), 0.48, PI * 1.20, PI * 1.80);

@@ -36,6 +36,22 @@ pub fn forwarded_reader() -> Option<fn(&[u8]) -> bool> {
     }
 }
 
+/// Reads the words of a message from the record kept with it; `None` while it cannot.
+pub type WordsReader = fn(&[u8]) -> Option<String>;
+
+/// Gives the words of a message kept as one this app could not show, when this build
+/// speaks WhatsApp and now can show it; `None` when it does not speak WhatsApp.
+pub fn words_reader() -> Option<WordsReader> {
+    #[cfg(feature = "whatsapp")]
+    {
+        Some(whatsapp::raw_words)
+    }
+    #[cfg(not(feature = "whatsapp"))]
+    {
+        None
+    }
+}
+
 pub use backend::{
     AccountContext, AccountSettings, Backend, Blocked, BotCommand, ButtonAnswer, CALL_FRAME, CALL_RATE, CallAudio,
     CallNotice, CallPerson, CallState, CallVideo, CameraUnit, Command, Committed, Event, FetchOf, GroupEnd,

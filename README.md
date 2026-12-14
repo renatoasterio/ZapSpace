@@ -41,11 +41,11 @@ O ZapSpace é um cliente de WhatsApp para computador (macOS, Windows e Linux) fe
 | | |
 | --- | --- |
 | **Contas** | Várias contas conectadas ao mesmo tempo, vinculadas por QR code ou por código; nome, cor e **som de mensagem** por conta; pausar, reconectar e remover |
-| **Telegram** | Uma **conta pessoal do Telegram**, pela API do Telegram: entrar por QR code ou por telefone, código e senha; conversas privadas, grupos, supergrupos com tópicos, **canais** (com visualizações e as mensagens patrocinadas) e **bots** (botões, teclado de respostas e comandos); histórico sob demanda; **ligações de voz e vídeo** com uma pessoa; a lista sem os avisos de "entrou no Telegram" nem contas excluídas. O que fica de fora e o passo a passo estão em [Telegram](docs/TELEGRAM.md) |
-| **Conversas** | Lista unificada, que **encolhe para só as fotos** (privacidade ao compartilhar a tela), filtros Tudo / Não lidas / Grupos, fixar sem limite, silenciar, rascunho por conversa, iniciar conversa por número; **menu de botão direito** na lista (marcar como lida, fixar, silenciar, dados, apagar) e, num grupo, **sair e excluir o grupo** |
+| **Telegram** | Uma **conta pessoal do Telegram**, pela API do Telegram: entrar por QR code ou por telefone, código e senha; conversas privadas, grupos, grupos com tópicos (cada tópico com a sua conversa), **canais** (com visualizações e as mensagens patrocinadas) e **bots** (botões, teclado de respostas e comandos); histórico sob demanda; **ligações de voz e vídeo** com uma pessoa; a lista sem os avisos de "entrou no Telegram" nem contas excluídas. O que fica de fora e o passo a passo estão em [Telegram](docs/TELEGRAM.md) |
+| **Conversas** | Lista unificada, que **encolhe para só as fotos** (privacidade ao compartilhar a tela), filtros Tudo / Não lidas / Grupos, **pastas do Telegram e listas do WhatsApp** (sincronizadas com o celular), fixar sem limite, silenciar, rascunho por conversa, iniciar conversa por número; **menu de botão direito** na lista (marcar como lida, fixar, silenciar, dados, apagar) e, num grupo, **sair e excluir o grupo** |
 | **Busca** | Pesquisa na lista de conversas e **busca dentro da conversa (⌘F)** pelo histórico inteiro, sem diferenciar acentos nem maiúsculas |
-| **Mensagens** | Texto, **responder citando uma mensagem** (dois cliques ou arrastar para a direita), reações (lista completa de emojis com busca), editar, encaminhar ou **apagar para todos várias de uma vez**, menções com **@** em grupos (também na legenda de um anexo), **enviar um contato**, ver **quem leu** uma mensagem sua, links clicáveis |
-| **Mídia** | Fotos, vídeos, áudios e documentos, com arrastar e colar; visualizador que **passa de uma mídia para outra com as setas**; **editor de fotos** (cortar, girar, desenhar, seta, texto, borrar); galeria de mídias da conversa |
+| **Mensagens** | Texto, **responder citando uma mensagem** (dois cliques ou arrastar para a direita), reações (lista completa de emojis com busca), editar, encaminhar ou **apagar para todos várias de uma vez**, menções com **@** em grupos (também na legenda de um anexo), **enviar um contato**, ver **quem leu** uma mensagem sua, links clicáveis; **avisos de lojas e empresas** (pedido, envio, rastreio, com os links dos botões) e o nome verificado da empresa no lugar do número |
+| **Mídia** | Fotos, vídeos, áudios e documentos, com arrastar e colar; visualizador que **passa de uma mídia para outra com as setas** e, no botão direito, **copia ou encaminha** a foto aberta; **editor de fotos** (cortar, girar, desenhar, seta, texto, borrar); galeria de mídias da conversa |
 | **Voz e vídeo** | Nota de voz gravada no microfone, com escuta antes de enviar; áudios e vídeos tocam dentro da janela, e o vídeo tem **pausa e linha do tempo** para ir a qualquer ponto |
 | **Figurinhas** | Biblioteca única para todas as contas, criar figurinha de qualquer imagem, guardar as que você recebe |
 | **Ligações** | Voz e vídeo pela webcam e pelo microfone do computador, uma por vez, **também em grupo** (até oito vídeos lado a lado); **cancelamento de eco**, redução de ruído e controle de volume no microfone |
@@ -174,7 +174,7 @@ cargo build --release --locked -p zapspace-ui -p zapspace-webcam
 ```
 
 ```bash
-packaging/linux/build-deb.sh 0.3.0 target/release target/installer
+packaging/linux/build-deb.sh 0.3.1 target/release target/installer
 ```
 
 ### Vincular um número

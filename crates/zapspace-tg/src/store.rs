@@ -70,6 +70,9 @@ const SCHEMA: &str = "
         photo_id INTEGER NOT NULL,
         dc_id    INTEGER NOT NULL
     ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS forum (
+        channel_id INTEGER PRIMARY KEY
+    ) WITHOUT ROWID;
 ";
 
 /// The values that say which application is asking: Telegram's `api_id` and `api_hash`.
@@ -280,6 +283,7 @@ impl Store {
             "BEGIN;
              DELETE FROM dc_home; DELETE FROM dc_option; DELETE FROM peer_info;
              DELETE FROM update_state; DELETE FROM channel_state; DELETE FROM peer_photo;
+             DELETE FROM forum;
              COMMIT;",
         )?;
         let defaults = SessionData::default();
@@ -329,6 +333,21 @@ impl Store {
             params![dialog_id, photo_id, dc_id],
         )?;
         Ok(known.is_some())
+    }
+
+    /// Remembers which big groups sort their messages into topics, and which no longer do.
+    pub fn set_forums(&self, groups: &[(i64, bool)]) -> Outcome<()> {
+        let mut conn = self.conn()?;
+        let transaction = conn.transaction()?;
+        for (channel_id, forum) in groups {
+            if *forum {
+                transaction.execute("INSERT OR IGNORE INTO forum (channel_id) VALUES (?1)", [channel_id])?;
+            } else {
+                transaction.execute("DELETE FROM forum WHERE channel_id = ?1", [channel_id])?;
+            }
+        }
+        transaction.commit()?;
+        Ok(())
     }
 
     /// The picture a peer has: its id and the datacenter that holds it.
@@ -538,6 +557,15 @@ impl crate::peers::Known for Store {
 
     fn bot(&self, user_id: i64) -> Option<bool> {
         Some(self.peer_row(user_id)?.1? & subtype::USER_BOT != 0)
+    }
+
+    fn forum(&self, channel_id: i64) -> bool {
+        let Ok(conn) = self.conn() else { return false };
+        conn.query_row("SELECT 1 FROM forum WHERE channel_id = ?1", [channel_id], |_| Ok(()))
+            .optional()
+            .ok()
+            .flatten()
+            .is_some()
     }
 }
 

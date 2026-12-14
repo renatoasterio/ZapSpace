@@ -57,8 +57,9 @@ impl FromStr for AccountId {
 /// The address of a conversation or of who wrote in it. On WhatsApp: a person
 /// (`…@s.whatsapp.net` or `…@lid`), a group (`…@g.us`), a broadcast list, a
 /// newsletter. On Telegram: a person or a bot (`…@user.tg`), a
-/// small group (`…@chat.tg`), a big one (`…@super.tg`) or a channel
-/// (`…@channel.tg`), by the number Telegram gives each.
+/// small group (`…@chat.tg`), a big one (`…@super.tg`), a channel
+/// (`…@channel.tg`), by the number Telegram gives each, or a topic of a big group
+/// that has them (`<group>.<topic>@topic.tg`).
 ///
 /// Cloning is a reference-count bump. `Display` prints the full address (the UI
 /// needs it); `Debug` keeps only the last four characters of the user part.
@@ -78,6 +79,8 @@ impl Jid {
     pub const TG_SUPER: &'static str = "super.tg";
     /// The same for a channel: only its owners write in it.
     pub const TG_CHANNEL: &'static str = "channel.tg";
+    /// The same for a topic of a big group: a conversation of its own inside the group.
+    pub const TG_TOPIC: &'static str = "topic.tg";
 
     /// The address of a person or a bot on Telegram.
     pub fn tg_user(id: i64) -> Self {
@@ -99,9 +102,40 @@ impl Jid {
         Self(Arc::from(format!("{id}@{}", Self::TG_CHANNEL)))
     }
 
-    /// The number Telegram knows this address by; `None` for an address of another service.
+    /// The address of a topic of a big group on Telegram, by the group's number and the
+    /// topic's.
+    pub fn tg_topic(group: i64, topic: i32) -> Self {
+        Self(Arc::from(format!("{group}.{topic}@{}", Self::TG_TOPIC)))
+    }
+
+    /// The number Telegram knows this address by; `None` for an address of another
+    /// service. For a topic, the number of its group.
     pub fn tg_id(&self) -> Option<i64> {
-        if self.is_telegram() { self.user().parse().ok() } else { None }
+        if !self.is_telegram() {
+            return None;
+        }
+        let user = self.user();
+        let id = if self.is_topic() { user.split_once('.')?.0 } else { user };
+        id.parse().ok()
+    }
+
+    /// The number of a topic inside its group; `None` for any other address.
+    pub fn topic_number(&self) -> Option<i32> {
+        if !self.is_topic() {
+            return None;
+        }
+        self.user().split_once('.')?.1.parse().ok()
+    }
+
+    /// The group a topic belongs to; `None` for any other address.
+    pub fn forum(&self) -> Option<Jid> {
+        self.topic_number()?;
+        Some(Self::tg_super(self.tg_id()?))
+    }
+
+    /// A topic of a big group: a conversation that lives inside another.
+    pub fn is_topic(&self) -> bool {
+        self.server() == Self::TG_TOPIC
     }
 
     pub fn new(value: impl AsRef<str>) -> Self {
@@ -124,7 +158,7 @@ impl Jid {
     }
 
     pub fn is_group(&self) -> bool {
-        matches!(self.server(), "g.us" | Self::TG_CHAT | Self::TG_SUPER)
+        matches!(self.server(), "g.us" | Self::TG_CHAT | Self::TG_SUPER | Self::TG_TOPIC)
     }
 
     /// A conversation only its owners write in, which the others follow.
@@ -133,7 +167,7 @@ impl Jid {
     }
 
     pub fn is_telegram(&self) -> bool {
-        matches!(self.server(), Self::TG_USER | Self::TG_CHAT | Self::TG_SUPER | Self::TG_CHANNEL)
+        matches!(self.server(), Self::TG_USER | Self::TG_CHAT | Self::TG_SUPER | Self::TG_CHANNEL | Self::TG_TOPIC)
     }
 
     /// Where what people post for a day ("status", stories) arrives: every contact's
@@ -290,6 +324,20 @@ mod tests {
         assert_eq!(channel.tg_id(), Some(1005640892));
         assert_eq!(Jid::new("5511999998888@s.whatsapp.net").tg_id(), None);
         assert!(!Jid::new("120363@g.us").is_telegram());
+    }
+
+    #[test]
+    fn a_topic_says_which_group_it_is_in() {
+        let topic = Jid::tg_topic(1500000001, 42);
+        assert_eq!(topic.as_str(), "1500000001.42@topic.tg");
+        assert!(topic.is_topic() && topic.is_group() && topic.is_telegram() && !topic.is_person());
+        assert_eq!(topic.tg_id(), Some(1500000001));
+        assert_eq!(topic.topic_number(), Some(42));
+        assert_eq!(topic.forum(), Some(Jid::tg_super(1500000001)));
+        let group = Jid::tg_super(1500000001);
+        assert!(!group.is_topic());
+        assert_eq!((group.topic_number(), group.forum()), (None, None));
+        assert_eq!(Jid::new("1500000001@topic.tg").forum(), None);
     }
 
     #[test]

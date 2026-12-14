@@ -19,7 +19,8 @@ Este documento diz o que funciona, o que fica de fora, como conectar a conta e o
 - **Conversas privadas, grupos e supergrupos**: texto, foto, vídeo, áudio, nota de voz, documento e contato; responder citando, encaminhar, editar, apagar para todos, reagir; lidas, "digitando…" e não lidas contadas pelo próprio Telegram.
 - **Formatação para leitura**: negrito, itálico, código, links de texto, menções e spoiler aparecem como foram escritos.
 - **Histórico sob demanda**: ao conectar, cada conversa traz a sua última mensagem; subir a conversa busca o que é mais antigo, direto do Telegram.
-- **Supergrupos com tópicos** aparecem numa conversa só, com o nome do tópico em cada mensagem.
+- **Grupos com tópicos** (as comunidades do Telegram) aparecem na lista como uma linha só, com o sinal # e a soma do que não foi lido nos tópicos. Um clique mostra os tópicos do grupo, cada um com a sua conversa; a seta volta para a lista. Silenciar e marcar como lido valem por tópico. Fixar e arquivar um tópico ainda não estão disponíveis, e sair de um tópico não existe: sai-se do grupo.
+- **Pastas**: as pastas da conta aparecem como filtros da lista, inclusive as que juntam tipos inteiros de conversa (todos os canais, os contatos, os não lidos…). Criar, renomear e apagar uma pasta, e pôr ou tirar uma conversa dela, muda a pasta também no Telegram. As regras de uma pasta (os tipos que ela junta) só se mudam pelo Telegram.
 - **Canais**: ler as postagens com o número de visualizações, entrar e sair. Onde só administradores publicam, a caixa de texto dá lugar a um aviso. As **mensagens patrocinadas** do canal aparecem, marcadas como "Patrocinado", porque os termos da API exigem.
 - **Bots**: os botões sob a mensagem, o teclado de respostas prontas sobre a caixa de texto, a lista de comandos ao digitar "/" e o botão **Iniciar** de um bot com quem você nunca falou.
 - **Endereços com confirmação**: o botão de um bot, a mensagem patrocinada e o link cujo texto esconde o endereço mostram o site de destino antes de abrir no navegador. Um endereço montado para parecer outro (`banco.com@outro.site`, ou com caracteres invisíveis) não abre.
@@ -85,7 +86,8 @@ O adaptador foi testado contra um Telegram simulado, sem rede. Com uma conta de 
 - [ ] Subir uma conversa longa traz o histórico antigo, página a página.
 - [ ] Desligar e ligar o Wi-Fi: a conta volta sozinha e não perde o que chegou no intervalo.
 - [ ] Encerrar a sessão pelo celular: a conta aparece como desvinculada; entrar de novo vai direto ao QR code.
-- [ ] Num grupo: quem escreveu, menções, entradas e saídas, e tópicos de um supergrupo.
+- [ ] Num grupo: quem escreveu, menções, entradas e saídas.
+- [ ] Num grupo com tópicos: a linha do grupo soma os tópicos; cada tópico tem a sua conversa, com o que se envia, responde, lê e apaga ficando nele; o tópico General abre e fica lido.
 - [ ] Num canal: postagens, visualizações, a mensagem patrocinada, entrar e sair, e um canal aberto sem estar inscrito.
 - [ ] Num bot: **Iniciar**, um botão com resposta, um botão de link, o teclado de respostas e a lista de comandos.
 - [ ] Memória e CPU com a conta parada.

@@ -59,6 +59,8 @@ pub struct Capabilities {
     pub bots: bool,
     /// Conversations only their owners write in, which anybody may follow.
     pub channels: bool,
+    /// Folders the account sorts its chats into, kept by the service on every device.
+    pub folders: bool,
 }
 
 const WHATSAPP: Capabilities = Capabilities {
@@ -75,6 +77,7 @@ const WHATSAPP: Capabilities = Capabilities {
     start_by_handle: false,
     bots: false,
     channels: false,
+    folders: true,
 };
 
 const TELEGRAM: Capabilities = Capabilities {
@@ -91,6 +94,7 @@ const TELEGRAM: Capabilities = Capabilities {
     start_by_handle: true,
     bots: true,
     channels: true,
+    folders: true,
 };
 
 #[cfg(test)]

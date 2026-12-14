@@ -33,7 +33,7 @@ mod status;
 mod viewing;
 mod workspace;
 
-pub use account::{AccountHandle, STORY_LIFE, Timing};
+pub use account::{AccountHandle, FolderChange, STORY_LIFE, Timing};
 pub use backoff::{Backoff, BackoffConfig};
 pub use dirs::default_data_dir;
 pub use error::CoreError;

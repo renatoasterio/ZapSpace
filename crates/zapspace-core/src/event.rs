@@ -122,6 +122,14 @@ pub enum Event {
         id: String,
         people: Vec<zapspace_wa::CallPerson>,
     },
+    /// The account's folders changed, here or on another device.
+    FoldersChanged {
+        account: AccountId,
+    },
+    /// A folder could not be changed: the account is offline, or the service did not take it.
+    FolderRefused {
+        account: AccountId,
+    },
     /// A chat could not be pinned or muted: the account is offline, or the server did
     /// not take it.
     ChatRefused {

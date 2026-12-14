@@ -8,21 +8,29 @@
 //! and after it in the chat, without closing the viewer; the top says which one of how
 //! many is on show.
 //!
+//! A right click on what is on show opens its menu: copy the picture, as a picture, for
+//! other programs (Command-C does the same), or send the message it came in on to other
+//! chats.
+//!
 //! It covers the window until it is closed: with Escape, with its button, or with a click
 //! beside the picture. The picture is one texture, made when the file is opened and dropped
-//! when the viewer closes; the pixels it was made from are let go as soon as it exists.
+//! when the viewer closes; the pixels it was made from are kept beside it, to be copied.
+
+use std::sync::Arc;
 
 use eframe::egui::{
-    self, Align, Align2, Color32, Context, Key, Layout, Rect, Sense, TextureHandle, TextureOptions, Ui, UiBuilder,
-    pos2, vec2,
+    self, Align, Align2, Color32, ColorImage, Context, Key, Layout, Rect, Sense, TextureHandle, TextureOptions, Ui,
+    UiBuilder, pos2, vec2,
 };
+use zapspace_model::Message;
 
 use super::icons::{self, Icon};
-use super::paint;
+use super::{menu, paint};
 use crate::film::Film;
 use crate::fonts;
 use crate::open::MediaKey;
 use crate::state::Model;
+use crate::theme::Palette;
 
 const BACKDROP: Color32 = Color32::from_rgb(0x0a, 0x0f, 0x12);
 const INK: Color32 = Color32::from_rgb(0xe9, 0xed, 0xef);
@@ -33,11 +41,19 @@ const MARGIN: f32 = 24.0;
 const CONTROLS: f32 = 44.0;
 /// How far an arrow key moves a film.
 const STEP_MS: u32 = 5_000;
+/// How long the top says the picture was copied.
+const COPIED_FOR: std::time::Duration = std::time::Duration::from_millis(1_800);
 
 /// What the viewer keeps between frames: the picture, as the graphics card has it.
 #[derive(Default)]
 pub struct State {
     shown: Option<(MediaKey, TextureHandle)>,
+    /// The pixels of the texture, for the clipboard.
+    pixels: Option<(MediaKey, Arc<ColorImage>)>,
+    /// The message of what is on show, when it can be sent on to other chats.
+    forwardable: Option<(MediaKey, Option<Message>)>,
+    /// When the picture was last copied: the top says so for a moment.
+    copied_at: Option<std::time::Instant>,
     film: Option<(MediaKey, Film)>,
     /// Where the next helper starts the film: one that ended is moved by starting it anew.
     resume_at: u32,
@@ -53,14 +69,21 @@ enum Outcome {
     Stay,
     Close,
     Save,
+    Forward(Box<Message>),
 }
 
-pub fn show(ctx: &Context, model: &mut Model, state: &mut State) {
+/// Shows what is open, if anything. Returns the message to send on to other chats, when
+/// its menu asked for that: the viewer is closed then, for the sheet that does it.
+pub fn show(ctx: &Context, model: &mut Model, state: &mut State) -> Option<Message> {
     let quiet = model.opened.quiet;
     let on_show = model.opened.viewer.as_ref().map(|viewer| viewer.key.clone());
     if state.place.as_ref().map(|(key, _)| key) != on_show.as_ref() {
-        state.place = on_show.zip(model.viewed_place());
+        state.place = on_show.clone().zip(model.viewed_place());
     }
+    if state.forwardable.as_ref().map(|(key, _)| key) != on_show.as_ref() {
+        state.forwardable = on_show.map(|key| (key, model.viewed_forwardable()));
+    }
+    let forwardable = state.forwardable.as_ref().and_then(|(_, message)| message.clone());
     let (place, total) = state.place.as_ref().map_or((0, 0), |(_, place)| *place);
     let (has_older, has_newer) = (place > 1, place < total);
     let mut step: Option<bool> = None;
@@ -69,7 +92,10 @@ pub fn show(ctx: &Context, model: &mut Model, state: &mut State) {
         state.film = None;
         state.resume_at = 0;
         state.place = None;
-        return;
+        state.pixels = None;
+        state.forwardable = None;
+        state.copied_at = None;
+        return None;
     };
     if state.film.as_ref().is_some_and(|(key, _)| *key != viewer.key) {
         state.film = None;
@@ -107,10 +133,19 @@ pub fn show(ctx: &Context, model: &mut Model, state: &mut State) {
     let mut film_click = false;
     if state.shown.as_ref().is_some_and(|(key, _)| *key != viewer.key) {
         state.shown = None;
+        state.pixels = None;
     }
     if let Some(image) = viewer.image.take() {
-        let texture = ctx.load_texture("viewer", image, TextureOptions::LINEAR);
+        let texture = ctx.load_texture("viewer", image.clone(), TextureOptions::LINEAR);
         state.shown = Some((viewer.key.clone(), texture));
+        state.pixels = Some((viewer.key.clone(), image));
+    }
+    let pixels = if is_film { None } else { state.pixels.as_ref().map(|(_, pixels)| pixels.clone()) };
+    let palette = Palette::of(ctx.global_style().visuals.dark_mode);
+    let mut copy = false;
+    let copied = state.copied_at.filter(|at| at.elapsed() < COPIED_FOR);
+    if let Some(at) = copied {
+        ctx.request_repaint_after(COPIED_FOR.saturating_sub(at.elapsed()));
     }
     let texture =
         film_texture.or_else(|| state.shown.as_ref().map(|(_, texture)| (texture.id(), texture.resolution_vec2())));
@@ -144,6 +179,20 @@ pub fn show(ctx: &Context, model: &mut Model, state: &mut State) {
                         Color32::WHITE,
                     );
                     let click = ui.interact(rect, ui.scope_id().with("picture"), Sense::click());
+                    if pixels.is_some() || forwardable.is_some() {
+                        menu::context(&click, &palette, menu::NARROW, |ui| {
+                            if pixels.is_some() && menu::item(ui, &palette, Icon::Copy, "Copiar imagem") {
+                                copy = true;
+                                ui.close();
+                            }
+                            if let Some(message) = &forwardable
+                                && menu::item(ui, &palette, Icon::Redo, "Encaminhar…")
+                            {
+                                outcome = Outcome::Forward(Box::new(message.clone()));
+                                ui.close();
+                            }
+                        });
+                    }
                     if is_film {
                         film_click = click.on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
                         if let Some(progress) = film_progress {
@@ -291,6 +340,11 @@ pub fn show(ctx: &Context, model: &mut Model, state: &mut State) {
                     outcome = Outcome::Save;
                 }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    if copied.is_some() {
+                        icons::draw_at(ui, 16.0, Icon::Check, INK);
+                        ui.label(egui::RichText::new("Imagem copiada").font(fonts::regular(13.0)).color(INK));
+                        ui.add_space(10.0);
+                    }
                     if total > 1 && place > 0 {
                         ui.label(
                             egui::RichText::new(format!("{place} de {total}")).font(fonts::regular(13.0)).color(WEAK),
@@ -303,6 +357,14 @@ pub fn show(ctx: &Context, model: &mut Model, state: &mut State) {
             if ui.input(|input| input.key_pressed(Key::Escape)) {
                 outcome = Outcome::Close;
             }
+            // Command-C (Control-C elsewhere) copies the picture, there being no text here: the
+            // system's shortcut comes as a copy, a key sent some other way as the key.
+            copy |= ui.input(|input| {
+                input.events.iter().any(|event| matches!(event, egui::Event::Copy))
+                    || input.events.iter().any(|event| {
+                        matches!(event, egui::Event::Key { key: Key::C, pressed: true, modifiers, .. } if modifiers.command)
+                    })
+            });
             // The arrows go from one to the next; with Shift, along a film.
             let (left, right, along) = ui.input(|input| {
                 (input.key_pressed(Key::ArrowLeft), input.key_pressed(Key::ArrowRight), input.modifiers.shift)
@@ -352,6 +414,11 @@ pub fn show(ctx: &Context, model: &mut Model, state: &mut State) {
             film.set_paused(!paused);
         }
     }
+    if copy && let Some(pixels) = &pixels {
+        ctx.copy_image(ColorImage::clone(pixels));
+        state.copied_at = Some(std::time::Instant::now());
+        ctx.request_repaint();
+    }
     match outcome {
         Outcome::Stay => {
             if let Some(newer) = step {
@@ -366,7 +433,16 @@ pub fn show(ctx: &Context, model: &mut Model, state: &mut State) {
             state.film = None;
         }
         Outcome::Save => model.save_viewed(),
+        Outcome::Forward(message) => {
+            model.opened.viewer = None;
+            model.opened.stepped = None;
+            state.place = None;
+            state.shown = None;
+            state.film = None;
+            return Some(*message);
+        }
     }
+    None
 }
 
 fn title(ui: &mut Ui, name: &str) {

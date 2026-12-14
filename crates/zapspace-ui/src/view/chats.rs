@@ -13,6 +13,7 @@ use super::paint;
 use super::rail;
 use crate::fonts;
 use crate::format;
+use zapspace_core::FolderChange;
 use zapspace_model::{AccountId, Jid, Timestamp};
 
 use crate::state::{AccountTab, ChatRow, Model, Scope, Show};
@@ -51,6 +52,12 @@ pub enum Action {
     DeleteChat(usize, Jid),
     /// Ask before leaving, closing and deleting a group of the list.
     EndGroup(usize, Jid),
+    /// Ask the name of a new folder of the account at this position, with this chat in it.
+    NewFolder(usize, Jid),
+    /// Ask a new name for a folder of the account at this position, by its id.
+    RenameFolder(usize, String),
+    /// Ask before deleting a folder of the account at this position.
+    DeleteFolder(usize, String),
 }
 
 /// What the menu of a row asked for.
@@ -63,6 +70,9 @@ enum RowAct {
     Details,
     Delete,
     EndGroup,
+    /// Put the chat in the folder of this id, or take it out.
+    Folder(String, bool),
+    NewFolder,
 }
 
 /// An hour, in milliseconds.
@@ -81,6 +91,16 @@ const STORIES_HEIGHT: f32 = 84.0;
 pub fn show(ui: &mut Ui, model: &mut Model, request: &mut Request) -> Option<Action> {
     let palette = Palette::of_ui(ui);
     let accent = model.scope_tab().map_or(palette.accent, |tab| account_color(tab.profile.color));
+    // The topics of a group take the place of the chats, wide whatever the list is kept as.
+    if let Some((tab, group)) = model.forum_shown() {
+        let back = forum_header(ui, model, tab, &group, &palette);
+        search(ui, model, request, &palette);
+        let asked = rows(ui, model, &palette, false);
+        if back {
+            model.close_forum();
+        }
+        return asked;
+    }
     if request.focus_search && request.narrow {
         // The search box is in the wide list.
         request.narrow = false;
@@ -100,10 +120,10 @@ pub fn show(ui: &mut Ui, model: &mut Model, request: &mut Request) -> Option<Act
     }
     attention(ui, model, &palette);
     search(ui, model, request, &palette);
-    filters(ui, model, &palette, accent);
+    let folder = filters(ui, model, &palette, accent);
     let post = stories(ui, model, &palette);
     let asked = rows(ui, model, &palette, false);
-    action.or(asked).or(post.map(|(account, made)| match made {
+    action.or(folder).or(asked).or(post.map(|(account, made)| match made {
         Made::Files => Action::PostStatus(account),
         Made::Words => Action::WriteStatus(account),
     }))
@@ -262,6 +282,41 @@ fn narrow_header(ui: &mut Ui, model: &Model, palette: &Palette) -> bool {
     let ink = if response.hovered() { palette.text } else { palette.weak };
     icons::draw(ui.painter(), button.center(), 16.0, Icon::ChevronRight, ink);
     response.on_hover_text("Mostrar nomes e mensagens").on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}
+
+/// The top of the topics of a group: the way back to the chats, the group's face and name,
+/// and how many topics it has. Returns whether the way back was taken.
+fn forum_header(ui: &mut Ui, model: &Model, tab: usize, group: &Jid, palette: &Palette) -> bool {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEADER_HEIGHT), Sense::hover());
+    let back = Rect::from_center_size(pos2(rect.left() + 26.0, rect.top() + 33.0), vec2(34.0, 34.0));
+    let response = ui.interact(back, ui.make_persistent_id("forum_back"), Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Voltar para as conversas"));
+    if response.hovered() {
+        ui.painter().rect_filled(back, 10.0, palette.hover);
+    }
+    let ink = if response.hovered() { palette.text } else { palette.weak };
+    icons::draw(ui.painter(), back.center(), 18.0, Icon::ChevronLeft, ink);
+    let account = &model.tabs[tab];
+    let row = account.chats.iter().find(|row| row.chat.jid == *group);
+    let center = pos2(back.right() + 8.0 + 20.0, back.center().y);
+    let face = model.faces.borrow_mut().get(ui.ctx(), &account.handle, group);
+    let painter = ui.painter();
+    match (face, row) {
+        (Some(texture), _) => paint::face(painter, center, 20.0, texture),
+        (None, Some(row)) => paint::avatar(painter, center, 20.0, row.tint, &row.initials),
+        (None, None) => paint::topic(painter, center, 20.0, 0),
+    }
+    let left = center.x + 20.0 + 11.0;
+    let room = rect.right() - 14.0 - left;
+    let title = row.map_or_else(|| "Grupo".to_owned(), |row| row.title.clone());
+    paint::ellipsized(painter, pos2(left, center.y - 9.0), &title, fonts::bold(17.0), palette.text, room);
+    let count = model.list.len();
+    let topics = if count == 1 { "1 tópico".to_owned() } else { format!("{count} tópicos") };
+    let under = format!("{topics} · {}", account.profile.label);
+    paint::ellipsized(painter, pos2(left, center.y + 11.0), &under, fonts::regular(12.5), palette.weak, room);
+    let escape = ui.input(|input| input.key_pressed(Key::Escape)) && !ui.ctx().egui_wants_keyboard_input();
+    response.on_hover_text("Voltar para as conversas").on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+        || (escape && model.current_chat().is_none())
 }
 
 /// Returns what the window is asked to open, and whether the list was asked to go narrow.
@@ -482,42 +537,127 @@ fn search(ui: &mut Ui, model: &mut Model, request: &mut Request, palette: &Palet
     }
 }
 
-fn filters(ui: &mut Ui, model: &mut Model, palette: &Palette, accent: Color32) {
-    let (outer, _) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::hover());
+/// One chip of the line above the list: a way of narrowing it, or a folder of an account.
+enum Chip {
+    Show(Show),
+    Folder(usize, String),
+}
+
+/// The chips that narrow the list, then the folders of the accounts in view. When they do not
+/// fit, the line slides sideways under the wheel. A folder's own menu renames or deletes it.
+fn filters(ui: &mut Ui, model: &mut Model, palette: &Palette, accent: Color32) -> Option<Action> {
     let unread = model.unread_in_scope();
-    let options = [
-        (Show::Everything, "Tudo".to_owned()),
+    let mut chips = vec![
+        (Chip::Show(Show::Everything), "Tudo".to_owned(), model.folder.is_none() && model.show == Show::Everything),
         (
-            Show::Unread,
+            Chip::Show(Show::Unread),
             if unread > 0 { format!("Não lidas {}", format::badge_text(unread)) } else { "Não lidas".to_owned() },
+            model.folder.is_none() && model.show == Show::Unread,
         ),
-        (Show::Groups, "Grupos".to_owned()),
+        (Chip::Show(Show::Groups), "Grupos".to_owned(), model.folder.is_none() && model.show == Show::Groups),
     ];
-    let mut x = outer.left() + 14.0;
+    // With more than one account in view, a folder carries the colour of its own.
+    let mixed = model.scope == Scope::All && model.tabs.len() > 1;
+    let shown = model.folder_shown().map(|(tab, folder)| (tab, folder.id.clone()));
+    for (tab, folder) in model.folders_in_scope() {
+        let selected = shown.as_ref().is_some_and(|(at, id)| *at == tab && *id == folder.id);
+        chips.push((Chip::Folder(tab, folder.id.clone()), folder.name.clone(), selected));
+    }
     let mut chosen = None;
-    for (show, label) in options {
-        let selected = model.show == show;
-        let (color, fill) = if selected {
-            (palette.chip_text(accent), palette.chip_fill(accent))
+    let mut asked = None;
+    // The wheel of a mouse turns up and down: over this line it slides it sideways.
+    let line = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), 42.0));
+    let over = ui.rect_contains_pointer(line);
+    let output = egui::ScrollArea::horizontal()
+        .id_salt("filters")
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+        .show(ui, |ui| {
+            let turned = ui.input(|input| input.smooth_scroll_delta.y);
+            if over && turned != 0.0 {
+                ui.scroll_with_delta(vec2(turned, 0.0));
+                ui.input_mut(|input| input.smooth_scroll_delta.y = 0.0);
+            }
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.add_space(6.0);
+                for (index, (chip, label, selected)) in chips.iter().enumerate() {
+                    let (color, fill) = if *selected {
+                        (palette.chip_text(accent), palette.chip_fill(accent))
+                    } else {
+                        (palette.weak, palette.raised)
+                    };
+                    let dot = match chip {
+                        Chip::Folder(tab, _) if mixed => Some(account_color(model.tabs[*tab].profile.color)),
+                        _ => None,
+                    };
+                    let font = if *selected { fonts::semibold(13.0) } else { fonts::medium(13.0) };
+                    let galley = ui.painter().layout_no_wrap(label.clone(), font, color);
+                    let lead = if dot.is_some() { 14.0 } else { 0.0 };
+                    let (rect, response) =
+                        ui.allocate_exact_size(vec2(galley.size().x + 28.0 + lead, 42.0), Sense::click());
+                    let rect = Rect::from_center_size(rect.center(), vec2(rect.width(), 30.0));
+                    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    response.widget_info(|| WidgetInfo::selected(Role::Button, true, *selected, label.clone()));
+                    let fill = if response.hovered() && !*selected { palette.selected } else { fill };
+                    ui.painter().rect_filled(rect, 15.0, fill);
+                    if let Some(dot) = dot {
+                        ui.painter().circle_filled(pos2(rect.left() + 17.0, rect.center().y), 4.0, dot);
+                    }
+                    let at = pos2(
+                        rect.center().x + lead / 2.0 - galley.size().x / 2.0,
+                        rect.center().y - galley.size().y / 2.0,
+                    );
+                    ui.painter().galley(at, galley, color);
+                    if response.clicked() {
+                        chosen = Some(index);
+                    }
+                    if let Chip::Folder(tab, id) = chip {
+                        menu::context(&response, palette, menu::NARROW, |ui| {
+                            if menu::item(ui, palette, Icon::Pencil, "Renomear pasta…") {
+                                asked = Some(Action::RenameFolder(*tab, id.clone()));
+                                ui.close();
+                            }
+                            if menu::danger(ui, palette, Icon::Trash, "Apagar pasta…") {
+                                asked = Some(Action::DeleteFolder(*tab, id.clone()));
+                                ui.close();
+                            }
+                        });
+                    }
+                }
+                ui.add_space(6.0);
+            });
+        });
+    // Where more of the line is hidden, its edge fades into the panel.
+    let (shown, whole, offset) = (output.inner_rect, output.content_size.x, output.state.clamped_offset().x);
+    let painter = ui.painter_at(shown);
+    let fade = |from: f32, to: f32| {
+        let mut mesh = egui::Mesh::default();
+        let rect = Rect::from_x_y_ranges(from.min(to)..=from.max(to), shown.y_range());
+        let (left, right) = if from < to {
+            (palette.panel.gamma_multiply(0.0), palette.panel)
         } else {
-            (palette.weak, palette.raised)
+            (palette.panel, palette.panel.gamma_multiply(0.0))
         };
-        let font = if selected { fonts::semibold(13.0) } else { fonts::medium(13.0) };
-        let galley = ui.painter().layout_no_wrap(label.clone(), font, color);
-        let rect = Rect::from_min_size(pos2(x, outer.center().y - 15.0), vec2(galley.size().x + 28.0, 30.0));
-        let response = ui.interact(rect, ui.make_persistent_id(("filter", show as u8)), Sense::click());
-        response.widget_info(|| WidgetInfo::selected(Role::Button, true, selected, label.clone()));
-        let fill = if response.hovered() && !selected { palette.selected } else { fill };
-        ui.painter().rect_filled(rect, 15.0, fill);
-        ui.painter().galley(rect.center() - galley.size() / 2.0, galley, color);
-        if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-            chosen = Some(show);
-        }
-        x = rect.right() + 8.0;
+        mesh.colored_vertex(rect.left_top(), left);
+        mesh.colored_vertex(rect.right_top(), right);
+        mesh.colored_vertex(rect.right_bottom(), right);
+        mesh.colored_vertex(rect.left_bottom(), left);
+        mesh.add_triangle(0, 1, 2);
+        mesh.add_triangle(0, 2, 3);
+        painter.add(mesh);
+    };
+    if offset + shown.width() < whole - 1.0 {
+        fade(shown.right() - 32.0, shown.right());
     }
-    if let Some(show) = chosen {
-        model.set_show(show);
+    if offset > 1.0 {
+        fade(shown.left() + 32.0, shown.left());
     }
+    match chosen.map(|index| &chips[index].0) {
+        Some(Chip::Show(show)) => model.set_show(*show),
+        Some(Chip::Folder(tab, id)) => model.set_folder(*tab, id),
+        None => {}
+    }
+    asked
 }
 
 // ---------------------------------------------------------------------------
@@ -531,7 +671,8 @@ fn rows(ui: &mut Ui, model: &mut Model, palette: &Palette, narrow: bool) -> Opti
         }
         return None;
     }
-    let mixed = model.scope == Scope::All && model.tabs.len() > 1;
+    // The topics of a group are all of the one account the group is of.
+    let mixed = model.scope == Scope::All && model.tabs.len() > 1 && model.forum.is_none();
     let mut open = None;
     let mut asked = None;
     let now = Timestamp::now();
@@ -544,7 +685,11 @@ fn rows(ui: &mut Ui, model: &mut Model, palette: &Palette, narrow: bool) -> Opti
             for position in range {
                 let entry = model.list[position];
                 let (tab, row) = model.entry(entry);
-                let selected = model.is_open(entry.tab, &row.chat.jid);
+                // A group with topics is where the topic on screen is.
+                let selected = model.is_open(entry.tab, &row.chat.jid)
+                    || model
+                        .current_chat()
+                        .is_some_and(|(open, jid)| open == entry.tab && jid.forum().as_ref() == Some(&row.chat.jid));
                 let face = model.faces.borrow_mut().get(ui.ctx(), &tab.handle, &row.chat.jid);
                 let response = if narrow {
                     // Named only to whoever puts the pointer on the face.
@@ -568,7 +713,8 @@ fn rows(ui: &mut Ui, model: &mut Model, palette: &Palette, narrow: bool) -> Opti
         },
     );
     if let Some((tab, jid)) = open {
-        model.open_chat(tab, &jid);
+        let forum = model.tabs[tab].chats.iter().any(|row| row.chat.jid == jid && is_forum(&row.chat));
+        if forum { model.open_forum(tab, &jid) } else { model.open_chat(tab, &jid) }
     }
     let (tab, jid, act) = asked?;
     match act {
@@ -579,8 +725,24 @@ fn rows(ui: &mut Ui, model: &mut Model, palette: &Palette, narrow: bool) -> Opti
         RowAct::Details => return Some(Action::Details(tab, jid)),
         RowAct::Delete => return Some(Action::DeleteChat(tab, jid)),
         RowAct::EndGroup => return Some(Action::EndGroup(tab, jid)),
+        RowAct::Folder(id, inside) => model.change_folder(tab, FolderChange::Chat { id, chat: jid, inside }),
+        RowAct::NewFolder => return Some(Action::NewFolder(tab, jid)),
     }
     None
+}
+
+/// A group whose talk is sorted into topics, which opens as their list.
+fn is_forum(chat: &zapspace_model::Chat) -> bool {
+    chat.flags.has(zapspace_model::ChatFlags::FORUM) && !chat.jid.is_topic() && chat.jid.is_telegram()
+}
+
+/// The face of a chat: its picture, else its initials; a topic of a group has a sign of its own.
+fn paint_face(painter: &egui::Painter, center: egui::Pos2, radius: f32, row: &ChatRow, face: Option<egui::TextureId>) {
+    match face {
+        _ if row.chat.jid.is_topic() => paint::topic(painter, center, radius, row.tint),
+        Some(texture) => paint::face(painter, center, radius, texture),
+        None => paint::avatar(painter, center, radius, row.tint, &row.initials),
+    }
 }
 
 /// The menu of a chat in the list, on a right click: who it is, then what can be done to it
@@ -595,6 +757,8 @@ fn row_menu(
 ) -> Option<RowAct> {
     let chat = &row.chat;
     let group = chat.is_group;
+    // A topic is silenced and read on its own; the rest is its group's.
+    let topic = chat.jid.is_topic();
     let mut act = None;
 
     menu_head(ui, tab, row, face, palette);
@@ -603,7 +767,7 @@ fn row_menu(
         act = Some(RowAct::Read);
     }
     let (pin_label, pinned) = if chat.pinned { ("Desafixar", false) } else { ("Fixar no topo", true) };
-    if menu::item(ui, palette, Icon::Pin, pin_label) {
+    if !topic && menu::item(ui, palette, Icon::Pin, pin_label) {
         act = Some(RowAct::Pin(pinned));
     }
     let details = match format::chat_kind(chat) {
@@ -612,16 +776,36 @@ fn row_menu(
         _ if group => "Dados do grupo",
         _ => "Dados do contato",
     };
-    if menu::item(ui, palette, Icon::Info, details) {
+    if !topic && menu::item(ui, palette, Icon::Info, details) {
         act = Some(RowAct::Details);
     }
-    menu::rule(ui, palette);
+    // A topic with nothing unread has nothing above the silencing.
+    if !topic || chat.unread > 0 {
+        menu::rule(ui, palette);
+    }
     if chat.is_muted(now) {
         if menu::item(ui, palette, Icon::Bell, "Reativar som") {
             act = Some(RowAct::Ring);
         }
     } else if let Some(millis) = mute_choices(ui, palette) {
         act = Some(RowAct::Mute(millis));
+    }
+    if topic {
+        return act;
+    }
+    // The folders of the account, each ticked when the chat is in it.
+    if tab.profile.channel.caps().folders {
+        menu::rule(ui, palette);
+        menu::note(ui, palette, "Pastas");
+        for folder in &tab.folders {
+            let inside = folder.holds(chat, now);
+            if menu::choice(ui, palette, &folder.name, inside, true) {
+                act = Some(RowAct::Folder(folder.id.clone(), !inside));
+            }
+        }
+        if menu::item(ui, palette, Icon::Folder, "Nova pasta…") {
+            act = Some(RowAct::NewFolder);
+        }
     }
     menu::rule(ui, palette);
     // It cannot be undone: the window asks first, and says what goes with it.
@@ -643,15 +827,18 @@ fn menu_head(ui: &mut Ui, tab: &AccountTab, row: &ChatRow, face: Option<egui::Te
     let (rect, _) = ui.allocate_exact_size(vec2(menu::WIDE, 52.0), Sense::hover());
     let painter = ui.painter();
     let center = pos2(rect.left() + 10.0 + RADIUS, rect.center().y);
-    match face {
-        Some(texture) => paint::face(painter, center, RADIUS, texture),
-        None => paint::avatar(painter, center, RADIUS, row.tint, &row.initials),
-    }
+    paint_face(painter, center, RADIUS, row, face);
     let left = rect.left() + 10.0 + 2.0 * RADIUS + 11.0;
     let room = rect.right() - left - 8.0;
     let name = paint::ellipsis_galley(painter, &row.title, fonts::semibold(14.5), palette.text, room);
     painter.galley(pos2(left, rect.center().y - 18.0), name, palette.text);
-    let kind = if row.chat.is_group { "Grupo" } else { "Conversa" };
+    let kind = if row.chat.jid.is_topic() {
+        "Tópico"
+    } else if row.chat.is_group {
+        "Grupo"
+    } else {
+        "Conversa"
+    };
     let account = account_color(tab.profile.color);
     let under = format!("{kind} · {}", tab.profile.label);
     painter.circle_filled(pos2(left + 4.0, rect.center().y + 9.0), 4.0, account);
@@ -756,10 +943,7 @@ fn paint_face_row(
         painter.rect_filled(rect, 0.0, background);
     }
     let avatar = rect.center();
-    match face {
-        Some(texture) => paint::face(painter, avatar, AVATAR_RADIUS, texture),
-        None => paint::avatar(painter, avatar, AVATAR_RADIUS, row.tint, &row.initials),
-    }
+    paint_face(painter, avatar, AVATAR_RADIUS, row, face);
     if mixed {
         paint::dot(painter, avatar + vec2(17.5, 17.5), 6.0, account, background);
     }
@@ -811,10 +995,7 @@ fn paint_row(
     }
 
     let avatar = pos2(rect.left() + 14.0 + AVATAR_RADIUS, rect.center().y);
-    match face {
-        Some(texture) => paint::face(painter, avatar, AVATAR_RADIUS, texture),
-        None => paint::avatar(painter, avatar, AVATAR_RADIUS, row.tint, &row.initials),
-    }
+    paint_face(painter, avatar, AVATAR_RADIUS, row, face);
     if mixed {
         // Whose chat it is, even before reading the name: the account's colour on the avatar's corner.
         paint::dot(painter, avatar + vec2(17.5, 17.5), 6.0, account, background);
@@ -871,12 +1052,16 @@ fn paint_row(
     // What kind of chat it is, where the service has more kinds than people and groups.
     let channel = chat.jid.is_channel();
     let program = !channel && chat.flags.has(zapspace_model::ChatFlags::BOT);
+    // A closed topic: only who runs the group writes in it.
+    let closed = chat.jid.is_topic() && chat.flags.has(zapspace_model::ChatFlags::READ_ONLY);
     for (shown, icon) in [
         (foreign, icons::of_channel(tab.profile.channel)),
         (chat.pinned, Icon::Pin),
         (muted, Icon::Muted),
         (channel, Icon::Megaphone),
         (program, Icon::Robot),
+        (is_forum(chat), Icon::Hash),
+        (closed, Icon::Lock),
     ] {
         if shown {
             icons::draw(painter, pos2(right - 6.0, second_line), 13.0, icon, palette.weak);

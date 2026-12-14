@@ -491,6 +491,9 @@ impl eframe::App for ZapApp {
                     self.model.open_chat(tab, &jid);
                     self.dialogs.ask_end_group(&mut self.model);
                 }
+                Some(chats::Action::NewFolder(tab, jid)) => self.dialogs.new_folder(tab, jid),
+                Some(chats::Action::RenameFolder(tab, id)) => self.dialogs.rename_folder(&self.model, tab, id),
+                Some(chats::Action::DeleteFolder(tab, id)) => self.dialogs.ask_delete_folder(tab, id),
                 Some(chats::Action::PostStatus(account)) => {
                     let target = Model::status_target(account);
                     // A script cannot use the system's window: in a demonstration the
@@ -572,7 +575,9 @@ impl eframe::App for ZapApp {
         if !self.dialogs.is_open() && self.model.opened.viewer.is_none() {
             status::show(&ctx, &mut self.model, &mut self.status);
         }
-        viewer::show(&ctx, &mut self.model, &mut self.viewer);
+        if let Some(message) = viewer::show(&ctx, &mut self.model, &mut self.viewer) {
+            self.forward.open(vec![message]);
+        }
         // A sound that plays moves its bars; a file on its way is waited for.
         if self.model.opened.tick() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));

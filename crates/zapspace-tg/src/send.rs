@@ -12,7 +12,7 @@ use zapspace_wa::{Command, Event, Reply, SendRefusal};
 
 use crate::convert;
 use crate::media::Note;
-use crate::peers::{channel_dialog_id, dialog_id};
+use crate::peers::{GENERAL, channel_dialog_id, dialog_id};
 use crate::session::Ctx;
 use crate::wire::Wire;
 
@@ -125,12 +125,20 @@ async fn one<W: Wire>(ctx: &Ctx<W>, command: Command) -> Result<Sent, Failure> {
     }
 }
 
-fn answering(reply: Option<&Reply>) -> Option<tl::enums::InputReplyTo> {
-    let number = convert::number_of(&reply?.quote.id)?;
+/// The topic a message to a chat goes under, when the chat is a topic other than "General":
+/// what is under no topic is in that one.
+fn topic_of(chat: &Jid) -> Option<i32> {
+    chat.topic_number().filter(|topic| *topic != GENERAL)
+}
+
+/// What a message answers: the message picked, inside the topic it is written in.
+fn answering(chat: &Jid, reply: Option<&Reply>) -> Option<tl::enums::InputReplyTo> {
+    let answered = reply.and_then(|reply| convert::number_of(&reply.quote.id));
+    let topic = topic_of(chat);
     Some(
         tl::types::InputReplyToMessage {
-            reply_to_msg_id: number,
-            top_msg_id: None,
+            reply_to_msg_id: answered.or(topic)?,
+            top_msg_id: topic,
             reply_to_peer_id: None,
             quote_text: None,
             quote_entities: None,
@@ -158,7 +166,7 @@ async fn text_message<W: Wire>(
         background: false,
         clear_draft: true,
         peer,
-        reply_to: answering(reply.as_ref()),
+        reply_to: answering(chat, reply.as_ref()),
         message: text,
         random_id: random_id(id),
         reply_markup: None,
@@ -197,7 +205,7 @@ async fn with_media<W: Wire>(
         invert_media: false,
         allow_paid_floodskip: false,
         peer,
-        reply_to: None,
+        reply_to: answering(chat, None),
         media,
         message: caption,
         random_id: random_id(id),
@@ -257,7 +265,7 @@ async fn forward<W: Wire>(
         id: vec![note.message],
         random_id: vec![random_id(id)],
         to_peer,
-        top_msg_id: None,
+        top_msg_id: topic_of(chat),
         reply_to: None,
         schedule_date: None,
         schedule_repeat_period: None,

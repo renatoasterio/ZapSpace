@@ -144,9 +144,12 @@ impl<W: Wire> Telling<'_, W> {
             }
             Update::DeleteChannelMessages(gone) => {
                 let Some(chat) = self.book.channel(gone.channel_id) else { return };
-                let ids = gone.messages.iter().map(|id| convert::id_of(*id)).collect();
-                let committed = self.promise();
-                self.tell(Event::Gone { chat: Some(chat), ids, committed }).await;
+                let ids: Vec<_> = gone.messages.iter().map(|id| convert::id_of(*id)).collect();
+                // Which topic of a group they were in is not said: they go from each.
+                for chat in self.split(chat) {
+                    let committed = self.promise();
+                    self.tell(Event::Gone { chat: Some(chat), ids: ids.clone(), committed }).await;
+                }
             }
             Update::ReadHistoryOutbox(read) => {
                 let Some(chat) = self.book.jid(&read.peer) else { return };
@@ -154,7 +157,9 @@ impl<W: Wire> Telling<'_, W> {
             }
             Update::ReadChannelOutbox(read) => {
                 let Some(chat) = self.book.channel(read.channel_id) else { return };
-                self.read_by_them(chat, read.max_id).await;
+                for chat in self.split(chat) {
+                    self.read_by_them(chat, read.max_id).await;
+                }
             }
             Update::ReadHistoryInbox(read) => {
                 let Some(chat) = self.book.jid(&read.peer) else { return };
@@ -162,7 +167,23 @@ impl<W: Wire> Telling<'_, W> {
             }
             Update::ReadChannelInbox(read) => {
                 let Some(chat) = self.book.channel(read.channel_id) else { return };
-                self.read_by_me(chat, read.max_id, read.still_unread_count).await;
+                // A group with topics is read topic by topic.
+                if !self.is_forum(&chat) {
+                    self.read_by_me(chat, read.max_id, read.still_unread_count).await;
+                }
+            }
+            Update::ReadChannelDiscussionInbox(read) => {
+                let Some(chat) = self.book.channel(read.channel_id) else { return };
+                if !self.is_forum(&chat) {
+                    return;
+                }
+                let topic = crate::peers::place(chat, Some(read.top_msg_id), self.book);
+                let newest = self.ctx.state().newest.get(&topic).copied().unwrap_or(0);
+                self.ctx.state().read_inbox.insert(topic.clone(), read.read_max_id);
+                // How much is left unread is not said: only that nothing is, when that is so.
+                if read.read_max_id >= newest {
+                    self.meta(ChatMeta { unread: Some(0), ..ChatMeta::new(topic) }).await;
+                }
             }
             Update::UserTyping(typing) => {
                 self.typing(Jid::tg_user(typing.user_id), None, &typing.action).await;
@@ -172,10 +193,12 @@ impl<W: Wire> Telling<'_, W> {
             }
             Update::ChannelUserTyping(typing) => {
                 let Some(chat) = self.book.channel(typing.channel_id) else { return };
+                let chat = crate::peers::place(chat, typing.top_msg_id, self.book);
                 self.typing(chat, Some(&typing.from_id), &typing.action).await;
             }
             Update::MessageReactions(update) => {
                 let Some(chat) = self.book.jid(&update.peer) else { return };
+                let chat = crate::peers::place(chat, update.top_msg_id, self.book);
                 let change = MessageChange {
                     id: convert::id_of(update.msg_id),
                     by: chat.clone(),
@@ -198,8 +221,15 @@ impl<W: Wire> Telling<'_, W> {
                 self.changes(vec![change]).await;
             }
             Update::NotifySettings(update) => {
-                let tl::enums::NotifyPeer::Peer(peer) = &update.peer else { return };
-                let Some(chat) = self.book.jid(&peer.peer) else { return };
+                let chat = match &update.peer {
+                    tl::enums::NotifyPeer::Peer(peer) => self.book.jid(&peer.peer),
+                    tl::enums::NotifyPeer::NotifyForumTopic(topic) => self
+                        .book
+                        .jid(&topic.peer)
+                        .map(|chat| crate::peers::place(chat, Some(topic.top_msg_id), self.book)),
+                    _ => None,
+                };
+                let Some(chat) = chat else { return };
                 let muted = muted_until(&update.notify_settings);
                 self.meta(ChatMeta { muted_until: Some(muted), ..ChatMeta::new(chat) }).await;
             }
@@ -214,10 +244,23 @@ impl<W: Wire> Telling<'_, W> {
                     self.meta(ChatMeta { archived: Some(moved.folder_id == 1), ..ChatMeta::new(chat) }).await;
                 }
             }
+            // Read again whole: a change says little, and the peers of a folder come with it.
+            Update::DialogFilter(_) | Update::DialogFilterOrder(_) | Update::DialogFilters => {
+                let _ = crate::folders::read(self.ctx).await;
+            }
             Update::PhoneCall(update) => call::heard(self.ctx, &update.phone_call),
             Update::PhoneCallSignalingData(update) => call::signal(self.ctx, update.phone_call_id, update.data.clone()),
             _ => {}
         }
+    }
+
+    fn is_forum(&self, chat: &Jid) -> bool {
+        chat.server() == Jid::TG_SUPER && chat.tg_id().is_some_and(|id| self.book.forum(id))
+    }
+
+    /// A group with topics as the topics known of it; any other chat as itself.
+    fn split(&self, chat: Jid) -> Vec<Jid> {
+        if self.is_forum(&chat) { self.ctx.state().topics_of(&chat) } else { vec![chat] }
     }
 
     async fn read_by_them(&mut self, chat: Jid, through: i32) {

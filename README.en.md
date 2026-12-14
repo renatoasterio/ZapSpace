@@ -29,7 +29,7 @@ Written in Rust, with no Electron and no browser: it opens fast and uses little 
 
 ZapSpace is a desktop WhatsApp client (macOS, Windows and Linux) made for people who answer on more than one number. Instead of one browser per account, or switching profiles all day, every number stays connected at the same time in a single app:
 
-- **Telegram too.** A personal Telegram account becomes one more account, through the Telegram API: private chats, groups, channels and bots in the same list as your WhatsApp numbers, voice and video calls with one person, and a list without the "joined Telegram" notices or deleted accounts. See [Telegram](docs/TELEGRAM.md) (in Portuguese).
+- **Telegram too.** A personal Telegram account becomes one more account, through the Telegram API: private chats, groups (a group with topics opens into its topics, each one a chat of its own), channels and bots in the same list as your WhatsApp numbers, voice and video calls with one person, and a list without the "joined Telegram" notices or deleted accounts. See [Telegram](docs/TELEGRAM.md) (in Portuguese).
 - **All accounts in one list.** Chats from every number appear together, each tagged with its account's name and color. One click narrows the list to a single number.
 - **You cannot answer from the wrong number without noticing.** The header says which account you are writing from, the text box repeats it, and your bubbles take the account's color.
 - **Native and light.** One Rust process. In demo mode, with three accounts and a chat open, the window uses about 68 MiB of memory and no CPU while idle.
@@ -41,10 +41,10 @@ ZapSpace is a desktop WhatsApp client (macOS, Windows and Linux) made for people
 | | |
 | --- | --- |
 | **Accounts** | Several accounts connected at once, linked by QR code or pairing code; a name, a color and a **message sound** per account; pause, reconnect, remove |
-| **Chats** | Unified list that **shrinks to faces only** (privacy while sharing your screen), All / Unread / Groups filters, unlimited pins, mute, a draft per chat, start a chat from a phone number; a **right-click menu** on the list (mark as read, pin, mute, info, delete) and, on a group, **leave and delete the group** |
+| **Chats** | Unified list that **shrinks to faces only** (privacy while sharing your screen), All / Unread / Groups filters, **Telegram folders and WhatsApp lists** (kept in sync with the phone), unlimited pins, mute, a draft per chat, start a chat from a phone number; a **right-click menu** on the list (mark as read, pin, mute, info, delete) and, on a group, **leave and delete the group** |
 | **Search** | Search the chat list, and **search inside a chat (⌘F)** through its whole history, ignoring accents and case |
-| **Messages** | Text, **reply quoting a message** (double-click or drag it to the right), emoji reactions (full searchable list), edit, forward or **delete for everyone, several at once**, **@** mentions in groups (in an attachment's caption too), **send a contact card**, see **who read** a message you sent, clickable links |
-| **Media** | Photos, videos, audio and documents, with drag-and-drop and paste; a viewer that **steps through a chat's media with the arrow keys**; a **photo editor** (crop, rotate, draw, arrows, text, blur); a media gallery per chat |
+| **Messages** | Text, **reply quoting a message** (double-click or drag it to the right), emoji reactions (full searchable list), edit, forward or **delete for everyone, several at once**, **@** mentions in groups (in an attachment's caption too), **send a contact card**, see **who read** a message you sent, clickable links; **notices from stores and companies** (order, shipping, tracking, with the links of their buttons) and the company's verified name in place of its number |
+| **Media** | Photos, videos, audio and documents, with drag-and-drop and paste; a viewer that **steps through a chat's media with the arrow keys** and, on a right click, **copies or forwards** the open picture; a **photo editor** (crop, rotate, draw, arrows, text, blur); a media gallery per chat |
 | **Voice and video** | Voice notes recorded from the microphone, with a listen-before-sending step; audio and video play inside the window, and video has **pause and a timeline** to jump to any point |
 | **Stickers** | One library for all accounts, make a sticker from any picture, keep the ones you receive |
 | **Calls** | Voice and video calls through the computer's webcam and microphone, one at a time, **group calls included** (up to eight videos side by side); **echo cancellation**, noise suppression and level control on the microphone |
@@ -171,7 +171,7 @@ cargo build --release --locked -p zapspace-ui -p zapspace-webcam
 ```
 
 ```bash
-packaging/linux/build-deb.sh 0.3.0 target/release target/installer
+packaging/linux/build-deb.sh 0.3.1 target/release target/installer
 ```
 
 ### Link a number

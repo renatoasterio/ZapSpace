@@ -17,6 +17,7 @@ mod convert;
 mod engine_tests;
 #[cfg(test)]
 mod fixtures;
+mod folders;
 mod login;
 mod media;
 mod peers;

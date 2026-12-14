@@ -22,8 +22,8 @@ pub use account::{
 };
 pub use channel::{Capabilities, Channel};
 pub use chat::{
-    Chat, ChatFilter, ChatFlags, ChatMeta, ContactInfo, Cursor, LinkPreview, MessagePage, Origin, SearchHit,
-    StoredMessage,
+    Chat, ChatFilter, ChatFlags, ChatMeta, ContactInfo, Cursor, Folder, FolderRules, LinkPreview, MessagePage, Origin,
+    SearchHit, StoredMessage,
 };
 pub use ids::{AccountId, Jid, MessageId, Timestamp};
 pub use media::{FetchError, MediaInfo, MediaPart, OutgoingMedia, sticker_sound_path};

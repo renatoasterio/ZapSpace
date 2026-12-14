@@ -79,6 +79,9 @@ const AVATARS_PER_RUN: usize = 600;
 
 /// The most hidden phone numbers looked up when an account connects.
 const HIDDEN_NUMBERS_AT_ONCE: usize = 4000;
+/// Chats shown as a bare number whose names are asked of the server at each start:
+/// the newest ones, which is where a store's order updates are.
+const NAMELESS_AT_ONCE: usize = 200;
 
 /// Set in the archive once the address book was asked for, so that it is asked once.
 const ADDRESS_BOOK_ASKED: &str = "contacts.address_book_asked";
@@ -184,7 +187,41 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// How long what a person posts as their status is kept, and shown.
 pub const STORY_LIFE: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// A change to the account's folders, made on the service.
+#[derive(Clone, PartialEq, Eq)]
+pub enum FolderChange {
+    /// Make a folder called `name` with `chat` in it (`id` is `None`), or rename one.
+    Save {
+        id: Option<String>,
+        name: String,
+        chat: Option<Jid>,
+    },
+    Delete {
+        id: String,
+    },
+    /// Put a chat in a folder, or take it out.
+    Chat {
+        id: String,
+        chat: Jid,
+        inside: bool,
+    },
+}
+
+impl std::fmt::Debug for FolderChange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Save { id, .. } => f.debug_struct("Save").field("id", id).finish_non_exhaustive(),
+            Self::Delete { id } => f.debug_struct("Delete").field("id", id).finish(),
+            Self::Chat { id, inside, .. } => {
+                f.debug_struct("Chat").field("id", id).field("inside", inside).finish_non_exhaustive()
+            }
+        }
+    }
+}
+
 pub(crate) enum Cmd {
+    /// Change the account's folders.
+    Folder(FolderChange),
     SendText {
         chat: Jid,
         id: MessageId,
@@ -661,6 +698,17 @@ impl AccountHandle {
         let _ = self.commands.send(Cmd::Call(Box::new(Command::MuteCall { id: id.to_owned(), muted })));
     }
 
+    /// Changes the account's folders on the service. What it takes comes back as
+    /// [`Event::FoldersChanged`]; [`Event::FolderRefused`] says when it did not.
+    pub fn change_folder(&self, change: FolderChange) {
+        let _ = self.commands.send(Cmd::Folder(change));
+    }
+
+    /// The account's folders as they were last told, in order.
+    pub fn folders(&self) -> Vec<zapspace_model::Folder> {
+        self.archive().folders().unwrap_or_default()
+    }
+
     /// Mutes a chat until `until` ([`Timestamp::MAX`] for good), or, with `None`, lets it
     /// ring again. Answered like [`AccountHandle::pin_chat`].
     pub fn mute_chat(&self, chat: &Jid, until: Option<Timestamp>) {
@@ -924,6 +972,7 @@ impl Actor {
                 Some(Cmd::Settings) => self.settings(None),
                 Some(Cmd::ChangeSetting { change }) => self.change_setting(None, change),
                 Some(Cmd::SetChat { meta }) => self.refuse_chat(meta.jid),
+                Some(Cmd::Folder(_)) => self.refuse_folder(),
                 Some(Cmd::Pin { chat, pinned }) => self.pin_here(None, chat, pinned).await,
                 // Nothing rings while the account is away.
                 Some(Cmd::RejectCall { .. }) => {}
@@ -986,6 +1035,7 @@ impl Actor {
                 Some(Cmd::Settings) => self.settings(None),
                 Some(Cmd::ChangeSetting { change }) => self.change_setting(None, change),
                     Some(Cmd::SetChat { meta }) => self.refuse_chat(meta.jid),
+                    Some(Cmd::Folder(_)) => self.refuse_folder(),
                     Some(Cmd::Pin { chat, pinned }) => self.pin_here(None, chat, pinned).await,
                     Some(Cmd::RejectCall { .. }) => {}
                     Some(Cmd::Call(command)) => self.refuse_call(*command),
@@ -1172,6 +1222,10 @@ impl Actor {
             }
             Cmd::SetChat { meta } => {
                 self.set_chat(live, meta);
+                None
+            }
+            Cmd::Folder(change) => {
+                self.change_folder(live, change);
                 None
             }
             Cmd::Pin { chat, pinned } => {
@@ -1679,6 +1733,11 @@ impl Actor {
                 messages.iter_mut().for_each(|message| self.at_home(&mut message.chat))
             }
             WaEvent::Chats(metas) => metas.iter_mut().for_each(|meta| self.at_home(&mut meta.jid)),
+            WaEvent::Folders(folders) => {
+                for folder in folders {
+                    folder.chats.iter_mut().chain(folder.left_out.iter_mut()).for_each(|chat| self.at_home(chat));
+                }
+            }
             WaEvent::Call(call) => self.at_home(&mut call.from),
             WaEvent::CallPeople { people, .. } => people.iter_mut().for_each(|person| self.at_home(&mut person.who)),
             WaEvent::Changes { changes, .. } => changes.iter_mut().for_each(|change| self.at_home(&mut change.chat)),
@@ -1705,6 +1764,7 @@ impl Actor {
                 self.on_messages(live, origin, messages, committed).await;
             }
             WaEvent::Chats(metas) => self.on_chats(metas).await,
+            WaEvent::Folders(folders) => self.on_folders(folders).await,
             WaEvent::Call(call) => self.shared.emit(Event::Call { account: self.shared.id, call }),
             WaEvent::CallPeople { id, people } => {
                 self.shared.emit(Event::CallPeople { account: self.shared.id, id, people });
@@ -1916,7 +1976,8 @@ impl Actor {
     }
 
     /// Once per run, when the account connects: finds the phone numbers behind the
-    /// addresses that hide them, and, for an account that knows nobody's saved name,
+    /// addresses that hide them, the names of the companies among the chats that show
+    /// only a number, and, for an account that knows nobody's saved name,
     /// asks for the address book. That one is asked once in the life of the archive:
     /// an account whose phone has no contacts saved is not asked at every start.
     async fn meet_people(&mut self, live: &mut Live) {
@@ -1929,15 +1990,21 @@ impl Actor {
         let found = self
             .blocking(|archive| {
                 let hidden = archive.hidden_numbers(HIDDEN_NUMBERS_AT_ONCE)?;
+                let nameless = archive.nameless_people(NAMELESS_AT_ONCE)?;
                 let ask = !archive.knows_the_address_book()? && archive.meta(ADDRESS_BOOK_ASKED)?.is_none();
-                Ok((hidden, ask))
+                Ok((hidden, nameless, ask))
             })
             .await;
-        let Some((hidden, ask)) = self.checked(found) else {
+        let Some((hidden, nameless, ask)) = self.checked(found) else {
             return;
         };
         if !hidden.is_empty() {
             let _ = live.commands.try_send(Command::ResolveNumbers { jids: hidden });
+        }
+        // A company that wrote before its name was looked for (an order update, say)
+        // is named by the server, not left as a number until it writes again.
+        if !nameless.is_empty() {
+            let _ = live.commands.try_send(Command::NameBusinesses { jids: nameless });
         }
         if ask {
             let commands = live.commands.clone();
@@ -2481,6 +2548,38 @@ impl Actor {
 
     fn refuse_chat(&self, chat: Jid) {
         self.shared.emit(Event::ChatRefused { account: self.shared.id, chat });
+    }
+
+    fn refuse_folder(&self) {
+        self.shared.emit(Event::FolderRefused { account: self.shared.id });
+    }
+
+    /// Asks the service to change a folder. What it takes comes back as the folders.
+    fn change_folder(&mut self, live: &mut Live, change: FolderChange) {
+        let (reply, answer) = oneshot::channel();
+        let command = match change {
+            FolderChange::Save { id, name, chat } => Command::SaveFolder { id, name, chat, reply },
+            FolderChange::Delete { id } => Command::DeleteFolder { id, reply },
+            FolderChange::Chat { id, chat, inside } => Command::FolderChat { id, chat, inside, reply },
+        };
+        if !(live.online && live.commands.try_send(command).is_ok()) {
+            self.refuse_folder();
+            return;
+        }
+        let shared = self.shared.clone();
+        tokio::spawn(async move {
+            if !answer.await.unwrap_or(false) {
+                shared.emit(Event::FolderRefused { account: shared.id });
+            }
+        });
+    }
+
+    /// Keeps the account's folders, in place of the ones kept before.
+    async fn on_folders(&mut self, folders: Vec<zapspace_model::Folder>) {
+        let result = self.blocking(move |archive| archive.set_folders(&folders)).await;
+        if self.checked(result).is_some() {
+            self.shared.emit(Event::FoldersChanged { account: self.shared.id });
+        }
     }
 
     /// Asks the server to pin or mute a chat. What it takes comes back as a chat update,

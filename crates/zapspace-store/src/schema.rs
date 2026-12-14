@@ -3,7 +3,7 @@ use rusqlite::Connection;
 use crate::error::StoreError;
 
 /// The schema version this build writes and understands.
-pub(crate) const LATEST: i64 = 13;
+pub(crate) const LATEST: i64 = 14;
 
 /// "ZAPS", so a file can be told apart from other SQLite databases.
 const APPLICATION_ID: i64 = 0x5A41_5053;
@@ -248,6 +248,28 @@ ALTER TABLE chat ADD COLUMN flags INTEGER NOT NULL DEFAULT 0;
 CREATE INDEX message_short_id ON message (id) WHERE length(id) < 12;
 ";
 
+/// v14: the folders the account sorts its chats into, as the service keeps them.
+///
+/// * `folder.position` is the order the service shows them in; `rules` are the bits of
+///   `zapspace_model::FolderRules`.
+/// * `folder_chat.inside` is 1 for a chat put in the folder by hand, 0 for one kept out
+///   of it though a rule would take it.
+const V14: &str = "
+CREATE TABLE folder (
+    id       TEXT PRIMARY KEY,
+    name     TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    rules    INTEGER NOT NULL DEFAULT 0
+) WITHOUT ROWID;
+CREATE TABLE folder_chat (
+    folder   TEXT NOT NULL,
+    chat     TEXT NOT NULL,
+    inside   INTEGER NOT NULL,
+    position INTEGER NOT NULL,
+    PRIMARY KEY (folder, chat)
+) WITHOUT ROWID;
+";
+
 /// Brings the file to [`LATEST`]. Refuses files from the future.
 pub(crate) fn migrate(conn: &Connection) -> Result<(), StoreError> {
     let current: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
@@ -297,6 +319,9 @@ pub(crate) fn migrate(conn: &Connection) -> Result<(), StoreError> {
     }
     if current < 13 {
         tx.execute_batch(V13)?;
+    }
+    if current < 14 {
+        tx.execute_batch(V14)?;
     }
     tx.execute_batch(&format!("PRAGMA user_version = {LATEST};"))?;
     tx.commit()?;

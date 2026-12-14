@@ -17,9 +17,9 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::sleep;
 use zapspace_model::{
-    AccountId, Change, ChatFlags, ChatMeta, CodeVia, ContactInfo, DeliveryStatus, FetchError, Jid, LinkPreview,
-    LinkState, LoginAsk, LoginInput, LoginProblem, LoginStep, MediaInfo, MediaPart, Message, MessageChange, MessageId,
-    MessageKind, Origin, PairingPrompt, Secret, Timestamp,
+    AccountId, Change, ChatFlags, ChatMeta, CodeVia, ContactInfo, DeliveryStatus, FetchError, Folder, FolderRules, Jid,
+    LinkPreview, LinkState, LoginAsk, LoginInput, LoginProblem, LoginStep, MediaInfo, MediaPart, Message,
+    MessageChange, MessageId, MessageKind, Origin, PairingPrompt, Secret, Timestamp,
 };
 
 use crate::{
@@ -226,6 +226,8 @@ struct Inner {
     sponsored: HashMap<Jid, Vec<Sponsored>>,
     sponsored_seen: Vec<Vec<u8>>,
     sponsored_clicked: Vec<Vec<u8>>,
+    /// The account's folders, as the server keeps them.
+    folders: Vec<Folder>,
 }
 
 /// How an account that is entered step by step answers.
@@ -330,6 +332,7 @@ impl Default for Inner {
             sponsored: HashMap::new(),
             sponsored_seen: Vec::new(),
             sponsored_clicked: Vec::new(),
+            folders: Vec::new(),
         }
     }
 }
@@ -338,6 +341,7 @@ enum Inject {
     Scan,
     Messages(Vec<Message>),
     Chats(Vec<ChatMeta>),
+    Folders(Vec<Folder>),
     Call(CallNotice),
     CallPeople(String, Vec<crate::CallPerson>),
     Receipt(Jid, Vec<MessageId>, DeliveryStatus),
@@ -788,6 +792,17 @@ impl MockServer {
         inner.on_press = change;
     }
 
+    /// The account's folders, changed on the phone: every one of them, in order.
+    pub fn set_folders(&self, folders: Vec<Folder>) {
+        self.lock().folders = folders.clone();
+        self.inject(Inject::Folders(folders));
+    }
+
+    /// The folders as the server keeps them now.
+    pub fn folders(&self) -> Vec<Folder> {
+        self.lock().folders.clone()
+    }
+
     pub fn set_bot_commands(&self, bot: &Jid, commands: Vec<BotCommand>) {
         self.lock().bot_commands.insert(bot.clone(), commands);
     }
@@ -1128,12 +1143,37 @@ async fn deliver_gated(
     Some(())
 }
 
+/// Changes the server's folders, unless sends are made to fail or `change` finds nothing
+/// to change. Gives all of them when it did.
+fn change_folders(server: &MockServer, change: impl FnOnce(&mut Vec<Folder>) -> bool) -> Option<Vec<Folder>> {
+    let mut inner = server.lock();
+    if inner.fail_sends {
+        return None;
+    }
+    change(&mut inner.folders).then(|| inner.folders.clone())
+}
+
+/// Tells the folders that came out of a change, and whether there was one.
+async fn answer_folders(
+    events: &mpsc::Sender<Event>,
+    reply: tokio::sync::oneshot::Sender<bool>,
+    folders: Option<Vec<Folder>>,
+) -> Option<()> {
+    let taken = folders.is_some();
+    if let Some(folders) = folders {
+        events.send(Event::Folders(folders)).await.ok()?;
+    }
+    let _ = reply.send(taken);
+    Some(())
+}
+
 async fn on_inject(server: &Arc<MockServer>, events: &mpsc::Sender<Event>, what: Inject) -> Option<Flow> {
     match what {
         Inject::Messages(messages) => {
             deliver_gated(server, events, Origin::Live, messages).await?;
         }
         Inject::Chats(metas) => events.send(Event::Chats(metas)).await.ok()?,
+        Inject::Folders(folders) => events.send(Event::Folders(folders)).await.ok()?,
         Inject::Receipt(chat, ids, status) => {
             // In a chat of two it is the other one; a group does not say who here.
             let by = (!chat.is_group()).then(|| chat.clone());
@@ -1528,6 +1568,45 @@ async fn on_command(
             }
             let _ = reply.send(taken);
         }
+        Command::SaveFolder { id, name, chat, reply } => {
+            let folders = change_folders(server, |folders| match id {
+                Some(id) => {
+                    folders.iter_mut().find(|folder| folder.id == id).map(|folder| folder.name = name).is_some()
+                }
+                None => {
+                    let next = folders.iter().filter_map(|folder| folder.id.parse::<u32>().ok()).max().unwrap_or(1) + 1;
+                    let mut folder = Folder::new(next.to_string(), name);
+                    folder.chats.extend(chat);
+                    folders.push(folder);
+                    true
+                }
+            });
+            answer_folders(events, reply, folders).await?;
+        }
+        Command::DeleteFolder { id, reply } => {
+            let folders = change_folders(server, |folders| {
+                let before = folders.len();
+                folders.retain(|folder| folder.id != id);
+                folders.len() < before
+            });
+            answer_folders(events, reply, folders).await?;
+        }
+        Command::FolderChat { id, chat, inside, reply } => {
+            let folders = change_folders(server, |folders| {
+                let Some(folder) = folders.iter_mut().find(|folder| folder.id == id) else {
+                    return false;
+                };
+                folder.chats.retain(|held| *held != chat);
+                folder.left_out.retain(|out| *out != chat);
+                if inside {
+                    folder.chats.push(chat);
+                } else if folder.rules != FolderRules::NONE {
+                    folder.left_out.push(chat);
+                }
+                true
+            });
+            answer_folders(events, reply, folders).await?;
+        }
         Command::DeleteChat { chat, last, reply } => {
             let taken = {
                 let mut inner = server.lock();
@@ -1599,6 +1678,8 @@ async fn on_command(
                 events.send(Event::Contacts(contacts)).await.ok()?;
             }
         }
+        // The pretend server has no companies.
+        Command::NameBusinesses { .. } => {}
         Command::GroupNames => {
             let names = {
                 let mut inner = server.lock();

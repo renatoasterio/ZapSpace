@@ -21,6 +21,8 @@ pub trait Known: Send + Sync {
     fn broadcast(&self, channel_id: i64) -> Option<bool>;
     /// Whether a user is a program.
     fn bot(&self, user_id: i64) -> Option<bool>;
+    /// Whether a big group sorts its messages into topics, as it was last seen.
+    fn forum(&self, channel_id: i64) -> bool;
 }
 
 /// The id a channel or supergroup has in a list of dialogs.
@@ -34,10 +36,22 @@ pub fn dialog_id(jid: &Jid) -> Option<i64> {
     match jid.server() {
         Jid::TG_USER => Some(id),
         Jid::TG_CHAT => Some(-id),
-        Jid::TG_SUPER | Jid::TG_CHANNEL => Some(channel_dialog_id(id)),
+        Jid::TG_SUPER | Jid::TG_CHANNEL | Jid::TG_TOPIC => Some(channel_dialog_id(id)),
         _ => None,
     }
 }
+
+/// Where a message of a chat goes: a big group that sorts its messages into topics
+/// keeps each under its topic, and what is under none is in the first, "General".
+pub fn place(chat: Jid, topic: Option<i32>, book: &Book<'_>) -> Jid {
+    match chat.tg_id() {
+        Some(id) if chat.server() == Jid::TG_SUPER && book.forum(id) => Jid::tg_topic(id, topic.unwrap_or(GENERAL)),
+        _ => chat,
+    }
+}
+
+/// The number of the topic every group with topics has, where what is under no other goes.
+pub const GENERAL: i32 = 1;
 
 /// Whose picture it is, the id of their dialog, and the picture's id with where it
 /// is kept; `None` for somebody who has none.
@@ -97,6 +111,27 @@ impl<'a> Book<'a> {
             tl::enums::Peer::Chat(chat) => self.chats.get(&chat.chat_id).and_then(|chat| chat_title(chat)),
             tl::enums::Peer::Channel(channel) => self.chats.get(&channel.channel_id).and_then(|chat| chat_title(chat)),
         }
+    }
+
+    /// Whether a big group sorts its messages into topics.
+    pub fn forum(&self, channel_id: i64) -> bool {
+        match self.chats.get(&channel_id) {
+            Some(tl::enums::Chat::Channel(channel)) if !channel.min => channel.forum,
+            _ => self.known.forum(channel_id),
+        }
+    }
+
+    /// The big groups of this answer and whether each sorts its messages into topics.
+    pub fn forums(&self) -> Vec<(i64, bool)> {
+        self.chats
+            .values()
+            .filter_map(|chat| match chat {
+                tl::enums::Chat::Channel(channel) if !channel.min && channel.megagroup => {
+                    Some((channel.id, channel.forum))
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     pub fn is_bot(&self, user_id: i64) -> bool {
@@ -271,7 +306,7 @@ pub fn input_peer(known: &dyn Known, jid: &Jid) -> Option<tl::enums::InputPeer> 
     Some(match jid.server() {
         Jid::TG_USER => tl::types::InputPeerUser { user_id: id, access_hash: known.hash(id)? }.into(),
         Jid::TG_CHAT => tl::types::InputPeerChat { chat_id: id }.into(),
-        Jid::TG_SUPER | Jid::TG_CHANNEL => {
+        Jid::TG_SUPER | Jid::TG_CHANNEL | Jid::TG_TOPIC => {
             tl::types::InputPeerChannel { channel_id: id, access_hash: known.hash(channel_dialog_id(id))? }.into()
         }
         _ => return None,
@@ -279,7 +314,7 @@ pub fn input_peer(known: &dyn Known, jid: &Jid) -> Option<tl::enums::InputPeer> 
 }
 
 pub fn input_channel(known: &dyn Known, jid: &Jid) -> Option<tl::enums::InputChannel> {
-    let id = jid.tg_id().filter(|_| matches!(jid.server(), Jid::TG_SUPER | Jid::TG_CHANNEL))?;
+    let id = jid.tg_id().filter(|_| matches!(jid.server(), Jid::TG_SUPER | Jid::TG_CHANNEL | Jid::TG_TOPIC))?;
     Some(tl::types::InputChannel { channel_id: id, access_hash: known.hash(channel_dialog_id(id))? }.into())
 }
 
@@ -298,6 +333,7 @@ pub mod testing {
         pub hashes: HashMap<i64, i64>,
         pub broadcasts: HashMap<i64, bool>,
         pub bots: HashMap<i64, bool>,
+        pub forums: std::collections::HashSet<i64>,
     }
 
     impl Known for Memory {
@@ -311,6 +347,10 @@ pub mod testing {
 
         fn bot(&self, user_id: i64) -> Option<bool> {
             self.bots.get(&user_id).copied()
+        }
+
+        fn forum(&self, channel_id: i64) -> bool {
+            self.forums.contains(&channel_id)
         }
     }
 }

@@ -5,11 +5,11 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use grammers_client::{InvocationError, tl};
-use zapspace_model::{ChatMeta, Jid, Message, MessageId, Origin};
+use zapspace_model::{ChatFlags, ChatMeta, Jid, Message, MessageId, Origin};
 use zapspace_wa::{Committed, Event};
 
 use crate::convert;
-use crate::peers::Book;
+use crate::peers::{Book, Known as _};
 use crate::session::Ctx;
 use crate::updates::muted_until;
 use crate::wire::Wire;
@@ -78,6 +78,7 @@ fn date_of(messages: &[tl::enums::Message], book: &Book<'_>, chat: &Jid, number:
 /// where each side read it, and its newest message.
 pub async fn dialogs<W: Wire>(ctx: &Ctx<W>) -> Result<(), InvocationError> {
     let first = ctx.store.meta("chats_listed").ok().flatten().is_none();
+    let split = ctx.store.meta("topics_apart").ok().flatten().is_some();
     let pages = if first { FIRST_PAGES } else { LATER_PAGES };
     ctx.tell(Event::HistoryProgress(0)).await;
     // The chats in view, then the ones put away.
@@ -99,8 +100,18 @@ pub async fn dialogs<W: Wire>(ctx: &Ctx<W>) -> Result<(), InvocationError> {
                 tl::enums::messages::Dialogs::NotModified(_) => break,
             };
             let book = ctx.book(&users, &chats);
+            // A version that kept every topic of a group in one conversation left their
+            // messages there: they go, and come again under their topics.
+            if !split {
+                let groups: Vec<Jid> =
+                    book.forums().into_iter().filter(|(_, forum)| *forum).map(|(id, _)| Jid::tg_super(id)).collect();
+                if !groups.is_empty() {
+                    ctx.tell(Event::Unwanted(groups)).await;
+                }
+            }
             ctx.learn(&book).await;
             let mut metas = Vec::new();
+            let mut groups = Vec::new();
             let mut read: Vec<(Jid, i32)> = Vec::new();
             let mut last = None;
             let joined = joined_only(&messages, &book);
@@ -119,8 +130,21 @@ pub async fn dialogs<W: Wire>(ctx: &Ctx<W>) -> Result<(), InvocationError> {
                     state.read_outbox.insert(chat.clone(), dialog.read_outbox_max_id);
                     state.counted.insert(chat.clone(), dialog.top_message);
                     state.dialogs.insert(chat.clone());
-                    let unread = u32::try_from(dialog.unread_count).unwrap_or(0).max(u32::from(dialog.unread_mark));
+                    let forum = chat.server() == Jid::TG_SUPER && chat.tg_id().is_some_and(|id| book.forum(id));
+                    // What is unread in a group with topics is counted in each topic.
+                    let unread = if forum {
+                        groups.push(chat.clone());
+                        0
+                    } else {
+                        u32::try_from(dialog.unread_count).unwrap_or(0).max(u32::from(dialog.unread_mark))
+                    };
+                    // A person is told as a contact or not, which folders sort by.
+                    let person = match &dialog.peer {
+                        tl::enums::Peer::User(user) => book.user(user.user_id).filter(|user| !user.bot),
+                        _ => None,
+                    };
                     metas.push(ChatMeta {
+                        flags: person.map(|user| ChatFlags::NONE.set(ChatFlags::CONTACT, user.contact)),
                         pinned: Some(dialog.pinned),
                         archived: Some(dialog.folder_id == Some(1)),
                         muted_until: Some(muted_until(&dialog.notify_settings)),
@@ -158,6 +182,9 @@ pub async fn dialogs<W: Wire>(ctx: &Ctx<W>) -> Result<(), InvocationError> {
             for (chat, through) in read {
                 ctx.tell(Event::ReadThrough { chat, through: convert::id_of(through) }).await;
             }
+            for group in groups {
+                let _ = topics(ctx, &group).await;
+            }
             let done = (index * pages + page + 1) * 100 / (2 * pages);
             ctx.tell(Event::HistoryProgress(u8::try_from(done).unwrap_or(100).min(99))).await;
             match next {
@@ -166,8 +193,62 @@ pub async fn dialogs<W: Wire>(ctx: &Ctx<W>) -> Result<(), InvocationError> {
             }
         }
     }
+    let _ = crate::folders::read(ctx).await;
     let _ = ctx.store.set_meta("chats_listed", b"1");
+    let _ = ctx.store.set_meta("topics_apart", b"1");
     ctx.tell(Event::HistoryProgress(100)).await;
+    Ok(())
+}
+
+/// Topics of a group asked for at a time, the most recent first.
+const TOPICS: i32 = 100;
+
+/// Brings the topics of a group: what each is called, how much of it is unread, up to
+/// where it was read, and its newest message.
+pub async fn topics<W: Wire>(ctx: &Ctx<W>, group: &Jid) -> Result<(), ()> {
+    let peer = ctx.peer(group).ok_or(())?;
+    let request = tl::functions::messages::GetForumTopics {
+        peer,
+        q: None,
+        offset_date: 0,
+        offset_id: 0,
+        offset_topic: 0,
+        limit: TOPICS,
+    };
+    let tl::enums::messages::ForumTopics::Topics(answer) = ctx.wire.invoke(&request).await.map_err(|_| ())?;
+    let book = ctx.book(&answer.users, &answer.chats);
+    ctx.learn(&book).await;
+    let mut metas = Vec::new();
+    let mut read = Vec::new();
+    {
+        let mut state = ctx.state();
+        for topic in &answer.topics {
+            let tl::enums::ForumTopic::Topic(topic) = topic else { continue };
+            let Some(meta) = crate::session::topic_meta(group, topic) else { continue };
+            state.read_inbox.insert(meta.jid.clone(), topic.read_inbox_max_id);
+            state.read_outbox.insert(meta.jid.clone(), topic.read_outbox_max_id);
+            state.counted.insert(meta.jid.clone(), topic.top_message);
+            state.dialogs.insert(meta.jid.clone());
+            if topic.read_outbox_max_id > 0 {
+                read.push((meta.jid.clone(), topic.read_outbox_max_id));
+            }
+            metas.push(meta);
+        }
+    }
+    ctx.know_topics(&metas);
+    if !metas.is_empty() {
+        ctx.tell(Event::Chats(metas)).await;
+    }
+    let (found, reactions) = ctx.messages(&answer.messages, &book).await;
+    if !found.is_empty() {
+        ctx.tell(Event::Messages { origin: Origin::History, messages: by_time(found), committed: None }).await;
+    }
+    if !reactions.is_empty() {
+        ctx.tell(Event::Changes { changes: reactions, committed: None }).await;
+    }
+    for (chat, through) in read {
+        ctx.tell(Event::ReadThrough { chat, through: convert::id_of(through) }).await;
+    }
     Ok(())
 }
 
@@ -187,27 +268,24 @@ fn number(message: &tl::enums::Message) -> i32 {
 /// the program stored what came.
 pub async fn history<W: Wire>(ctx: &Ctx<W>, chat: &Jid, before: Option<&MessageId>) -> Result<bool, ()> {
     let peer = ctx.peer(chat).ok_or(())?;
-    if before.is_none() && (chat.is_channel() || chat.server() == Jid::TG_SUPER) {
+    // A group with topics has no messages of its own: asking for them brings its topics.
+    if chat.server() == Jid::TG_SUPER && chat.tg_id().is_some_and(|id| ctx.store.forum(id)) {
+        topics(ctx, chat).await?;
+        return Ok(false);
+    }
+    if before.is_none() && (chat.is_channel() || chat.is_topic() || chat.server() == Jid::TG_SUPER) {
         ctx.state().watching = Some(chat.clone());
     }
     let mut offset = before.and_then(convert::number_of).unwrap_or(0);
     let mut passed = 0;
     let (more, found, reactions) = loop {
-        let request = tl::functions::messages::GetHistory {
-            peer: peer.clone(),
-            offset_id: offset,
-            offset_date: 0,
-            add_offset: 0,
-            limit: HISTORY_PAGE,
-            max_id: 0,
-            min_id: 0,
-            hash: 0,
-        };
-        let (messages, _, chats, users) = unpack(ctx.wire.invoke(&request).await.map_err(|_| ())?);
+        let (messages, _, chats, users) = unpack(page(ctx, chat, &peer, offset).await.map_err(|_| ())?);
         let more = messages.len() >= HISTORY_PAGE as usize;
         let book = ctx.book(&users, &chats);
         ctx.learn(&book).await;
-        let (found, reactions) = ctx.messages(&messages, &book).await;
+        let (mut found, reactions) = ctx.messages(&messages, &book).await;
+        // A page of the whole group, for a topic the service gives no page of its own.
+        found.retain(|message| message.chat == *chat);
         if !found.is_empty() || !more {
             break (more, found, reactions);
         }
@@ -233,6 +311,44 @@ pub async fn history<W: Wire>(ctx: &Ctx<W>, chat: &Jid, before: Option<&MessageI
         ctx.tell(Event::Changes { changes: reactions, committed: None }).await;
     }
     Ok(more)
+}
+
+/// A page of a chat from before `offset`: the messages of a topic, or all of the chat's.
+async fn page<W: Wire>(
+    ctx: &Ctx<W>,
+    chat: &Jid,
+    peer: &tl::enums::InputPeer,
+    offset: i32,
+) -> Result<tl::enums::messages::Messages, InvocationError> {
+    let whole = tl::functions::messages::GetHistory {
+        peer: peer.clone(),
+        offset_id: offset,
+        offset_date: 0,
+        add_offset: 0,
+        limit: HISTORY_PAGE,
+        max_id: 0,
+        min_id: 0,
+        hash: 0,
+    };
+    let Some(topic) = chat.topic_number() else { return ctx.wire.invoke(&whole).await };
+    let replies = tl::functions::messages::GetReplies {
+        peer: peer.clone(),
+        msg_id: topic,
+        offset_id: offset,
+        offset_date: 0,
+        add_offset: 0,
+        limit: HISTORY_PAGE,
+        max_id: 0,
+        min_id: 0,
+        hash: 0,
+    };
+    match ctx.wire.invoke(&replies).await {
+        Ok(answer) => Ok(answer),
+        // "General" is no thread of replies on every server: its messages are picked out
+        // of the whole group's.
+        Err(_) if topic == crate::peers::GENERAL => ctx.wire.invoke(&whole).await,
+        Err(error) => Err(error),
+    }
 }
 
 /// Looks at the channel or group on screen for what the service did not push: it

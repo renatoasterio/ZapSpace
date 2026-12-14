@@ -55,6 +55,17 @@ enum Open {
     Contact,
     /// What the account at this position is set to on WhatsApp.
     Settings(usize),
+    /// A new name for a folder, or the question before one is deleted: what [`Dialogs::folder`] says.
+    Folder,
+}
+
+/// What is being done to a folder of the account at a position in the model's tabs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FolderJob {
+    /// A new folder, with this chat in it.
+    New(usize, zapspace_model::Jid),
+    Rename(usize, String),
+    Delete(usize, String),
 }
 
 /// What the window that says who a chat is with is showing.
@@ -124,6 +135,9 @@ pub struct Dialogs {
     app_shared: bool,
     /// The program carries the values of an application: none are asked for.
     pub app_built_in: bool,
+    /// The folder the window is about, and the name being typed for it.
+    folder: Option<FolderJob>,
+    folder_name: String,
 }
 
 /// What the user chose in a window this frame.
@@ -158,6 +172,8 @@ enum Outcome {
     AskSettings(usize),
     /// Play a sound, to hear it while choosing.
     Hear(Chime),
+    /// Change a folder of the account at this position.
+    Folder(usize, zapspace_core::FolderChange),
 }
 
 /// For how long a chat is to keep quiet.
@@ -195,6 +211,8 @@ impl Default for Dialogs {
             app_hash: Zeroizing::new(String::new()),
             app_shared: true,
             app_built_in: false,
+            folder: None,
+            folder_name: String::new(),
         }
     }
 }
@@ -317,6 +335,29 @@ impl Dialogs {
         }
     }
 
+    /// Asks the name of a new folder of the account at `tab`, which `chat` goes in.
+    pub fn new_folder(&mut self, tab: usize, chat: zapspace_model::Jid) {
+        self.folder_name.clear();
+        self.folder = Some(FolderJob::New(tab, chat));
+        (self.focus_name, self.open) = (true, Open::Folder);
+    }
+
+    /// Asks a new name for a folder of the account at `tab`.
+    pub fn rename_folder(&mut self, model: &Model, tab: usize, id: String) {
+        let Some(folder) = model.tabs.get(tab).and_then(|account| account.folders.iter().find(|f| f.id == id)) else {
+            return;
+        };
+        self.folder_name = folder.name.clone();
+        self.folder = Some(FolderJob::Rename(tab, id));
+        (self.focus_name, self.open) = (true, Open::Folder);
+    }
+
+    /// Asks before a folder of the account at `tab` is deleted.
+    pub fn ask_delete_folder(&mut self, tab: usize, id: String) {
+        self.folder = Some(FolderJob::Delete(tab, id));
+        self.open = Open::Folder;
+    }
+
     /// Opens the question before the chat on screen is deleted, the way the window that says
     /// who it is with asks it.
     pub fn ask_delete_chat(&mut self, model: &mut Model) {
@@ -375,6 +416,7 @@ impl Dialogs {
                 Open::NewChat(tab) => self.new_chat_form(ui, model, tab, &palette),
                 Open::Contact => self.contact_form(ui, model, &palette),
                 Open::Settings(tab) => self.settings_form(ui, model, tab, &palette),
+                Open::Folder => self.folder_form(ui, model, &palette),
                 Open::Nothing => Outcome::Close,
             };
         });
@@ -434,6 +476,11 @@ impl Dialogs {
             Outcome::Add => {
                 model.follow_next_account();
                 control.add_account(self.label.trim().to_owned(), self.color, self.phone_digits());
+                self.open = Open::Nothing;
+            }
+            Outcome::Folder(tab, change) => {
+                model.change_folder(tab, change);
+                self.folder = None;
                 self.open = Open::Nothing;
             }
             Outcome::Hear(chime) => {
@@ -708,6 +755,96 @@ impl Dialogs {
         outcome
     }
 
+    /// The name of a new folder, a new name for one, or the question before one is deleted.
+    fn folder_form(&mut self, ui: &mut Ui, model: &Model, palette: &Palette) -> Outcome {
+        use zapspace_core::FolderChange;
+        let Some(job) = self.folder.clone() else {
+            return Outcome::Close;
+        };
+        let (FolderJob::New(tab, _) | FolderJob::Rename(tab, _) | FolderJob::Delete(tab, _)) = job;
+        let Some(account) = model.tabs.get(tab) else {
+            return Outcome::Close;
+        };
+        let accent = account_color(account.profile.color);
+        let online = account.link.is_online();
+        let mut outcome = Outcome::Stay;
+        if let FolderJob::Delete(_, id) = &job {
+            let name = account.folders.iter().find(|folder| folder.id == *id).map_or("", |folder| &folder.name);
+            heading(ui, palette, &format!("Apagar a pasta \"{name}\"?"));
+            hint(
+                ui,
+                palette,
+                &format!(
+                    "A pasta some de \"{}\" aqui e nos outros aparelhos da conta. As conversas que estavam nela \
+                     continuam onde estão.",
+                    account.profile.label
+                ),
+            );
+            offline_line(ui, palette, account, online);
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                if primary(ui, "Apagar pasta", palette.alert, online).clicked() {
+                    outcome = Outcome::Folder(tab, FolderChange::Delete { id: id.clone() });
+                }
+                if secondary(ui, "Cancelar").clicked() {
+                    outcome = Outcome::Close;
+                }
+            });
+            return outcome;
+        }
+        let new = matches!(job, FolderJob::New(..));
+        heading(ui, palette, if new { "Nova pasta" } else { "Renomear pasta" });
+        let what = if account.profile.channel == Channel::Telegram { "pastas" } else { "listas" };
+        hint(
+            ui,
+            palette,
+            &format!(
+                "A pasta é de \"{}\" e aparece também nos outros aparelhos da conta, entre as suas {what}.",
+                account.profile.label
+            ),
+        );
+        ui.add_space(10.0);
+        ui.label(RichText::new("Nome").font(fonts::medium(12.5)).color(palette.weak));
+        let field = ui.add(
+            egui::TextEdit::singleline(&mut self.folder_name)
+                .font(fonts::regular(14.5))
+                .hint_text("Trabalho")
+                .desired_width(f32::INFINITY)
+                .margin(vec2(12.0, 9.0))
+                .char_limit(if account.profile.channel == Channel::Telegram {
+                    TELEGRAM_FOLDER_NAME
+                } else {
+                    FOLDER_NAME
+                }),
+        );
+        if std::mem::take(&mut self.focus_name) {
+            field.request_focus();
+        }
+        offline_line(ui, palette, account, online);
+        ui.add_space(14.0);
+        let name = self.folder_name.trim().to_owned();
+        let ready = online && !name.is_empty();
+        let enter = ui.input(|input| input.key_pressed(Key::Enter)) && field.lost_focus();
+        ui.horizontal(|ui| {
+            if primary(ui, if new { "Criar pasta" } else { "Salvar" }, accent, ready).clicked() || (enter && ready) {
+                outcome = Outcome::Folder(
+                    tab,
+                    match job.clone() {
+                        FolderJob::New(_, chat) => {
+                            FolderChange::Save { id: None, name: name.clone(), chat: Some(chat) }
+                        }
+                        FolderJob::Rename(_, id) => FolderChange::Save { id: Some(id), name: name.clone(), chat: None },
+                        FolderJob::Delete(..) => unreachable!("asked above"),
+                    },
+                );
+            }
+            if secondary(ui, "Cancelar").clicked() {
+                outcome = Outcome::Close;
+            }
+        });
+        outcome
+    }
+
     fn contact_form(&mut self, ui: &mut Ui, model: &Model, palette: &Palette) -> Outcome {
         match self.page {
             Page::Card => {}
@@ -857,12 +994,15 @@ impl Dialogs {
                 if row(ui, palette, &line, Some(Icon::ChevronRight)).clicked() {
                     choose = !choose;
                 }
-                divider(ui, palette);
-                let value = if pinned { "Sim" } else { "Não" };
-                let line =
-                    Line { icon: Some(Icon::Pin), title: "Fixar no topo", value: Some(value), ..Line::default() };
-                if row(ui, palette, &line, Some(Icon::ChevronRight)).clicked() {
-                    outcome = Outcome::Pin(!pinned);
+                // Where a topic stands in its group is for who runs the group to say.
+                if !card.jid.is_topic() {
+                    divider(ui, palette);
+                    let value = if pinned { "Sim" } else { "Não" };
+                    let line =
+                        Line { icon: Some(Icon::Pin), title: "Fixar no topo", value: Some(value), ..Line::default() };
+                    if row(ui, palette, &line, Some(Icon::ChevronRight)).clicked() {
+                        outcome = Outcome::Pin(!pinned);
+                    }
                 }
                 divider(ui, palette);
                 let line = Line { title: "Conversa pela conta", value: Some(&tab.profile.label), ..Line::default() };
@@ -886,6 +1026,10 @@ impl Dialogs {
             });
             ui.add_space(12.0);
 
+            // A topic is not taken away alone: that would be leaving its whole group.
+            if card.jid.is_topic() {
+                return;
+            }
             group(ui, palette, |ui| {
                 let line = Line {
                     icon: Some(Icon::Trash),
@@ -1975,4 +2119,19 @@ fn account_line(ui: &mut Ui, index: usize, tab: &AccountTab, palette: &Palette) 
         room - 12.0,
     );
     chosen
+}
+
+/// The longest name a folder may have: what Telegram takes, and elsewhere.
+const TELEGRAM_FOLDER_NAME: usize = 12;
+const FOLDER_NAME: usize = 25;
+
+/// Says that the account is not connected, when it is not: nothing about its folders can change.
+fn offline_line(ui: &mut Ui, palette: &Palette, account: &AccountTab, online: bool) {
+    if !online {
+        ui.label(
+            RichText::new(format!("\"{}\" não está conectada agora.", account.profile.label))
+                .color(palette.warning_text)
+                .size(12.0),
+        );
+    }
 }

@@ -9,7 +9,7 @@ use grammers_client::{InvocationError, tl};
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinSet;
 use zapspace_model::{
-    BlockReason, ChatFlags, ChatMeta, ContactInfo, DeliveryStatus, Extra, Jid, LinkState, LoginProblem, Message,
+    BlockReason, ChatFlags, ChatMeta, ContactInfo, DeliveryStatus, Jid, LinkState, LoginProblem, Message,
     MessageChange, MessageId, MessageKind, Quote,
 };
 use zapspace_wa::{AccountContext, Command, Event, Profile};
@@ -75,8 +75,9 @@ pub struct State {
     contacts: HashMap<Jid, ContactInfo>,
     quotes: HashMap<(i64, i32), Quote>,
     quote_order: VecDeque<(i64, i32)>,
-    /// The names of the topics of forums.
-    topics: HashMap<(i64, i32), String>,
+    /// The names of the topics of groups that have them, by the group's dialog id and
+    /// the topic's number: the ones the program was told of.
+    pub topics: HashMap<(i64, i32), String>,
     /// The chats the account has a conversation in.
     pub dialogs: HashSet<Jid>,
     /// The numbers the service gave to what was sent, by the random id it went with.
@@ -85,6 +86,8 @@ pub struct State {
     pub cancelled: HashSet<MessageId>,
     /// The channel or group on screen, looked at more often than the service tells.
     pub watching: Option<Jid>,
+    /// The account's folders as they last came, which a change is made on.
+    pub folders: Vec<tl::types::DialogFilter>,
 }
 
 impl State {
@@ -97,6 +100,12 @@ impl State {
                 self.quotes.remove(&oldest);
             }
         }
+    }
+
+    /// The topics known of a group that has them.
+    pub fn topics_of(&self, group: &Jid) -> Vec<Jid> {
+        let (Some(dialog), Some(id)) = (dialog_id(group), group.tg_id()) else { return Vec::new() };
+        self.topics.keys().filter(|(of, _)| *of == dialog).map(|(_, topic)| Jid::tg_topic(id, *topic)).collect()
     }
 
     /// The name a person is known by, for a line that says who is writing.
@@ -159,6 +168,7 @@ impl<W: Wire> Ctx<W> {
     /// them: names, what kind of thing a chat is, a picture that changed.
     pub async fn learn(&self, book: &Book<'_>) {
         let _ = self.store.cache_peers(book.infos()).await;
+        let _ = self.store.set_forums(&book.forums());
         let mut changed = Vec::new();
         for (jid, id, photo) in book.pictures() {
             if self.store.picture_changed(id, photo).unwrap_or(false) {
@@ -222,10 +232,13 @@ impl<W: Wire> Ctx<W> {
                 {
                     missing.entry(one.message.chat.clone()).or_default().push(answered);
                 }
-                if let Some(topic) = one.topic
+                if let (Some(group), Some(topic)) = (one.message.chat.forum(), one.message.chat.topic_number())
                     && !state.topics.contains_key(&(chat, topic))
                 {
-                    unnamed.entry(one.message.chat.clone()).or_default().push(topic);
+                    let numbers = unnamed.entry(group).or_default();
+                    if !numbers.contains(&topic) {
+                        numbers.push(topic);
+                    }
                 }
             }
         }
@@ -240,7 +253,7 @@ impl<W: Wire> Ctx<W> {
         let messages = parsed
             .drain(..)
             .map(|one| {
-                let Parsed { mut message, answers, answered_text, topic, reactions } = one;
+                let Parsed { mut message, answers, answered_text, reactions, .. } = one;
                 let chat = dialog_id(&message.chat).unwrap_or_default();
                 if let Some(answered) = answers {
                     let mut quote = state.quotes.get(&(chat, answered)).cloned().unwrap_or_else(|| Quote {
@@ -254,13 +267,6 @@ impl<W: Wire> Ctx<W> {
                         quote.text = picked.chars().take(Quote::LONGEST).collect();
                     }
                     message.quote = Some(quote);
-                }
-                if let Some(topic) = topic {
-                    let name = state.topics.get(&(chat, topic)).cloned();
-                    let name = name.or_else(|| (topic == 1).then(|| "General".to_owned()));
-                    if let Some(name) = name {
-                        message.extra.get_or_insert_with(Extra::default).topic = Some(name);
-                    }
                 }
                 let number = convert::number_of(&message.id).unwrap_or(i32::MAX);
                 if message.from_me && state.read_outbox.get(&message.chat).is_some_and(|read| number <= *read) {
@@ -304,17 +310,67 @@ impl<W: Wire> Ctx<W> {
         }
     }
 
-    async fn name_topics(&self, chat: &Jid, topics: Vec<i32>) {
-        let (Some(peer), Some(dialog)) = (self.peer(chat), dialog_id(chat)) else { return };
-        let request = tl::functions::messages::GetForumTopicsById { peer, topics };
-        let Ok(tl::enums::messages::ForumTopics::Topics(answer)) = self.wire.invoke(&request).await else { return };
+    /// Tells the program of topics it has messages of and was never told of: what each
+    /// is called and whether it is closed. How much of it is unread is the program's to
+    /// count, from the messages that come.
+    async fn name_topics(&self, group: &Jid, numbers: Vec<i32>) {
+        let Some(peer) = self.peer(group) else { return };
+        let request = tl::functions::messages::GetForumTopicsById { peer, topics: numbers.clone() };
+        let topics = match self.wire.invoke(&request).await {
+            Ok(tl::enums::messages::ForumTopics::Topics(answer)) => answer.topics,
+            Err(_) => Vec::new(),
+        };
+        let mut metas: Vec<ChatMeta> = topics
+            .iter()
+            .filter_map(|topic| match topic {
+                tl::enums::ForumTopic::Topic(topic) => {
+                    Some(ChatMeta { unread: None, pinned: None, ..topic_meta(group, topic)? })
+                }
+                tl::enums::ForumTopic::Deleted(_) => None,
+            })
+            .collect();
+        // One the service did not say anything of still gets a name, and is not asked about again.
+        for number in numbers {
+            let jid = group.tg_id().map(|id| Jid::tg_topic(id, number));
+            if let Some(jid) = jid.filter(|jid| !metas.iter().any(|meta| meta.jid == *jid)) {
+                metas.push(ChatMeta { name: Some(unnamed_topic(number)), ..ChatMeta::new(jid) });
+            }
+        }
+        self.know_topics(&metas);
+        if !metas.is_empty() {
+            self.tell(Event::Chats(metas)).await;
+        }
+    }
+
+    /// Remembers that the program was told of these topics.
+    pub fn know_topics(&self, metas: &[ChatMeta]) {
         let mut state = self.state();
-        for topic in answer.topics {
-            if let tl::enums::ForumTopic::Topic(topic) = topic {
-                state.topics.insert((dialog, topic.id), topic.title);
+        for meta in metas {
+            if let (Some(dialog), Some(number)) = (dialog_id(&meta.jid), meta.jid.topic_number()) {
+                state.topics.insert((dialog, number), meta.name.clone().unwrap_or_default());
             }
         }
     }
+}
+
+/// The name of a topic the service says nothing of.
+fn unnamed_topic(number: i32) -> String {
+    if number == crate::peers::GENERAL { "Geral".to_owned() } else { "Tópico".to_owned() }
+}
+
+/// A topic of a group as the list of chats is to know it.
+pub fn topic_meta(group: &Jid, topic: &tl::types::ForumTopic) -> Option<ChatMeta> {
+    let jid = Jid::tg_topic(group.tg_id()?, topic.id);
+    let name = Some(topic.title.trim().to_owned()).filter(|name| !name.is_empty() && !topic.title_missing);
+    Some(ChatMeta {
+        name: name.or_else(|| Some(unnamed_topic(topic.id))),
+        pinned: Some(topic.pinned),
+        muted_until: Some(updates::muted_until(&topic.notify_settings)),
+        unread: Some(u32::try_from(topic.unread_count).unwrap_or(0)),
+        // Only who runs the group writes in a closed topic.
+        flags: Some(ChatFlags::NONE.set(ChatFlags::READ_ONLY, topic.closed)),
+        ..ChatMeta::new(jid)
+    })
 }
 
 /// How being online ended.
