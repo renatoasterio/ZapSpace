@@ -1111,30 +1111,24 @@ async fn pretend_telegram(
     ]);
     let praised = history[1].id.clone();
 
-    // A group whose messages are sorted into topics.
+    // A group whose talk is sorted into topics, each a conversation of its own.
     let group = Jid::tg_super(TG_GROUP);
+    let (general, launch, support) =
+        (Jid::tg_topic(TG_GROUP, 1), Jid::tg_topic(TG_GROUP, 7), Jid::tg_topic(TG_GROUP, 9));
     let [_, bruno, carla] = TG_PEOPLE.map(Some);
-    let in_topic = |mut message: Message, topic: &str| {
-        let mut extra = message.extra.take().unwrap_or_default();
-        extra.topic = Some(topic.to_owned());
-        message.extra = Some(extra);
-        message
-    };
     history.extend([
-        in_topic(teller.tell(&group, bruno, 9000, "A versão nova já está no ambiente de testes."), "Lançamento"),
-        in_topic(teller.tell(&group, carla, 8700, "Testei o cadastro e o pagamento, tudo certo."), "Lançamento"),
-        in_topic(
-            teller.dress(
-                &group,
-                marina,
-                8400,
-                &[("Falta só o ", None), ("texto da página", Some(Bold)), (", que eu mando hoje.", None)],
-            ),
-            "Lançamento",
+        teller.tell(&general, carla, 86_400 * 3, "Bem-vindos! Cada assunto tem o seu tópico."),
+        teller.tell(&launch, bruno, 9000, "A versão nova já está no ambiente de testes."),
+        teller.tell(&launch, carla, 8700, "Testei o cadastro e o pagamento, tudo certo."),
+        teller.dress(
+            &launch,
+            marina,
+            8400,
+            &[("Falta só o ", None), ("texto da página", Some(Bold)), (", que eu mando hoje.", None)],
         ),
-        in_topic(teller.tell(&group, None, 8100, "Ótimo. Fechamos a data na sexta, então."), "Lançamento"),
-        in_topic(teller.tell(&group, carla, 2400, "Chegaram três chamados sobre a senha desde cedo."), "Suporte"),
-        in_topic(teller.tell(&group, bruno, 2100, "É o e-mail de confirmação que está atrasando. Já olho."), "Suporte"),
+        teller.tell(&launch, None, 8100, "Ótimo. Fechamos a data na sexta, então."),
+        teller.tell(&support, carla, 2400, "Chegaram três chamados sobre a senha desde cedo."),
+        teller.tell(&support, bruno, 2100, "É o e-mail de confirmação que está atrasando. Já olho."),
     ]);
     let cheered = history[history.len() - 3].id.clone();
 
@@ -1254,12 +1248,16 @@ async fn pretend_telegram(
     };
     let mut friend_meta = meta(&friend, TG_PEOPLE[0].1, ChatFlags::NONE);
     friend_meta.pinned = Some(true);
-    let mut group_meta = meta(&group, "Equipe de Produto", ChatFlags::FORUM);
-    group_meta.unread = Some(2);
+    let group_meta = meta(&group, "Equipe de Produto", ChatFlags::FORUM);
+    let mut support_meta = meta(&support, "Suporte", ChatFlags::NONE);
+    support_meta.unread = Some(2);
     let weather = meta(&Jid::tg_user(TG_WEATHER), "Clima Agora", ChatFlags::BOT.with(ChatFlags::NOT_STARTED));
     server.update_chats(vec![
         friend_meta,
         group_meta,
+        meta(&general, "General", ChatFlags::NONE),
+        meta(&launch, "Lançamento", ChatFlags::NONE),
+        support_meta,
         meta(&news, "Rota do Café", ChatFlags::READ_ONLY),
         meta(&trails, "Trilhas do Brasil", ChatFlags::READ_ONLY.with(ChatFlags::NOT_JOINED)),
         meta(&orders, "Pedidos da Padaria", ChatFlags::BOT),
@@ -1343,7 +1341,7 @@ async fn pretend_telegram(
     };
     server.change(vec![
         answered(&friend, praised, &[("👍", 1, true)]),
-        answered(&group, cheered, &[("🔥", 12, false), ("👍", 5, true)]),
+        answered(&launch, cheered, &[("🔥", 12, false), ("👍", 5, true)]),
     ]);
     sleep(Duration::from_millis(200)).await;
 
@@ -1353,7 +1351,7 @@ async fn pretend_telegram(
             loop {
                 sleep(Duration::from_secs(2)).await;
                 server.typing(&friend, None, None);
-                server.typing(&group, Some(&Jid::tg_user(TG_PEOPLE[1].0)), Some(TG_PEOPLE[1].1));
+                server.typing(&support, Some(&Jid::tg_user(TG_PEOPLE[1].0)), Some(TG_PEOPLE[1].1));
                 sleep(Duration::from_secs(2)).await;
             }
         });

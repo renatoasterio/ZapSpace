@@ -29,7 +29,7 @@ Written in Rust, with no Electron and no browser: it opens fast and uses little 
 
 ZapSpace is a desktop WhatsApp client (macOS, Windows and Linux) made for people who answer on more than one number. Instead of one browser per account, or switching profiles all day, every number stays connected at the same time in a single app:
 
-- **Telegram too.** A personal Telegram account becomes one more account, through the Telegram API: private chats, groups, channels and bots in the same list as your WhatsApp numbers, voice and video calls with one person, and a list without the "joined Telegram" notices or deleted accounts. See [Telegram](docs/TELEGRAM.md) (in Portuguese).
+- **Telegram too.** A personal Telegram account becomes one more account, through the Telegram API: private chats, groups (a group with topics opens into its topics, each one a chat of its own), channels and bots in the same list as your WhatsApp numbers, voice and video calls with one person, and a list without the "joined Telegram" notices or deleted accounts. See [Telegram](docs/TELEGRAM.md) (in Portuguese).
 - **All accounts in one list.** Chats from every number appear together, each tagged with its account's name and color. One click narrows the list to a single number.
 - **You cannot answer from the wrong number without noticing.** The header says which account you are writing from, the text box repeats it, and your bubbles take the account's color.
 - **Native and light.** One Rust process. In demo mode, with three accounts and a chat open, the window uses about 68 MiB of memory and no CPU while idle.

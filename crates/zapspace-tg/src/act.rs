@@ -12,7 +12,7 @@ use zapspace_wa::{BotCommand, ButtonAnswer, Command, Event, GroupEnd, GroupMembe
 use crate::convert;
 use crate::login::turn_down;
 use crate::media::{FileRef, Note, picture};
-use crate::peers::{dialog_id, input_channel, input_user};
+use crate::peers::{GENERAL, dialog_id, input_channel, input_user};
 use crate::send::peer_of_dialog;
 use crate::session::Ctx;
 use crate::sync;
@@ -43,7 +43,8 @@ pub async fn handle<W: Wire>(ctx: Arc<Ctx<W>>, command: Command) {
         Command::Typing { chat } => {
             if let Some(peer) = ctx.peer(&chat) {
                 let action = tl::enums::SendMessageAction::SendMessageTypingAction;
-                let _ = ctx.wire.invoke(&tl::functions::messages::SetTyping { peer, top_msg_id: None, action }).await;
+                let top_msg_id = chat.topic_number().filter(|topic| *topic != GENERAL);
+                let _ = ctx.wire.invoke(&tl::functions::messages::SetTyping { peer, top_msg_id, action }).await;
             }
         }
         Command::SetPresence { online } => {
@@ -65,11 +66,12 @@ pub async fn handle<W: Wire>(ctx: Arc<Ctx<W>>, command: Command) {
             }
             let _ = reply.send(done);
         }
+        // A topic is not left nor taken away alone: that would be the whole group.
         Command::DeleteChat { chat, reply, .. } => {
-            let _ = reply.send(delete_chat(ctx, &chat).await);
+            let _ = reply.send(!chat.is_topic() && delete_chat(ctx, &chat).await);
         }
         Command::EndGroup { chat, reply, .. } => {
-            let left = leave(ctx, &chat).await;
+            let left = !chat.is_topic() && leave(ctx, &chat).await;
             let _ = reply.send(GroupEnd { left, closed: false, deleted_everywhere: left });
         }
         Command::GroupMembers { chat, reply } => {
@@ -178,6 +180,13 @@ async fn mark_read<W: Wire>(ctx: &Ctx<W>, chat: &Jid, through: i32) {
         }
         *read = through;
     }
+    if let (Some(topic), Some(peer)) = (chat.topic_number(), ctx.peer(chat)) {
+        let request = tl::functions::messages::ReadDiscussion { peer, msg_id: topic, read_max_id: through };
+        if ctx.wire.invoke(&request).await.is_ok() || topic != GENERAL {
+            return;
+        }
+        // "General" is no thread of replies on every server: what is read of the group reads it.
+    }
     match input_channel(&*ctx.store, chat) {
         Some(channel) => {
             let _ = ctx.wire.invoke(&tl::functions::channels::ReadHistory { channel, max_id: through }).await;
@@ -268,6 +277,11 @@ async fn avatar<W: Wire>(ctx: &Ctx<W>, jid: &Jid) -> Result<Option<Vec<u8>>, ()>
 
 async fn set_chat<W: Wire>(ctx: &Ctx<W>, meta: &ChatMeta) -> bool {
     let Some(peer) = ctx.peer(&meta.jid) else { return false };
+    // A topic is only silenced on its own: pinning and putting away are the whole group's.
+    let topic = meta.jid.topic_number();
+    if topic.is_some() && (meta.pinned.is_some() || meta.archived.is_some()) {
+        return false;
+    }
     let mut done = true;
     if let Some(pinned) = meta.pinned {
         let peer = tl::types::InputDialogPeer { peer: peer.clone() }.into();
@@ -278,8 +292,12 @@ async fn set_chat<W: Wire>(ctx: &Ctx<W>, meta: &ChatMeta) -> bool {
             None => 0,
             Some(until) => i32::try_from(until.as_secs()).unwrap_or(i32::MAX),
         };
+        let notify: tl::enums::InputNotifyPeer = match topic {
+            Some(top_msg_id) => tl::types::InputNotifyForumTopic { peer: peer.clone(), top_msg_id }.into(),
+            None => tl::types::InputNotifyPeer { peer: peer.clone() }.into(),
+        };
         let request = tl::functions::account::UpdateNotifySettings {
-            peer: tl::types::InputNotifyPeer { peer: peer.clone() }.into(),
+            peer: notify,
             settings: tl::types::InputPeerNotifySettings {
                 show_previews: None,
                 silent: None,

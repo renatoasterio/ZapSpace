@@ -75,7 +75,7 @@ A conta aparece na barra de contas como qualquer número, com um **@** no canto 
 - **O histórico vem quando você pede.** Cada conversa chega com a última mensagem; subir a conversa busca o que é mais antigo.
 - **Canais.** Onde só administradores publicam, a caixa de texto dá lugar a um aviso. Cada postagem mostra quantas pessoas viram, e as mensagens marcadas como **Patrocinado** são as que o próprio Telegram exibe no canal. Um canal aberto sem estar inscrito traz o botão **Entrar no canal**.
 - **Bots.** Os botões ficam sob a mensagem e o teclado de respostas prontas, sobre a caixa de texto. Digitar **/** lista os comandos do bot. Um bot com quem você nunca falou traz o botão **Iniciar**.
-- **Supergrupos com tópicos** aparecem numa conversa só, com o nome do tópico em cada mensagem.
+- **Grupos com tópicos** (as comunidades do Telegram) aparecem na lista como uma linha só, com o sinal # e a soma do que não foi lido nos tópicos. Um clique mostra os tópicos do grupo, cada um com a sua conversa; a seta volta para a lista. Silenciar e marcar como lido valem por tópico.
 - **Leitura, "digitando" e presença** seguem as regras do Telegram: não há como escondê-las numa conta dele.
 
 ## Linha de comando

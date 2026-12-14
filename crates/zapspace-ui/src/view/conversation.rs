@@ -617,9 +617,15 @@ fn header(ui: &mut Ui, model: &Model, palette: &Palette, who: &Who) -> Header {
         }
     });
     let typing = model.typing_in(thread.account, &thread.chat);
+    // A topic is said to be in its group.
+    let group = model.current_chat().and_then(|(tab, jid)| model.group_of(tab, jid)).map(|row| row.title.clone());
     let subtitle = if let Some(kind) = row.and_then(|row| format::chat_kind(&row.chat)).filter(|_| kind_mark.is_some())
     {
         kind.to_owned()
+    } else if let Some(group) = group {
+        format!("em {group}")
+    } else if thread.chat.is_topic() {
+        "Tópico".to_owned()
     } else if thread.chat.is_group() {
         "Grupo".to_owned()
     } else if who.channel != Channel::WhatsApp {
@@ -646,6 +652,7 @@ fn header(ui: &mut Ui, model: &Model, palette: &Palette, who: &Who) -> Header {
             ui.allocate_rect(rect, Sense::hover());
             let center = pos2(rect.left() + 38.0, rect.center().y);
             match face {
+                _ if thread.chat.is_topic() => paint::topic(ui.painter(), center, 21.0, tint),
                 Some(texture) => paint::face(ui.painter(), center, 21.0, texture),
                 None => paint::avatar(ui.painter(), center, 21.0, tint, &initials),
             }

@@ -224,6 +224,12 @@ pub fn avatar(painter: &Painter, center: Pos2, radius: f32, tint: usize, initial
     painter.text(center, Align2::CENTER_CENTER, initials, fonts::semibold(radius * 0.74), Color32::WHITE);
 }
 
+/// The face of a topic of a group: a hash sign in a circle of its colour.
+pub fn topic(painter: &Painter, center: Pos2, radius: f32, tint: usize) {
+    painter.circle_filled(center, radius, AVATARS[tint % AVATARS.len()]);
+    super::icons::draw(painter, center, radius * 0.9, super::icons::Icon::Hash, Color32::WHITE);
+}
+
 /// An account's tile: a rounded square in its colour with the first letter of its name.
 pub fn tile(painter: &Painter, rect: Rect, radius: f32, fill: Color32, letter: &str, ink: Color32) {
     painter.rect_filled(rect, radius, fill);

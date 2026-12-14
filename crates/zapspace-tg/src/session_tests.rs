@@ -1577,3 +1577,177 @@ async fn chats_of_joined_notices_and_deleted_accounts_are_unwanted() {
     assert_eq!(listed, [Jid::tg_user(ANA)]);
     assert_eq!(kept, [Jid::tg_user(ANA)]);
 }
+
+const FORUM: i64 = 50;
+
+/// A topic of the group with topics, with how much of it is unread.
+fn topic(id: i32, title: &str, top_message: i32, unread_count: i32) -> tl::types::ForumTopic {
+    tl::types::ForumTopic {
+        my: false,
+        closed: false,
+        pinned: false,
+        short: false,
+        hidden: false,
+        title_missing: false,
+        id,
+        date: 1_700_000_000,
+        peer: fixtures::peer_channel(FORUM),
+        title: title.to_owned(),
+        icon_color: 0,
+        icon_emoji_id: None,
+        top_message,
+        read_inbox_max_id: 0,
+        read_outbox_max_id: 0,
+        unread_count,
+        unread_mentions_count: 0,
+        unread_reactions_count: 0,
+        unread_poll_votes_count: 0,
+        from_id: fixtures::peer_user(ANA),
+        notify_settings: fixtures::notify(None),
+        draft: None,
+    }
+}
+
+/// A message of the group with topics, under a topic or under none.
+fn in_forum(id: i32, topic: Option<i32>, text: &str) -> tl::types::Message {
+    tl::types::Message {
+        from_id: Some(fixtures::peer_user(ANA)),
+        reply_to: topic
+            .map(|topic| tl::types::MessageReplyHeader { forum_topic: true, ..fixtures::answering(topic) }.into()),
+        ..fixtures::message(id, fixtures::peer_channel(FORUM), text)
+    }
+}
+
+/// A line whose account is in one group, which sorts its messages into two topics.
+fn forum_line() -> Arc<Fake> {
+    let wire = line();
+    wire.on(|request: &tl::functions::messages::GetDialogs| {
+        if request.folder_id != Some(0) {
+            return Ok(no_chats());
+        }
+        let forum = tl::types::Channel { forum: true, ..fixtures::channel(FORUM, "Comunidade", false) };
+        Ok(tl::types::messages::Dialogs {
+            dialogs: vec![
+                tl::types::Dialog { unread_count: 9, ..fixtures::dialog(fixtures::peer_channel(FORUM), 61) }.into(),
+            ],
+            messages: vec![in_forum(61, Some(40), "oferta").into()],
+            chats: vec![forum.into()],
+            users: people(),
+        }
+        .into())
+    });
+    wire.on(|request: &tl::functions::messages::GetForumTopics| {
+        assert_eq!(request.limit, 100);
+        let forum = tl::types::Channel { forum: true, ..fixtures::channel(FORUM, "Comunidade", false) };
+        Ok(tl::types::messages::ForumTopics {
+            order_by_create_date: false,
+            count: 2,
+            topics: vec![
+                tl::types::ForumTopic { closed: true, ..topic(40, "Vendas", 61, 3) }.into(),
+                topic(1, "General", 55, 0).into(),
+            ],
+            messages: vec![in_forum(61, Some(40), "oferta").into(), in_forum(55, None, "bem-vindos").into()],
+            chats: vec![forum.into()],
+            users: people(),
+            pts: 0,
+        }
+        .into())
+    });
+    wire
+}
+
+#[tokio::test]
+async fn a_group_with_topics_is_listed_as_its_topics() {
+    let folder = Folder::new().signed_in().await;
+    let (told, mut events) = mpsc::channel(64);
+    let ctx = Ctx::new(forum_line(), Arc::new(folder.store()), told, ME);
+    sync::dialogs(&ctx).await.unwrap();
+    drop(ctx);
+    let (mut unwanted, mut metas, mut kept) = (Vec::new(), Vec::new(), Vec::new());
+    while let Some(event) = events.recv().await {
+        match event {
+            Event::Unwanted(chats) => unwanted.extend(chats),
+            Event::Chats(told) => metas.extend(told),
+            Event::Messages { messages, .. } => {
+                kept.extend(messages.into_iter().map(|message| (message.chat, message.text)))
+            }
+            _ => {}
+        }
+    }
+    let group = Jid::tg_super(FORUM);
+    let (sales, general) = (Jid::tg_topic(FORUM, 40), Jid::tg_topic(FORUM, 1));
+    // What an older version kept of it in one conversation goes, once.
+    assert_eq!(unwanted, std::slice::from_ref(&group));
+    let of = |jid: &Jid| metas.iter().filter(|meta| meta.jid == *jid).cloned().collect::<Vec<_>>();
+    // The group itself has nothing unread: its topics do.
+    assert!(of(&group).iter().any(|meta| meta.unread == Some(0)));
+    assert!(of(&group).iter().any(|meta| meta.flags.is_some_and(|flags| flags.has(ChatFlags::FORUM))));
+    let sales_meta = of(&sales).pop().unwrap();
+    assert_eq!((sales_meta.name.as_deref(), sales_meta.unread), (Some("Vendas"), Some(3)));
+    assert!(sales_meta.flags.unwrap().has(ChatFlags::READ_ONLY));
+    assert_eq!(of(&general).pop().unwrap().name.as_deref(), Some("General"));
+    assert!(kept.contains(&(sales.clone(), Some("oferta".to_owned()))));
+    assert!(kept.contains(&(general, Some("bem-vindos".to_owned()))));
+    assert!(kept.iter().all(|(chat, _)| *chat != group));
+
+    // A later listing does not take it away again.
+    let (told, mut events) = mpsc::channel(64);
+    let ctx = Ctx::new(forum_line(), Arc::new(folder.store()), told, ME);
+    sync::dialogs(&ctx).await.unwrap();
+    drop(ctx);
+    while let Some(event) = events.recv().await {
+        assert!(!matches!(event, Event::Unwanted(_)));
+    }
+}
+
+#[tokio::test]
+async fn what_is_written_and_read_in_a_topic_stays_in_it() {
+    let wire = forum_line();
+    wire.on(|request: &tl::functions::messages::SendMessage| {
+        let Some(tl::enums::InputReplyTo::Message(to)) = &request.reply_to else { panic!("sent outside the topic") };
+        assert_eq!((to.reply_to_msg_id, to.top_msg_id), (40, Some(40)));
+        let sent = tl::types::UpdateShortSentMessage {
+            out: true,
+            id: 70,
+            pts: 0,
+            pts_count: 1,
+            date: 1_700_000_500,
+            media: None,
+            entities: None,
+            ttl_period: None,
+        };
+        Ok(sent.into())
+    });
+    wire.on(|request: &tl::functions::messages::ReadDiscussion| {
+        assert_eq!((request.msg_id, request.read_max_id), (40, 61));
+        Ok(true)
+    });
+    wire.on(|request: &tl::functions::messages::SetTyping| {
+        assert_eq!(request.top_msg_id, Some(40));
+        Ok(true)
+    });
+    let mut run = start(Folder::new().signed_in().await, wire).online().await;
+    let sales = Jid::tg_topic(FORUM, 40);
+    run.tell(Command::SendText {
+        chat: sales.clone(),
+        id: MessageId::new("LOCAL1"),
+        text: "eu quero".to_owned(),
+        reply: None,
+    })
+    .await;
+    run.until(accepted).await;
+    run.tell(Command::Typing { chat: sales.clone() }).await;
+    run.tell(Command::MarkRead {
+        chat: sales.clone(),
+        messages: vec![ReadTarget { id: MessageId::new("61"), sender: ana() }],
+    })
+    .await;
+    // Leaving a topic would leave the whole group: it is refused.
+    let (reply, answer) = oneshot::channel();
+    run.tell(Command::DeleteChat { chat: sales, last: None, reply }).await;
+    assert!(!heard(answer).await);
+    run.quiet().await;
+    let asked = run.wire.asked();
+    let count = |name: &str| asked.iter().filter(|asked| **asked == name).count();
+    assert_eq!((count("ReadDiscussion"), count("SetTyping"), count("LeaveChannel")), (1, 1, 0));
+}

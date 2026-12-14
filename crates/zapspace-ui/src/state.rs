@@ -305,12 +305,40 @@ impl AccountTab {
                 ChatRow::new(chat, clock, now)
             })
             .collect();
+        gather_topics(&mut self.chats, clock, now);
         self.chats_stale = false;
         Ok(())
     }
 
     fn unread_in(&self, jid: &Jid) -> u32 {
         self.chats.iter().find(|row| &row.chat.jid == jid).map_or(0, |row| row.chat.unread)
+    }
+}
+
+/// A group with topics stands in the list for all of them: as new as its newest topic, with
+/// that topic's last message under its name, and what is unread in all of them.
+fn gather_topics(rows: &mut [ChatRow], clock: &Clock, now: Timestamp) {
+    let mut gathered = false;
+    for index in 0..rows.len() {
+        let group = &rows[index].chat;
+        if !group.flags.has(ChatFlags::FORUM) || group.jid.is_topic() {
+            continue;
+        }
+        let jid = group.jid.clone();
+        let topics: Vec<&ChatRow> = rows.iter().filter(|row| row.chat.jid.forum().as_ref() == Some(&jid)).collect();
+        let Some(newest) = topics.iter().max_by_key(|row| row.chat.last_timestamp) else { continue };
+        let unread = topics.iter().map(|row| row.chat.unread).sum();
+        let (last, preview) = (newest.chat.last_timestamp, newest.preview.clone());
+        let preview = if preview.is_empty() { newest.title.clone() } else { format!("{}: {preview}", newest.title) };
+        let row = &mut rows[index];
+        row.chat.unread = unread;
+        row.chat.last_timestamp = row.chat.last_timestamp.max(last);
+        row.preview = preview;
+        row.stamp = clock.list_stamp(row.chat.last_timestamp, now);
+        gathered = true;
+    }
+    if gathered {
+        rows.sort_by(|a, b| b.chat.pinned.cmp(&a.chat.pinned).then(b.chat.last_timestamp.cmp(&a.chat.last_timestamp)));
     }
 }
 
@@ -559,6 +587,8 @@ pub struct Model {
     list_stale: bool,
     /// The chat open while the list shows every account.
     all_selected: Option<(AccountId, Jid)>,
+    /// The group whose topics the list shows in the place of the chats, while it does.
+    pub forum: Option<(AccountId, Jid)>,
     /// The conversation on screen: the chat the scope has open.
     pub thread: Option<Thread>,
     thread_stale: bool,
@@ -686,6 +716,7 @@ impl Model {
             reached: None,
             list_stale: true,
             all_selected: None,
+            forum: None,
             thread: None,
             thread_stale: false,
             change: Change::Nothing,
@@ -1330,10 +1361,15 @@ impl Model {
             Event::Notify { account, chat, .. } => {
                 if let Some(tab) = self.tabs.iter().find(|tab| tab.handle.id() == account) {
                     // Read here, not from the list: the list is not kept fresh while the window is hidden.
-                    let title = match tab.handle.archive().chat(&chat) {
+                    let archive = tab.handle.archive();
+                    let mut title = match archive.chat(&chat) {
                         Ok(Some(chat)) => format::chat_title(&chat),
                         _ => "Nova conversa".to_owned(),
                     };
+                    // A topic is named with its group: "Vendas · Comunidade".
+                    if let Some(Ok(Some(group))) = chat.forum().map(|group| archive.chat(&group)) {
+                        title = format!("{title} · {}", format::chat_title(&group));
+                    }
                     if self.alerts.len() < 16 {
                         self.alerts.push(Alert {
                             chat: title,
@@ -1358,6 +1394,9 @@ impl Model {
         };
         if self.all_selected.as_ref().is_some_and(|(account, _)| *account == removed) {
             self.all_selected = None;
+        }
+        if self.forum.as_ref().is_some_and(|(account, _)| *account == removed) {
+            self.forum = None;
         }
         // Whatever was about to be sent from that number has nowhere to go.
         if self.attach.sheet.as_ref().is_some_and(|sheet| sheet.target.account == removed) {
@@ -1471,11 +1510,22 @@ impl Model {
             Scope::Account(index) => index..(index + 1).min(self.tabs.len()),
         };
         self.list.clear();
+        let forum = self.forum_shown();
         for index in tabs {
+            if forum.as_ref().is_some_and(|(tab, _)| *tab != index) {
+                continue;
+            }
             for (position, row) in self.tabs[index].chats.iter().enumerate() {
+                // The topics of a group are in it, not in the list of chats.
+                if row.chat.jid.forum() != forum.as_ref().map(|(_, group)| group.clone()) {
+                    continue;
+                }
                 // The chat on screen stays in the list, even once reading it made it "read".
-                let is_open = open.as_ref().is_some_and(|(tab, jid)| *tab == index && *jid == row.chat.jid);
+                let is_open = open.as_ref().is_some_and(|(tab, jid)| {
+                    *tab == index && (*jid == row.chat.jid || jid.forum().as_ref() == Some(&row.chat.jid))
+                });
                 let shown = match self.show {
+                    _ if forum.is_some() => true,
                     Show::Everything => true,
                     Show::Unread => row.chat.unread > 0 || is_open,
                     Show::Groups => row.chat.is_group,
@@ -1485,7 +1535,7 @@ impl Model {
                 }
             }
         }
-        if self.scope == Scope::All && self.tabs.len() > 1 {
+        if self.scope == Scope::All && self.tabs.len() > 1 && forum.is_none() {
             // Each account's chats come ordered already; merge them the same way
             // (pinned ones first, then the most recent). The sort keeps ties in account order.
             let tabs = &self.tabs;
@@ -1542,6 +1592,7 @@ impl Model {
         }
         self.drop_empty_drafts();
         self.scope = scope;
+        self.forum = None;
         // Read what the new scope needs now, so that the very next frame draws it.
         self.load_stale_chats();
         self.rebuild_list();
@@ -1559,6 +1610,37 @@ impl Model {
     /// Call after `search` changes.
     pub fn search_changed(&mut self) {
         self.rebuild_list();
+    }
+
+    /// The group whose topics the list shows, as the position of its account and its address.
+    pub fn forum_shown(&self) -> Option<(usize, Jid)> {
+        let (account, group) = self.forum.as_ref()?;
+        let tab = self.tabs.iter().position(|tab| tab.handle.id() == *account)?;
+        Some((tab, group.clone()))
+    }
+
+    /// Shows the topics of a group of the account at `tab` in the place of the chats, and
+    /// asks the service for news of them.
+    pub fn open_forum(&mut self, tab: usize, group: &Jid) {
+        let Some(account) = self.tabs.get(tab).map(|tab| tab.handle.id()) else { return };
+        self.forum = Some((account, group.clone()));
+        self.search.clear();
+        self.tabs[tab].handle.load_older(group);
+        self.rebuild_list();
+    }
+
+    /// Back from the topics of a group to the list of chats.
+    pub fn close_forum(&mut self) {
+        if self.forum.take().is_some() {
+            self.search.clear();
+            self.rebuild_list();
+        }
+    }
+
+    /// The row of the group a topic is in, of the account at `tab`.
+    pub fn group_of(&self, tab: usize, topic: &Jid) -> Option<&ChatRow> {
+        let group = topic.forum()?;
+        self.tabs.get(tab)?.chats.iter().find(|row| row.chat.jid == group)
     }
 
     /// Opens a chat of the account at `tab`. In a list limited to another account this does nothing.
@@ -1588,6 +1670,12 @@ impl Model {
             self.set_scope(Scope::Account(tab));
         }
         self.open_chat(tab, jid);
+        // A topic is shown among the others of its group.
+        if let Some(group) = jid.forum() {
+            self.forum = Some((account, group));
+            self.search.clear();
+            self.rebuild_list();
+        }
     }
 
     /// Leaves the open chat (Escape).
@@ -3021,6 +3109,12 @@ impl Model {
     pub fn mark_chat_read(&mut self, tab: usize, chat: &Jid) {
         if let Some(account) = self.tabs.get(tab) {
             account.handle.mark_read(chat);
+            // A group with topics is read in each of them.
+            for row in account.chats.iter().filter(|row| row.chat.jid.forum().as_ref() == Some(chat)) {
+                if row.chat.unread > 0 {
+                    account.handle.mark_read(&row.chat.jid);
+                }
+            }
         }
     }
 
@@ -3457,7 +3551,16 @@ impl Model {
 
     /// What the chat on screen is, beyond what its address tells.
     pub fn flags_here(&self) -> ChatFlags {
-        self.current_row().map_or(ChatFlags::NONE, |row| row.chat.flags)
+        let Some(row) = self.current_row() else { return ChatFlags::NONE };
+        // What the account may do in a topic is what it may do in its group, and then some.
+        let group = self.current_chat().and_then(|(tab, jid)| self.group_of(tab, jid)).map(|row| row.chat.flags);
+        match group {
+            Some(group) => {
+                let shared = ChatFlags(group.0 & (ChatFlags::READ_ONLY.0 | ChatFlags::NOT_JOINED.0));
+                ChatFlags(row.chat.flags.0 | shared.0)
+            }
+            None => row.chat.flags,
+        }
     }
 
     /// "digitando…" for a chat, while somebody writes in it.
@@ -5310,5 +5413,47 @@ mod tests {
         fixture.model.start_chat(0, "@ninguemaqui");
         fixture.settle();
         assert_eq!(fixture.model.notice.as_deref(), Some("Ninguém usa o nome @ninguemaqui no Telegram."));
+    }
+}
+
+#[cfg(test)]
+mod topics_tests {
+    use super::*;
+    use zapspace_model::MessageKind;
+
+    fn row(jid: Jid, name: &str, last: i64, unread: u32, flags: ChatFlags) -> ChatRow {
+        let chat = Chat {
+            jid,
+            name: Some(name.to_owned()),
+            is_group: true,
+            last_timestamp: Timestamp::from_secs(last),
+            last_kind: MessageKind::Text,
+            last_text: Some(format!("em {name}")),
+            last_from_me: false,
+            unread,
+            pinned: false,
+            archived: false,
+            muted_until: None,
+            phone: None,
+            flags,
+        };
+        ChatRow::new(chat, &Clock::utc(), Timestamp::from_secs(1_700_100_000))
+    }
+
+    #[test]
+    fn a_group_with_topics_stands_for_them_in_the_list() {
+        let mut rows = vec![
+            row(Jid::tg_user(5), "Ana", 1_700_000_500, 1, ChatFlags::NONE),
+            row(Jid::tg_super(50), "Comunidade", 1_700_000_000, 0, ChatFlags::FORUM),
+            row(Jid::tg_topic(50, 1), "General", 1_700_000_100, 2, ChatFlags::NONE),
+            row(Jid::tg_topic(50, 40), "Vendas", 1_700_000_900, 3, ChatFlags::NONE),
+        ];
+        gather_topics(&mut rows, &Clock::utc(), Timestamp::from_secs(1_700_100_000));
+        // As new as its newest topic, so it goes before Ana.
+        assert_eq!(rows[0].chat.jid, Jid::tg_super(50));
+        let group = &rows[0];
+        assert_eq!(group.chat.unread, 5);
+        assert_eq!(group.chat.last_timestamp, Timestamp::from_secs(1_700_000_900));
+        assert_eq!(group.preview, "Vendas: em Vendas");
     }
 }

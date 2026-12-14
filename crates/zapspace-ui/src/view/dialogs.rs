@@ -857,12 +857,15 @@ impl Dialogs {
                 if row(ui, palette, &line, Some(Icon::ChevronRight)).clicked() {
                     choose = !choose;
                 }
-                divider(ui, palette);
-                let value = if pinned { "Sim" } else { "Não" };
-                let line =
-                    Line { icon: Some(Icon::Pin), title: "Fixar no topo", value: Some(value), ..Line::default() };
-                if row(ui, palette, &line, Some(Icon::ChevronRight)).clicked() {
-                    outcome = Outcome::Pin(!pinned);
+                // Where a topic stands in its group is for who runs the group to say.
+                if !card.jid.is_topic() {
+                    divider(ui, palette);
+                    let value = if pinned { "Sim" } else { "Não" };
+                    let line =
+                        Line { icon: Some(Icon::Pin), title: "Fixar no topo", value: Some(value), ..Line::default() };
+                    if row(ui, palette, &line, Some(Icon::ChevronRight)).clicked() {
+                        outcome = Outcome::Pin(!pinned);
+                    }
                 }
                 divider(ui, palette);
                 let line = Line { title: "Conversa pela conta", value: Some(&tab.profile.label), ..Line::default() };
@@ -886,6 +889,10 @@ impl Dialogs {
             });
             ui.add_space(12.0);
 
+            // A topic is not taken away alone: that would be leaving its whole group.
+            if card.jid.is_topic() {
+                return;
+            }
             group(ui, palette, |ui| {
                 let line = Line {
                     icon: Some(Icon::Trash),
