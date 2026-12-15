@@ -2,7 +2,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Jid, MediaInfo, MessageId, Timestamp};
+use crate::{Jid, LinkPreview, MediaInfo, MessageId, Timestamp};
 
 /// What a message carries. UI text for each kind (for example "Foto" in a chat
 /// preview) belongs to the UI, so it can be localised; nothing here is
@@ -172,6 +172,13 @@ pub struct Extra {
     /// Who signed a post of a channel.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature: Option<String>,
+    /// The page of the web address in the words, shown as a card with them: what came
+    /// with the message, or what was shown to whoever wrote it before it was sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<Box<LinkPreview>>,
+    /// The words go out without the page of their address: whoever wrote them said so.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bare_link: bool,
 }
 
 impl Extra {
@@ -182,6 +189,8 @@ impl Extra {
             && self.views.is_none()
             && self.topic.is_none()
             && self.signature.is_none()
+            && self.link.is_none()
+            && !self.bare_link
     }
 
     /// `None` when there is nothing to keep.
@@ -392,6 +401,27 @@ mod tests {
         let text = serde_json::to_string(&dressed).unwrap();
         assert_eq!(serde_json::from_str::<Extra>(&text).unwrap(), dressed);
         assert_eq!(serde_json::from_str::<Extra>("{}").unwrap(), Extra::default());
+    }
+
+    #[test]
+    fn the_page_of_an_address_is_kept_with_the_message_and_so_is_leaving_it_out() {
+        let page = LinkPreview {
+            url: "https://exemplo.com.br".into(),
+            title: "Exemplo".into(),
+            description: None,
+            thumbnail: Some(vec![0xff, 0xd8, 0xff]),
+            size: None,
+        };
+        let with = Extra { link: Some(Box::new(page)), ..Extra::default() };
+        assert!(!with.is_empty());
+        let text = serde_json::to_string(&with).unwrap();
+        assert_eq!(text, r#"{"link":{"url":"https://exemplo.com.br","title":"Exemplo","thumbnail":"/9j/"}}"#);
+        assert_eq!(serde_json::from_str::<Extra>(&text).unwrap(), with);
+
+        let without = Extra { bare_link: true, ..Extra::default() };
+        assert!(!without.is_empty());
+        assert_eq!(serde_json::to_string(&without).unwrap(), r#"{"bare_link":true}"#);
+        assert_eq!(serde_json::from_str::<Extra>(r#"{"bare_link":true}"#).unwrap(), without);
     }
 
     #[test]

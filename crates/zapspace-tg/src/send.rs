@@ -7,7 +7,9 @@ use std::sync::Arc;
 use grammers_client::{InvocationError, tl};
 use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc;
-use zapspace_model::{Jid, MessageId, MessageKind, OutgoingMedia, Timestamp};
+use zapspace_model::{
+    Change, Extra, Jid, LinkPreview, MessageChange, MessageId, MessageKind, OutgoingMedia, Timestamp,
+};
 use zapspace_wa::{Command, Event, Reply, SendRefusal};
 
 use crate::convert;
@@ -36,6 +38,8 @@ struct Sent {
     number: Option<i32>,
     timestamp: Timestamp,
     raw: Option<Vec<u8>>,
+    /// The page the service made of the address in the words, as its answer tells it.
+    page: Option<LinkPreview>,
 }
 
 /// The number the service tells a message apart by when it is sent twice: made of the
@@ -84,28 +88,48 @@ pub async fn run<W: Wire>(ctx: Arc<Ctx<W>>, mut queue: mpsc::UnboundedReceiver<C
             | Command::Forward { chat, id, .. } => (chat.clone(), id.clone()),
             _ => continue,
         };
+        // Words sent before the program had the page of their address to show: the one
+        // the service made of it is taken from its answer.
+        let words = match &command {
+            Command::SendText { text, link: None, bare_link: false, .. } => Some(text.clone()),
+            _ => None,
+        };
         let outcome = if ctx.state().cancelled.remove(&id) { Err(Failure::Rejected) } else { one(&ctx, command).await };
         ctx.state().cancelled.remove(&id);
+        let mut page = None;
         let event = match outcome {
-            Ok(sent) => Event::Accepted {
-                chat,
-                id,
-                timestamp: sent.timestamp,
-                raw: sent.raw,
-                server_id: sent.number.map(convert::id_of),
-            },
+            Ok(sent) => {
+                page = sent.page.zip(words).zip(sent.number).map(|found| (chat.clone(), found));
+                Event::Accepted {
+                    chat,
+                    id,
+                    timestamp: sent.timestamp,
+                    raw: sent.raw,
+                    server_id: sent.number.map(convert::id_of),
+                }
+            }
             Err(Failure::Rejected) => Event::Rejected { chat, id },
             Err(Failure::Refused(reason)) => Event::Refused { chat, id, reason },
         };
         if !ctx.tell(event).await {
             return;
         }
+        if let Some((chat, ((link, text), number))) = page {
+            let extra = Extra { link: Some(Box::new(link)), ..Extra::default() };
+            let change = Change::Rewritten { text: Some(text), extra: Some(extra), edited: false };
+            let change = MessageChange { chat, id: convert::id_of(number), by: ctx.me_jid(), by_me: true, change };
+            if !ctx.tell(Event::Changes { changes: vec![change], committed: None }).await {
+                return;
+            }
+        }
     }
 }
 
 async fn one<W: Wire>(ctx: &Ctx<W>, command: Command) -> Result<Sent, Failure> {
     match command {
-        Command::SendText { chat, id, text, reply } => text_message(ctx, &chat, &id, text, reply).await,
+        Command::SendText { chat, id, text, reply, bare_link, .. } => {
+            text_message(ctx, &chat, &id, text, reply, bare_link).await
+        }
         Command::SendContact { chat, id, name, phone } => {
             let media = tl::types::InputMediaContact {
                 phone_number: phone,
@@ -158,10 +182,12 @@ async fn text_message<W: Wire>(
     id: &MessageId,
     text: String,
     reply: Option<Reply>,
+    bare_link: bool,
 ) -> Result<Sent, Failure> {
     let peer = ctx.peer(chat).ok_or(Failure::Refused(SendRefusal::NotAllowed))?;
     let request = tl::functions::messages::SendMessage {
-        no_webpage: false,
+        // The page of an address is made by the service: all there is to say is not to.
+        no_webpage: bare_link,
         silent: false,
         background: false,
         clear_draft: true,
@@ -247,7 +273,7 @@ async fn forward<W: Wire>(
     let Some((from_peer, note)) = from else {
         // Nothing says where it is on the service: its words go as a message of their own.
         return match text.filter(|text| !text.trim().is_empty()) {
-            Some(text) => text_message(ctx, chat, id, text, None).await,
+            Some(text) => text_message(ctx, chat, id, text, None, false).await,
             None => Err(Failure::Rejected),
         };
     };
@@ -287,7 +313,13 @@ async fn taken<W: Wire>(ctx: &Ctx<W>, chat: &Jid, id: &MessageId, answer: tl::en
     let plain = |number: i32| dialog_id(chat).map(|chat| Note { chat, message: number, file: None }.encode());
     let (updates, users, chats) = match answer {
         tl::enums::Updates::UpdateShortSentMessage(sent) => {
-            return Sent { number: Some(sent.id), timestamp: convert::moment(sent.date, sent.id), raw: plain(sent.id) };
+            // All that comes back is its number, and the page of its address when there is one.
+            let (page, picture) = match &sent.media {
+                Some(tl::enums::MessageMedia::WebPage(media)) => convert::page(&media.webpage).unzip(),
+                _ => (None, None),
+            };
+            let raw = dialog_id(chat).map(|chat| Note { chat, message: sent.id, file: picture.flatten() }.encode());
+            return Sent { number: Some(sent.id), timestamp: convert::moment(sent.date, sent.id), raw, page };
         }
         tl::enums::Updates::Updates(all) => (all.updates, all.users, all.chats),
         tl::enums::Updates::Combined(all) => (all.updates, all.users, all.chats),
@@ -317,10 +349,12 @@ async fn taken<W: Wire>(ctx: &Ctx<W>, chat: &Jid, id: &MessageId, answer: tl::en
         .map(|parsed| parsed.message)
         .find(|message| number.is_none_or(|number| message.id == convert::id_of(number)));
     let number = number.or_else(|| message.as_ref().and_then(|message| convert::number_of(&message.id)));
+    let page = message.as_ref().and_then(|message| message.extra.as_ref()?.link.as_deref().cloned());
     Sent {
         number,
         timestamp: message.as_ref().map_or_else(Timestamp::now, |message| message.timestamp),
         raw: message.and_then(|message| message.raw).or_else(|| number.and_then(plain)),
+        page,
     }
 }
 

@@ -218,6 +218,14 @@ pub enum Event {
         message: MessageId,
         answer: Result<zapspace_wa::ButtonAnswer, ()>,
     },
+    /// What the service makes of the address in a text being written
+    /// ([`crate::AccountHandle::ask_link_page`]); `None` when it makes nothing of it, or
+    /// could not be asked.
+    LinkPage {
+        account: AccountId,
+        serial: u64,
+        page: Option<zapspace_model::LinkPreview>,
+    },
     /// The commands a program takes; `None` when it could not be asked.
     BotCommands {
         account: AccountId,

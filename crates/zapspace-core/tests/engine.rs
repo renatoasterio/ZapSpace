@@ -1946,6 +1946,46 @@ async fn a_status_goes_to_the_address_book_under_the_rule_of_the_phone() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_goes_with_the_page_of_its_address_or_without_it_when_asked() {
+    use zapspace_model::LinkPreview;
+
+    let mut h = harness().await;
+    let (account, server) = add_online(&mut h, "Empresa").await;
+    let alice = Jid::new(ALICE);
+    let link = LinkPreview {
+        url: "https://exemplo.com.br/pao".into(),
+        title: "Pão caseiro".into(),
+        description: Some("Receita de pão, passo a passo.".into()),
+        thumbnail: Some(vec![0xff, 0xd8, 0xff]),
+        size: None,
+    };
+    let words = "veja https://exemplo.com.br/pao";
+    let with = account.send_text_linked(&alice, words, None, Some(link.clone()), false);
+    eventually("the first to go", || status_of(&account, &alice, &with) == Some(DeliveryStatus::Sent)).await;
+    let bare = account.send_text_linked(&alice, words, None, None, true);
+    eventually("the second to go", || status_of(&account, &alice, &bare) == Some(DeliveryStatus::Sent)).await;
+
+    // What the service was handed.
+    let sent = server.sent();
+    assert_eq!((sent[0].text.as_str(), sent[0].link.as_ref(), sent[0].bare_link), (words, Some(&link), false));
+    assert_eq!((sent[1].text.as_str(), sent[1].link.as_ref(), sent[1].bare_link), (words, None, true));
+
+    // What the conversation keeps: the page beside the words of the one it went with.
+    let kept = |id: &MessageId| account.archive().message(&alice, id).unwrap().unwrap().message.extra;
+    assert_eq!(kept(&with).and_then(|extra| extra.link), Some(Box::new(link)));
+    assert!(kept(&bare).is_some_and(|extra| extra.link.is_none() && extra.bare_link));
+
+    // A service that makes no page of its own has none to give while the message is written.
+    account.ask_link_page(words, 7);
+    let page = wait_for(&mut h.events, |event| match event {
+        Event::LinkPage { serial: 7, page, .. } => Some(page.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(page, None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn words_are_published_as_a_status_with_their_page_and_a_status_is_taken_back() {
     use zapspace_model::{ContactInfo, LinkPreview};
 
@@ -1961,6 +2001,7 @@ async fn words_are_published_as_a_status_with_their_page_and_a_status_is_taken_b
         title: "Novidade".into(),
         description: Some("Uma linha sobre a página".into()),
         thumbnail: Some(vec![0xff, 0xd8, 0xff]),
+        size: None,
     };
     let id = account.post_status_text("Olha só https://exemplo.com.br/novidade", 0xFF12_3456, Some(link.clone()));
     eventually("the server to take it", || status_of(&account, &status, &id) == Some(DeliveryStatus::Sent)).await;

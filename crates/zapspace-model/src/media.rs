@@ -84,6 +84,39 @@ pub fn sticker_sound_path(sticker: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// The pixels of a JPEG or a PNG, read from its first bytes without opening it: enough
+/// to lay a picture out before it is drawn. `None` for anything else, and for a picture
+/// that says it has no size.
+pub fn picture_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    let pair =
+        |at: usize| -> Option<u32> { Some(u32::from(u16::from_be_bytes([*bytes.get(at)?, *bytes.get(at + 1)?]))) };
+    let size = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") && bytes.get(12..16) == Some(b"IHDR") {
+        let side = |at: usize| Some(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
+        (side(16)?, side(20)?)
+    } else if bytes.starts_with(&[0xff, 0xd8]) {
+        // Segment after segment, until the one that says how the picture is made.
+        let mut at = 2;
+        loop {
+            if *bytes.get(at)? != 0xff {
+                return None;
+            }
+            let marker = *bytes.get(at + 1)?;
+            match marker {
+                // Padding, and the markers that stand alone.
+                0xff => at += 1,
+                0x01 | 0xd0..=0xd8 => at += 2,
+                0xc0..=0xcf if !matches!(marker, 0xc4 | 0xc8 | 0xcc) => break (pair(at + 7)?, pair(at + 5)?),
+                // The picture's data starts, or the file ends, with no size said.
+                0xd9 | 0xda => return None,
+                _ => at += 2 + pair(at + 2)? as usize,
+            }
+        }
+    } else {
+        return None;
+    };
+    (size.0 > 0 && size.1 > 0).then_some(size)
+}
+
 /// Which file of a message is meant: a sticker that plays a sound has two.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum MediaPart {
@@ -128,6 +161,24 @@ impl fmt::Debug for OutgoingMedia {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_pixels_of_a_picture_are_read_from_its_first_bytes() {
+        // A JPEG: an application segment, then the one that says its size (168 high, 320 wide).
+        let jpeg =
+            [0xff, 0xd8, 0xff, 0xe0, 0x00, 0x04, 0x4a, 0x46, 0xff, 0xc0, 0x00, 0x11, 0x08, 0x00, 0xa8, 0x01, 0x40, 3];
+        assert_eq!(picture_size(&jpeg), Some((320, 168)));
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        png.extend_from_slice(&[0, 0, 0, 96, 0, 0, 0, 64, 8, 2]);
+        assert_eq!(picture_size(&png), Some((96, 64)));
+        // Cut short, without a size, of no size, or not a picture: nothing is made up.
+        assert_eq!(picture_size(&jpeg[..14]), None);
+        assert_eq!(picture_size(&[0xff, 0xd8, 0xff, 0xda, 0x00, 0x02]), None);
+        assert_eq!(picture_size(&[0xff, 0xd8, 0xff, 0xc0, 0x00, 0x11, 0x08, 0, 0, 0, 0]), None);
+        assert_eq!(picture_size(&[0xff, 0xd8, 0xff, 0xe0, 0xff, 0xff]), None);
+        assert_eq!(picture_size(b"GIF89a"), None);
+        assert_eq!(picture_size(&[]), None);
+    }
 
     #[test]
     fn debug_never_prints_names_captions_or_paths() {

@@ -7,8 +7,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, Row, TransactionBehavior, named_params, params};
 use zapspace_model::{
     Change, Chat, ChatFilter, ChatFlags, ChatMeta, ContactInfo, Cursor, DeliveryStatus, Extra, Folder, FolderRules,
-    Jid, MediaInfo, Message, MessageChange, MessageId, MessageKind, MessagePage, Origin, OutgoingMedia, Quote,
-    Reaction, ReadTarget, SearchHit, SecretKey, StoredMessage, Timestamp, Unread,
+    Jid, LinkPreview, MediaInfo, Message, MessageChange, MessageId, MessageKind, MessagePage, Origin, OutgoingMedia,
+    Quote, Reaction, ReadTarget, SearchHit, SecretKey, StoredMessage, Timestamp, Unread,
 };
 use zeroize::Zeroizing;
 
@@ -309,7 +309,7 @@ const UNREAD: &str = "
       AND jid != 'status@broadcast'";
 
 const PENDING: &str = "
-    SELECT chat, id, body, ts, seq, quote, kind FROM message
+    SELECT chat, id, body, ts, seq, quote, kind, extra FROM message
     WHERE from_me = 1 AND status = 0 AND kind IN (0, 8) AND body IS NOT NULL
     ORDER BY ts, seq
     LIMIT :limit";
@@ -352,6 +352,10 @@ pub struct PendingText {
     pub quote: Option<Quote>,
     /// Whether it is a contact card (see `zapspace_model::card_text`), not words.
     pub card: bool,
+    /// The page of the address in its words, that goes with them.
+    pub link: Option<LinkPreview>,
+    /// It goes without the page of its address (see `zapspace_model::Extra::bare_link`).
+    pub bare_link: bool,
 }
 
 /// Somebody a message sent from here reached, and when.
@@ -790,6 +794,7 @@ impl Archive {
         let conn = self.read();
         let mut stmt = conn.prepare_cached(PENDING)?;
         let rows = stmt.query_map(named_params! { ":limit": limit.clamp(1, MAX_PAGE) as i64 }, |row| {
+            let extra = row.get::<_, Option<String>>(7)?.as_deref().and_then(extra_from).unwrap_or_default();
             Ok(PendingText {
                 chat: Jid::from(row.get::<_, String>(0)?),
                 id: MessageId::from(row.get::<_, String>(1)?),
@@ -798,6 +803,8 @@ impl Archive {
                 seq: row.get(4)?,
                 quote: row.get::<_, Option<String>>(5)?.as_deref().and_then(quote_from),
                 card: row.get::<_, i64>(6)? == i64::from(MessageKind::Contact.code()),
+                link: extra.link.map(|link| *link),
+                bare_link: extra.bare_link,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -959,6 +966,30 @@ impl Archive {
         Ok((changed > 0).then_some(seq))
     }
 
+    /// Gives the page of a message's address the picture it came without: a service that
+    /// keeps the picture apart sends it when asked. A page that already has one keeps it,
+    /// and a picture too big to keep is refused. Returns whether it was stored.
+    pub fn set_link_picture(&self, chat: &Jid, id: &MessageId, picture: &[u8]) -> Result<bool, StoreError> {
+        if picture.is_empty() || picture.len() > LinkPreview::PICTURE_BYTES {
+            return Ok(false);
+        }
+        let conn = self.write();
+        let found: Option<(i64, Option<String>)> = conn
+            .prepare_cached("SELECT seq, extra FROM message WHERE chat = ?1 AND id = ?2")?
+            .query_row([chat.as_str(), id.as_str()], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?;
+        let Some((seq, Some(mut extra))) = found.map(|(seq, extra)| (seq, extra.as_deref().and_then(extra_from)))
+        else {
+            return Ok(false);
+        };
+        match extra.link.as_mut() {
+            Some(link) if link.thumbnail.is_none() => link.thumbnail = Some(picture.to_vec()),
+            _ => return Ok(false),
+        }
+        conn.prepare_cached("UPDATE message SET extra = ?2 WHERE seq = ?1")?.execute((seq, extra_column(&extra)))?;
+        Ok(true)
+    }
+
     /// Applies what the author of a message did to it afterwards: a new text,
     /// or taking it back. Returns whether anything changed.
     ///
@@ -1046,12 +1077,31 @@ impl Archive {
                 if wordless || body.as_deref() == Some(text.as_str()) {
                     return Ok(false);
                 }
+                // The page of an address goes when the address is no longer in the words.
+                let mut kept = extra.as_deref().and_then(extra_from).unwrap_or_default();
+                if kept.link.as_ref().is_some_and(|link| !text.contains(link.url.as_str())) {
+                    kept.link = None;
+                    tx.prepare_cached("UPDATE message SET extra = ?2 WHERE seq = ?1")?
+                        .execute((seq, extra_column(&kept)))?;
+                }
                 let text = Some(text.as_str()).filter(|text| !text.is_empty());
                 tx.prepare_cached("UPDATE message SET body = ?2, edited = 1 WHERE seq = ?1")?.execute((seq, text))?;
             }
             Change::Rewritten { text, extra: now, edited } => {
                 let text = text.as_deref().filter(|text| !text.is_empty());
-                let now = now.as_ref().and_then(extra_column);
+                // The service says the page again without its picture, which it keeps apart:
+                // the one brought for the same address stays.
+                let had = extra.as_deref().and_then(extra_from).and_then(|kept| kept.link);
+                let now = match (now.as_ref(), had) {
+                    (Some(now), Some(had)) if now.link.as_ref().is_some_and(|link| link.url == had.url) => {
+                        let mut now = now.clone();
+                        if let Some(link) = now.link.as_mut().filter(|link| link.thumbnail.is_none()) {
+                            link.thumbnail = had.thumbnail;
+                        }
+                        extra_column(&now)
+                    }
+                    (now, _) => now.and_then(extra_column),
+                };
                 let edited = was_edited || *edited;
                 if body.as_deref() == text && extra == now && edited == was_edited {
                     return Ok(false);
@@ -3369,6 +3419,90 @@ mod tests {
         expired.muted_until = Some(Some(Timestamp::from_secs(1)));
         archive.upsert_chats(&[expired]).unwrap();
         assert_eq!(archive.unread(now).unwrap(), Unread { chats: 2, messages: 3 });
+    }
+
+    fn page(picture: Option<Vec<u8>>) -> LinkPreview {
+        LinkPreview {
+            url: "https://exemplo.com.br/pao".into(),
+            title: "Pão caseiro".into(),
+            description: Some("Receita de pão, passo a passo.".into()),
+            thumbnail: picture,
+            size: Some((320, 168)),
+        }
+    }
+
+    #[test]
+    fn the_page_of_an_address_is_kept_with_its_message_and_goes_out_with_it() {
+        let (_dir, archive) = open_temp();
+        let alice = Jid::new(ALICE);
+        let picture = vec![0xff, 0xd8, 0xff, 1, 2, 3];
+        let mut with = text(ALICE, "L1", 10, true, "veja https://exemplo.com.br/pao");
+        with.extra = Some(Extra { link: Some(Box::new(page(Some(picture.clone())))), ..Extra::default() });
+        let mut without = text(ALICE, "L2", 20, true, "https://exemplo.com.br/pao");
+        without.extra = Some(Extra { bare_link: true, ..Extra::default() });
+        let mut came = text(ALICE, "L3", 30, false, "https://exemplo.com.br/pao");
+        came.extra = Some(Extra { link: Some(Box::new(page(None))), ..Extra::default() });
+        archive.ingest(Origin::Live, &[with, without, came, text(ALICE, "L4", 40, true, "sem endereço")]).unwrap();
+
+        // In a page of history, and looked up alone.
+        let rows = archive.page(&alice, None, 10).unwrap().messages;
+        let link_of = |id: &str| {
+            let row = rows.iter().find(|row| row.message.id.as_str() == id).unwrap();
+            row.message.extra.clone().and_then(|extra| extra.link).map(|link| *link)
+        };
+        assert_eq!(link_of("L1"), Some(page(Some(picture.clone()))));
+        assert_eq!(link_of("L3"), Some(page(None)));
+        assert_eq!(link_of("L4"), None);
+        let alone = archive.message(&alice, &MessageId::new("L1")).unwrap().unwrap().message.extra.unwrap();
+        assert_eq!(alone.link.as_deref(), Some(&page(Some(picture.clone()))));
+
+        // In the outbox: what goes with each text.
+        let outbox = archive.pending_outgoing(10).unwrap();
+        let waiting: Vec<_> =
+            outbox.iter().map(|text| (text.id.as_str(), text.link.is_some(), text.bare_link)).collect();
+        assert_eq!(waiting, [("L1", true, false), ("L2", false, true), ("L4", false, false)]);
+        assert_eq!(outbox[0].link, Some(page(Some(picture.clone()))));
+
+        // The picture a service sends later fills a page that has none, once.
+        let id = MessageId::new("L3");
+        assert!(archive.set_link_picture(&alice, &id, &[9, 9]).unwrap());
+        assert!(!archive.set_link_picture(&alice, &id, &[7]).unwrap(), "the one it has stays");
+        let now = archive.message(&alice, &id).unwrap().unwrap().message.extra.unwrap().link.unwrap();
+        assert_eq!(*now, page(Some(vec![9, 9])));
+        assert!(!archive.set_link_picture(&alice, &MessageId::new("L4"), &[9]).unwrap(), "no page, no picture");
+        assert!(!archive.set_link_picture(&alice, &MessageId::new("NOPE"), &[9]).unwrap());
+        let huge = vec![1; LinkPreview::PICTURE_BYTES + 1];
+        assert!(!archive.set_link_picture(&alice, &MessageId::new("L2"), &huge).unwrap());
+    }
+
+    #[test]
+    fn the_page_follows_the_words_when_they_change() {
+        let (_dir, archive) = open_temp();
+        let alice = Jid::new(ALICE);
+        let id = MessageId::new("L1");
+        let mut sent = text(ALICE, "L1", 10, true, "veja https://exemplo.com.br/pao");
+        sent.status = DeliveryStatus::Sent;
+        sent.extra = Some(Extra { link: Some(Box::new(page(Some(vec![1, 2])))), ..Extra::default() });
+        archive.ingest(Origin::Live, &[sent]).unwrap();
+        let link = |archive: &Archive| {
+            archive.message(&alice, &id).unwrap().unwrap().message.extra.and_then(|extra| extra.link).map(|link| *link)
+        };
+
+        // The service tells the page again, without its picture: the one kept stays.
+        let again = Change::Rewritten {
+            text: Some("veja https://exemplo.com.br/pao".into()),
+            extra: Some(Extra { link: Some(Box::new(page(None))), ..Extra::default() }),
+            edited: false,
+        };
+        archive.apply_change(&change(ALICE, "L1", ALICE, true, again)).unwrap();
+        assert_eq!(link(&archive), Some(page(Some(vec![1, 2]))));
+
+        // Other words around the same address: the page stays. Without the address: it goes.
+        let edit = |words: &str| change(ALICE, "L1", ALICE, true, Change::Edited(words.to_owned()));
+        assert!(archive.apply_change(&edit("olhem https://exemplo.com.br/pao que bom")).unwrap());
+        assert_eq!(link(&archive), Some(page(Some(vec![1, 2]))));
+        assert!(archive.apply_change(&edit("deixa para lá")).unwrap());
+        assert_eq!(link(&archive), None);
     }
 
     #[test]

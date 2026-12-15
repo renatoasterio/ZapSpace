@@ -6,8 +6,8 @@
 
 use grammers_client::tl;
 use zapspace_model::{
-    Button, ButtonAction, DeliveryStatus, Extra, Jid, Keyboard, MediaInfo, Message, MessageId, MessageKind, Reaction,
-    Span, SpanStyle, Timestamp, card_text,
+    Button, ButtonAction, DeliveryStatus, Extra, Jid, Keyboard, LinkPreview, MediaInfo, Message, MessageId,
+    MessageKind, Reaction, Span, SpanStyle, Timestamp, card_text,
 };
 use zapspace_wa::Sponsored;
 
@@ -79,9 +79,15 @@ fn plain(message: &tl::types::Message, book: &Book<'_>) -> Option<Parsed> {
     let chat = book.jid(&message.peer_id)?;
     let (sender, sender_name, from_me) = author(message.from_id.as_ref(), message.out, &chat, book);
     let caption = non_empty(&message.message);
+    let mut link = None;
     let (kind, text, media, file) = match &message.media {
-        None | Some(tl::enums::MessageMedia::Empty | tl::enums::MessageMedia::WebPage(_)) => {
-            (MessageKind::Text, caption, None, None)
+        None | Some(tl::enums::MessageMedia::Empty) => (MessageKind::Text, caption, None, None),
+        // The page of an address is the service's: it comes with the words, and its
+        // picture is brought from the service like any other file of the message.
+        Some(tl::enums::MessageMedia::WebPage(media)) => {
+            let (page, picture) = page(&media.webpage).unzip();
+            link = page;
+            (MessageKind::Text, caption, None, picture.flatten())
         }
         Some(media) => attachment(media, caption),
     };
@@ -109,6 +115,8 @@ fn plain(message: &tl::types::Message, book: &Book<'_>) -> Option<Parsed> {
         views: message.views.and_then(|views| u32::try_from(views).ok()),
         topic: None,
         signature: message.post_author.as_deref().and_then(non_empty),
+        link: link.map(Box::new),
+        bare_link: false,
     };
     let note = Note { chat: dialog_id(&chat)?, message: message.id, file };
     Some(Parsed {
@@ -184,6 +192,30 @@ fn attachment(media: &tl::enums::MessageMedia, caption: Option<String>) -> Attac
         Media::Dice(dice) => (MessageKind::Text, non_empty(&dice.emoticon), None, None),
         _ => unknown(caption),
     }
+}
+
+/// How wide and tall the picture of a page is asked for, at most.
+const PAGE_PICTURE_SIDE: i32 = 320;
+
+/// The page the service made of an address, and where its picture is when there is
+/// one to bring. One the service is still making, or has nothing to say of, is none.
+pub fn page(webpage: &tl::enums::WebPage) -> Option<(LinkPreview, Option<FileRef>)> {
+    let tl::enums::WebPage::Page(page) = webpage else { return None };
+    let said = |text: &Option<String>| text.as_deref().and_then(non_empty);
+    let title = said(&page.title).or_else(|| said(&page.site_name)).or_else(|| non_empty(&page.display_url))?;
+    let photo = match &page.photo {
+        Some(tl::enums::Photo::Photo(photo)) => Some(photo),
+        _ => None,
+    };
+    let within = photo.and_then(|photo| FileRef::of_photo_within(photo, PAGE_PICTURE_SIDE));
+    // With nothing of that size to bring, the small one that came inside is all there is.
+    let (thumbnail, size, file) = match within {
+        Some((file, width, height)) => (None, Some((width, height)), Some(file)),
+        None => (photo.and_then(|photo| cached_thumbnail(&photo.sizes)), None, None),
+    };
+    let preview =
+        LinkPreview { url: page.url.clone(), title, description: said(&page.description), thumbnail, size }.kept()?;
+    Some((preview, file))
 }
 
 /// A small preview that came whole inside the message, when one did.
@@ -692,6 +724,43 @@ mod tests {
         assert!(rows[0][0].action == ButtonAction::Say && rows[0][1].action == ButtonAction::Unsupported);
         let (_, keyboard) = markup(&tl::types::ReplyKeyboardHide { selective: false }.into());
         assert!(keyboard == Some(Keyboard::Hide));
+    }
+
+    #[test]
+    fn a_text_keeps_the_page_of_its_address_and_where_the_picture_of_it_is() {
+        let url = "https://exemplo.com.br/pao";
+        let message = with_media(fixtures::web_page(url, "Pão caseiro", Some(50)), "veja https://exemplo.com.br/pao");
+        assert_eq!(
+            (message.kind, message.text.as_deref()),
+            (MessageKind::Text, Some("veja https://exemplo.com.br/pao"))
+        );
+        assert!(message.media.is_none(), "the words are still a text, not a photo");
+        let link = message.extra.unwrap().link.unwrap();
+        assert_eq!((link.url.as_str(), link.title.as_str()), (url, "Pão caseiro"));
+        assert_eq!(link.description.as_deref(), Some("Receita de pão, passo a passo."));
+        // The picture is not in the message: its pixels are known, and where to ask for
+        // it, in the size that fits a card and not the whole photo.
+        assert_eq!((link.thumbnail, link.size), (None, Some((320, 213))));
+        let file = Note::decode(message.raw.as_deref().unwrap()).unwrap().file.unwrap();
+        assert_eq!((file.photo, file.id, file.thumb.as_str(), file.size), (true, 50, "m", 20_000));
+
+        // A page with no title is called by its site; one with no photo has no picture.
+        let plain = with_media(fixtures::web_page(url, "", None), url);
+        let link = plain.extra.unwrap().link.unwrap();
+        assert_eq!((link.title.as_str(), link.thumbnail, link.size), ("Exemplo", None, None));
+        assert_eq!(Note::decode(plain.raw.as_deref().unwrap()).unwrap().file, None);
+
+        // One the service is still making says nothing yet.
+        let pending = tl::types::WebPagePending { id: 1, url: Some(url.to_owned()), date: 0 };
+        let media = tl::types::MessageMediaWebPage {
+            force_large_media: false,
+            force_small_media: false,
+            manual: false,
+            safe: false,
+            webpage: pending.into(),
+        };
+        let waiting = with_media(media.into(), url);
+        assert_eq!((waiting.kind, waiting.extra), (MessageKind::Text, None));
     }
 
     #[test]

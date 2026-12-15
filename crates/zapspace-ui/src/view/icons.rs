@@ -103,6 +103,8 @@ pub enum Icon {
     Folder,
     /// An arrow going down into a tray: a newer version to bring.
     Download,
+    /// Two links of a chain: a web address.
+    Link,
 }
 
 /// Draws `icon` as a thing of its own in a layout, `size` points tall.
@@ -265,6 +267,18 @@ pub fn draw(painter: &Painter, center: Pos2, size: f32, icon: Icon, color: Color
             (-0.36, -0.10),
             (-0.34, -0.28),
         ]),
+        Icon::Link => {
+            // Each link is a rounded bar leaning to the right, one caught in the other.
+            let lean = -PI / 4.0;
+            let (along, across) = ((lean.cos(), lean.sin()), 0.13);
+            for middle in [(-0.13, 0.13), (0.13, -0.13)] {
+                let end = |side: f32| (middle.0 + side * 0.12 * along.0, middle.1 + side * 0.12 * along.1);
+                let mut link = arc(end(1.0), across, lean - PI / 2.0, lean + PI / 2.0);
+                link.extend(arc(end(-1.0), across, lean + PI / 2.0, lean + PI * 1.5));
+                link.push(link[0]);
+                line(&link);
+            }
+        }
         Icon::Download => {
             line(&[(0.0, -0.36), (0.0, 0.12)]);
             line(&[(-0.17, -0.04), (0.0, 0.13), (0.17, -0.04)]);

@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use grammers_client::{InvocationError, tl};
-use zapspace_model::{Change, ChatFlags, ChatMeta, FetchError, Jid, MediaPart, MessageChange, MessageId};
+use zapspace_model::{Change, ChatFlags, ChatMeta, FetchError, Jid, LinkPreview, MediaPart, MessageChange, MessageId};
 use zapspace_wa::{BotCommand, ButtonAnswer, Command, Event, GroupEnd, GroupMember, Sponsored};
 
 use crate::convert;
@@ -59,6 +59,12 @@ pub async fn handle<W: Wire>(ctx: Arc<Ctx<W>>, command: Command) {
         }
         Command::FetchAvatar { jid, reply } => {
             let _ = reply.send(avatar(ctx, &jid).await);
+        }
+        Command::LinkPage { text, reply } => {
+            let _ = reply.send(link_page(ctx, text).await);
+        }
+        Command::LinkPicture { raw, reply } => {
+            let _ = reply.send(link_picture(ctx, &raw).await);
         }
         Command::SaveFolder { id, name, chat, reply } => {
             let _ = reply.send(folders::save(ctx, id.as_deref(), &name, chat.as_ref()).await);
@@ -271,6 +277,31 @@ async fn renewed<W: Wire>(ctx: &Ctx<W>, note: &Note) -> Option<FileRef> {
     let found = messages.iter().filter_map(|raw| convert::message(raw, &book)).next()?;
     let again = Note::decode(found.message.raw.as_deref()?)?;
     again.file.filter(|_| again.message == note.message)
+}
+
+/// The page the service makes of the address in `text`, as it would go with the
+/// message: asked before sending, to show it while the message is written. Nothing is
+/// asked of the site from here; the service is the one that reads it.
+async fn link_page<W: Wire>(ctx: &Ctx<W>, text: String) -> Option<LinkPreview> {
+    let request = tl::functions::messages::GetWebPagePreview { message: text, entities: None };
+    let tl::enums::messages::WebPagePreview::Preview(answer) = ctx.wire.invoke(&request).await.ok()?;
+    let tl::enums::MessageMedia::WebPage(media) = answer.media else { return None };
+    let (mut page, picture) = convert::page(&media.webpage)?;
+    if let Some(file) = picture.filter(|file| file.size <= LinkPreview::PICTURE_BYTES as u64) {
+        page.thumbnail = ctx.wire.fetch(&file.remote()).await.ok().filter(|bytes| !bytes.is_empty());
+    }
+    Some(page)
+}
+
+/// The picture of the page that came with a message, which the service keeps apart.
+async fn link_picture<W: Wire>(ctx: &Ctx<W>, raw: &[u8]) -> Option<Vec<u8>> {
+    let note = Note::decode(raw)?;
+    let file = note.file.clone().filter(|file| file.photo && file.size <= LinkPreview::PICTURE_BYTES as u64)?;
+    let mut outcome = ctx.wire.fetch(&file.remote()).await;
+    if outcome.as_ref().is_err_and(|error| error.is("FILE_REFERENCE_*")) {
+        outcome = ctx.wire.fetch(&renewed(ctx, &note).await?.remote()).await;
+    }
+    outcome.ok().filter(|bytes| !bytes.is_empty())
 }
 
 async fn avatar<W: Wire>(ctx: &Ctx<W>, jid: &Jid) -> Result<Option<Vec<u8>>, ()> {

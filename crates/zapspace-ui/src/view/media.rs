@@ -661,6 +661,13 @@ impl<'a> Previews<'a> {
         self.cache.lacks(self.account, seq)
     }
 
+    /// The picture of the page that goes with the words of the message stored as `seq`,
+    /// which the message itself carries (see [`Thumbs::get`]). Words have no preview of
+    /// their own, so the two never take each other's place.
+    pub fn of_page(&mut self, ctx: &Context, seq: i64, picture: &[u8]) -> Option<(TextureId, Vec2)> {
+        self.cache.get(ctx, self.account, seq, || Some(picture.to_vec()))
+    }
+
     /// The preview of the message stored as `seq`, if it is ready (see [`Thumbs::get`]).
     pub fn of(&mut self, ctx: &Context, seq: i64) -> Option<(TextureId, Vec2)> {
         let archive = self.archive;

@@ -230,6 +230,28 @@ pub fn thumbnail(image: &DynamicImage) -> Result<Vec<u8>, MediaError> {
     encode(&rgb(&small), THUMBNAIL_QUALITY)
 }
 
+/// The most the picture of a web page weighs when it goes with a message, in bytes.
+pub const CARD_PICTURE_BYTES: usize = 16 * 1024;
+
+/// The picture of a web page, as it goes with the text that carries its address: as big
+/// as a preview may be ([`PREVIEW_MAX_SIDE`]) when that stays light, and smaller until it
+/// does. It travels inside the message itself, and is kept with it.
+pub fn card_picture(image: &DynamicImage) -> Result<Vec<u8>, MediaError> {
+    let flat = flatten(image);
+    for (side, quality) in [(PREVIEW_MAX_SIDE, 72), (PREVIEW_MAX_SIDE, 55), (256, 55)] {
+        // A picture that is small already is not made bigger.
+        let made = if flat.width().max(flat.height()) <= side {
+            encode(&rgb(flat.as_ref()), quality)?
+        } else {
+            encode(&rgb(&flat.thumbnail(side, side)), quality)?
+        };
+        if made.len() <= CARD_PICTURE_BYTES {
+            return Ok(made);
+        }
+    }
+    thumbnail(image)
+}
+
 /// The longest side, in pixels, of a preview that came with someone else's message.
 /// The ones this program makes have 192; anything much bigger is not a preview.
 pub const PREVIEW_MAX_SIDE: u32 = 320;
@@ -561,5 +583,23 @@ mod tests {
         }
         let media = prepare_file(&heic, dir.path(), &Cancel::new()).unwrap();
         assert_eq!((media.info.width, media.info.height), (640, 480));
+    }
+
+    #[test]
+    fn the_picture_of_a_page_is_small_enough_to_go_inside_a_message() {
+        // A wide, busy picture, as a site's cover is.
+        let cover = RgbImage::from_fn(1200, 630, |x, y| Rgb([(x * 7 + y * 3) as u8, (x ^ y) as u8, (y * 5) as u8]));
+        let made = card_picture(&DynamicImage::ImageRgb8(cover)).unwrap();
+        assert_eq!(&made[..3], &[0xff, 0xd8, 0xff]);
+        assert!(made.len() <= CARD_PICTURE_BYTES, "{} bytes", made.len());
+        let shown = decode_preview(&made).unwrap();
+        assert!(shown.width() <= PREVIEW_MAX_SIDE && shown.width() >= THUMBNAIL_SIDE, "{} wide", shown.width());
+        assert!((shown.width() * 630).div_ceil(1200).abs_diff(shown.height()) <= 1);
+
+        // A small one keeps its size: it is not made bigger.
+        let small = RgbImage::from_pixel(96, 64, Rgb([200, 60, 40]));
+        let made = card_picture(&DynamicImage::ImageRgb8(small)).unwrap();
+        let shown = decode_preview(&made).unwrap();
+        assert_eq!((shown.width(), shown.height()), (96, 64));
     }
 }

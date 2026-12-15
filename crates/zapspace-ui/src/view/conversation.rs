@@ -22,6 +22,7 @@ use zapspace_wa::Sponsored;
 
 use super::extras;
 use super::icons::{self, Icon};
+use super::linkcard;
 use super::media::{self, Movers, Previews, Thumbs};
 use super::menu;
 use super::paint;
@@ -109,6 +110,19 @@ pub struct View {
     command_chosen: usize,
     /// The user closed the list of commands: it stays closed while this "/" is written.
     command_closed: bool,
+    /// The page of the address in the box, as it is drawn over it.
+    page: Option<PageStrip>,
+}
+
+/// What is shown of the page that goes with the message being written: copied once from
+/// what was brought, with its picture as a texture, until another page takes its place.
+struct PageStrip {
+    /// The asking that brought it: another page has another number.
+    serial: u64,
+    title: String,
+    line: Option<String>,
+    address: String,
+    picture: Option<egui::TextureHandle>,
 }
 
 /// A message pulled to the right is answered: with the mouse held down on it, or with two
@@ -977,6 +991,24 @@ fn composer(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, 
     let online = who.link.is_online();
     let mut send = false;
     let mut action = None;
+    // The page of the address in the words: looked after here, drawn over the box below.
+    if let Some(wait) = model.tend_draft_link() {
+        ui.ctx().request_repaint_after(wait);
+    }
+    match model.draft_page() {
+        Some((serial, _)) if view.page.as_ref().is_some_and(|page| page.serial == serial) => {}
+        Some((serial, preview)) => {
+            view.page = Some(PageStrip {
+                serial,
+                title: preview.title.clone(),
+                line: preview.description.clone(),
+                address: preview.url.clone(),
+                picture: linkcard::texture(ui.ctx(), "draft-page", preview),
+            });
+        }
+        None => view.page = None,
+    }
+    let mut drop_page = false;
     // What is being made ready for this chat: it is read before the box takes hold of the model.
     let preparing: Vec<(u64, String)> = model
         .attach_target()
@@ -1093,6 +1125,18 @@ fn composer(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, 
             // The attach and sticker buttons sit at the left of the box, the send button at its right.
             let at_left = if who.caps.stickers { 2.0 } else { 1.0 };
             let field_width = (ui.available_width() - (at_left + 1.0) * (button + gap)).max(120.0);
+            if let Some(page) = view.page.as_ref().filter(|_| !editing) {
+                // Over the box and as wide as it: what will go with the words.
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.add_space(at_left * (button + gap));
+                    let words =
+                        linkcard::Words { title: &page.title, line: page.line.as_deref(), address: &page.address };
+                    let picture = page.picture.as_ref();
+                    drop_page = linkcard::strip(ui, field_width, &words, picture, palette, "Enviar sem a prévia");
+                });
+                ui.add_space(6.0);
+            }
             // The pill is as tall as the send button when it holds one line, and grows with the text.
             let font = fonts::regular(15.0);
             let line = ui.painter().layout_no_wrap("Ag".to_owned(), font.clone(), palette.text).size().y;
@@ -1409,6 +1453,11 @@ fn composer(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, 
         model.replying = None;
         view.focus_composer = true;
     }
+    if drop_page {
+        model.drop_draft_page();
+        view.page = None;
+        view.focus_composer = true;
+    }
     for person in pointed {
         model.point_at(person);
     }
@@ -1661,6 +1710,8 @@ struct Bubble<'a> {
     media: Option<media::Plan<'a>>,
     /// What takes the place of the text of a shared contact: its card.
     contact: Option<ContactCard>,
+    /// The page of the address in the words, over them.
+    page: Option<linkcard::Card>,
     /// The message is a picture and nothing else, so its time is written on the picture.
     stamped: bool,
     /// The message is a sound and nothing else, so its time shares the line that says how long it is.
@@ -1713,8 +1764,18 @@ impl<'a> Bubble<'a> {
         let quote_room = if quote.is_some() { QUOTE_HEIGHT + QUOTE_GAP } else { 0.0 };
         let quote_width =
             quote.as_ref().map_or(0.0, |(who, said)| who.size().x.max(said.size().x).max(110.0) + QUOTE_INSET + 8.0);
-        // The words of a contact card are its name and number: the card says them.
-        let words = message.text.as_deref().filter(|text| !text.is_empty() && contact.is_none());
+        // The page of the address in the words, when the message went or came with one.
+        let link = extra
+            .and_then(|extra| extra.link.as_deref())
+            .filter(|_| message.kind == MessageKind::Text && media.is_none());
+        let page = link.map(|link| linkcard::Card::build(painter, link, inner, palette));
+        // The words of a contact card are its name and number: the card says them. Words
+        // that are an address and nothing else are said by the card of its page.
+        let words = message
+            .text
+            .as_deref()
+            .filter(|text| !text.is_empty() && contact.is_none())
+            .filter(|text| link.is_none_or(|link| text.trim() != link.url));
         // Words the service dressed say themselves what is an address; in the others it is looked for.
         let spans = extra.map(|extra| extra.spans.as_slice()).filter(|spans| !spans.is_empty());
         let links = if spans.is_some() { Vec::new() } else { words.map(format::links).unwrap_or_default() };
@@ -1814,6 +1875,7 @@ impl<'a> Bubble<'a> {
                     .fold(0.0, f32::max);
                 let widest = media.as_ref().map_or(widest, |plan| widest.max(plan.size.x)).max(quote_width.min(inner));
                 let widest = contact.as_ref().map_or(widest, |card| widest.max(card.width));
+                let widest = page.as_ref().map_or(widest, |card| widest.max(card.size.x));
                 let widest = forwarded.as_ref().map_or(widest, |galley| widest.max(FORWARDED_MARK + galley.size().x));
                 let content = match (inline, last_line) {
                     (true, Some(end)) => widest.max(end + 10.0 + foot),
@@ -1838,6 +1900,9 @@ impl<'a> Bubble<'a> {
                 if let Some(card) = &contact {
                     height += CARD_HEAD + if card.phone.is_some() { CARD_BUTTON } else { 0.0 };
                 }
+                if let Some(card) = &page {
+                    height += card.size.y + linkcard::GAP;
+                }
                 if !inline && !tucked {
                     height += time.size().y + 1.0;
                 }
@@ -1861,6 +1926,7 @@ impl<'a> Bubble<'a> {
             inline,
             media,
             contact,
+            page,
             stamped,
             tucked,
             size,
@@ -2235,6 +2301,7 @@ fn messages(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, 
             }
             RowAct::Revoke(id) => model.ask_revoke(vec![id]),
             RowAct::Preview(id) => model.preview_sticker(&id),
+            RowAct::PagePicture(id) => model.want_link_picture(&id),
             RowAct::React(id, emoji) => model.react(&id, emoji),
             RowAct::Ask(asked) => view.asked = Some(asked),
             RowAct::Reply(id) => {
@@ -2439,6 +2506,8 @@ enum RowAct {
     Revoke(MessageId),
     /// Bring the file of a sticker or a photo that has no picture, to show it.
     Preview(MessageId),
+    /// Bring the picture of the page that came with its words.
+    PagePicture(MessageId),
     /// Answer one with an emoji, or take the answer back.
     React(MessageId, Option<&'static str>),
     /// Something the window opens a sheet for.
@@ -2654,6 +2723,7 @@ fn draw_rows(
             inline,
             mut media,
             contact,
+            page,
             stamped,
             tucked,
             ..
@@ -2756,6 +2826,13 @@ fn draw_rows(
             let face = card.jid.as_ref().and_then(|jid| card_face(ui.ctx(), jid));
             card.paint_head(&painter, pos2(text_left, cursor), face);
             cursor += CARD_HEAD;
+        }
+        // The page of the address goes over the words; it is drawn further down, with its click.
+        let mut page_rect = None;
+        if let Some(card) = &page {
+            page_rect =
+                Some(Rect::from_min_size(pos2(text_left, cursor), vec2(rect.width() - 2.0 * PAD_X, card.size.y)));
+            cursor += card.size.y + linkcard::GAP;
         }
         let body_text = message.text.clone().filter(|text| !text.is_empty());
         let mut body_bottom = cursor;
@@ -2969,6 +3046,33 @@ fn draw_rows(
         } else if let Some(card) = contact.as_ref().filter(|card| card.phone.is_some()) {
             let block = Rect::from_min_max(pos2(rect.left(), rect.bottom() - CARD_BUTTON), rect.max);
             card.paint_button(&painter, block, false, palette);
+        }
+        // The page of the address is a button: it opens the address in the browser.
+        if let (Some(card), Some(block), Some(link)) =
+            (&page, page_rect, message.extra.as_ref().and_then(|extra| extra.link.as_deref()))
+        {
+            let picture = match &link.thumbnail {
+                Some(bytes) => previews.of_page(ui.ctx(), row.seq, bytes),
+                None => {
+                    // The service keeps the picture apart from the message: it is asked for it.
+                    if link.size.is_some() {
+                        later.push(RowAct::PagePicture(message.id.clone()));
+                    }
+                    None
+                }
+            };
+            let button = ui.interact(block, ui.make_persistent_id(("page", row.seq)), Sense::click());
+            let pointed = picked.is_none() && button.hovered();
+            card.paint(&painter, block, picture, pointed, palette);
+            menu::context(&button, palette, menu::WIDE, &mut menu);
+            if picked.is_none() {
+                let address = crate::state::to_open(&link.url);
+                button.widget_info(|| WidgetInfo::labeled(Role::Link, true, format!("Abrir {}", link.title)));
+                let button = button.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(address.as_str());
+                if button.clicked() {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(address));
+                }
+            }
         }
         // The words are a target of their own: dragging over them selects text (Cmd+C copies
         // it), and a web address in them opens in the browser.

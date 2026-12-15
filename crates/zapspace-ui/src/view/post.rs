@@ -5,15 +5,12 @@
 //! up and shown under the card; the status takes it along unless the user says not to.
 
 use eframe::egui::{
-    self, Align, Color32, ColorImage, Context, Key, Layout, Margin, Rect, RichText, ScrollArea, Sense, Stroke,
-    TextEdit, TextureHandle, TextureOptions, Ui, pos2, vec2,
+    self, Align, Color32, Context, Key, Layout, Margin, RichText, ScrollArea, Sense, Stroke, TextEdit, TextureHandle,
+    Ui, vec2,
 };
-use zapspace_media::decode_preview;
-use zapspace_model::LinkPreview;
 
 use super::dialogs::{primary, secondary};
-use super::icons::{self, Icon};
-use super::paint;
+use super::linkcard;
 use crate::state::{Model, Page, STATUS_TEXT_MAX};
 use crate::theme::{Palette, account_color, status_card};
 use crate::{fonts, format};
@@ -21,8 +18,6 @@ use crate::{fonts, format};
 const WIDTH: f32 = 440.0;
 const CARD_HEIGHT: f32 = 280.0;
 const INK: Color32 = Color32::from_rgb(0xf1, 0xf4, 0xf5);
-/// The side of the picture of a page.
-const THUMB: f32 = 52.0;
 
 /// What the sheet remembers between frames.
 #[derive(Default)]
@@ -66,12 +61,7 @@ pub fn show(ctx: &Context, model: &mut Model, state: &mut State) {
     });
     match ready {
         Some(preview) if state.picture.as_ref().is_none_or(|(of, _)| *of != preview.url) => {
-            let texture = preview.thumbnail.as_deref().and_then(|bytes| decode_preview(bytes).ok()).map(|picture| {
-                let size = [picture.width() as usize, picture.height() as usize];
-                let image = ColorImage::from_rgba_unmultiplied(size, picture.as_raw());
-                ctx.load_texture("status-page", image, TextureOptions::LINEAR)
-            });
-            state.picture = Some((preview.url.clone(), texture));
+            state.picture = Some((preview.url.clone(), linkcard::texture(ctx, "status-page", preview)));
         }
         Some(_) => {}
         None => state.picture = None,
@@ -103,7 +93,8 @@ pub fn show(ctx: &Context, model: &mut Model, state: &mut State) {
             }
             Page::Ready(preview) => {
                 let texture = state.picture.as_ref().and_then(|(_, texture)| texture.as_ref());
-                chosen.drop_page = page(ui, preview, texture, &palette);
+                let words = linkcard::Words::of(preview);
+                chosen.drop_page = linkcard::strip(ui, WIDTH, &words, texture, &palette, "Publicar sem a prévia");
             }
             Page::Missing { .. } => {
                 weak(ui, &palette, "Este endereço não tem uma prévia para mostrar: o status sai só com o texto.");
@@ -191,60 +182,6 @@ fn card(ui: &mut Ui, text: &mut String, fill: Color32, state: &mut State) -> boo
     changed
 }
 
-/// The page of the address: its picture, its title, where it is. Returns whether the
-/// user asked to leave it out.
-fn page(ui: &mut Ui, preview: &LinkPreview, texture: Option<&TextureHandle>, palette: &Palette) -> bool {
-    let (rect, _) = ui.allocate_exact_size(vec2(WIDTH, THUMB + 16.0), Sense::hover());
-    let painter = ui.painter().clone();
-    painter.rect(rect, 12.0, palette.raised, Stroke::new(1.0, palette.line), egui::StrokeKind::Inside);
-    let mut left = rect.left() + 12.0;
-    if let Some(texture) = texture {
-        let thumb = Rect::from_min_size(pos2(rect.left() + 8.0, rect.top() + 8.0), vec2(THUMB, THUMB));
-        let uv = paint::cover_uv(texture.resolution_vec2(), thumb.size());
-        paint::picture(&painter, thumb, 8.0, texture.id(), uv, Color32::WHITE);
-        left = thumb.right() + 12.0;
-    }
-    let close = Rect::from_center_size(pos2(rect.right() - 22.0, rect.center().y), vec2(28.0, 28.0));
-    let room = close.left() - 8.0 - left;
-    let middle = rect.center().y;
-    let described = preview.description.as_deref().filter(|text| !text.trim().is_empty());
-    let (title_at, place_at) =
-        if described.is_some() { (middle - 18.0, middle + 18.0) } else { (middle - 9.0, middle + 9.0) };
-    paint::ellipsized(&painter, pos2(left, title_at), &preview.title, fonts::semibold(13.5), palette.text, room);
-    if let Some(text) = described {
-        let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        paint::ellipsized(&painter, pos2(left, middle), &line, fonts::regular(12.0), palette.weak, room);
-    }
-    paint::ellipsized(&painter, pos2(left, place_at), &host(&preview.url), fonts::regular(12.0), palette.weak, room);
-
-    let click = ui.interact(close, ui.scope_id().with("status-page-out"), Sense::click());
-    if click.hovered() {
-        painter.rect_filled(close, 9.0, palette.hover);
-    }
-    icons::draw(&painter, close.center(), 11.0, Icon::Close, if click.hovered() { palette.text } else { palette.weak });
-    click.on_hover_text("Publicar sem a prévia").on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
-}
-
-/// Where an address is: what comes between its scheme and its first slash.
-fn host(address: &str) -> String {
-    let lower = address.to_ascii_lowercase();
-    let rest = ["https://", "http://"].iter().find_map(|start| lower.strip_prefix(start)).unwrap_or(&lower);
-    let host = rest.split(['/', '?', '#']).next().unwrap_or(rest);
-    host.strip_prefix("www.").unwrap_or(host).to_owned()
-}
-
 fn weak(ui: &mut Ui, palette: &Palette, text: &str) {
     ui.add(egui::Label::new(RichText::new(text).font(fonts::regular(12.5)).color(palette.weak)).wrap());
-}
-
-#[cfg(test)]
-mod tests {
-    use super::host;
-
-    #[test]
-    fn the_place_of_an_address_is_its_host() {
-        assert_eq!(host("https://www.Exemplo.com.br/noticia?x=1"), "exemplo.com.br");
-        assert_eq!(host("http://exemplo.org"), "exemplo.org");
-        assert_eq!(host("www.exemplo.org/a"), "exemplo.org");
-    }
 }

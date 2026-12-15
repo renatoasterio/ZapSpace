@@ -61,6 +61,10 @@ pub struct Capabilities {
     pub channels: bool,
     /// Folders the account sorts its chats into, kept by the service on every device.
     pub folders: bool,
+    /// Whether the service itself makes the page of a web address in a text: it is the
+    /// service that visits the site, and it is asked what the page looks like. Where it
+    /// does not, whoever sends the text visits the site and sends the page along.
+    pub link_pages: bool,
 }
 
 const WHATSAPP: Capabilities = Capabilities {
@@ -78,6 +82,7 @@ const WHATSAPP: Capabilities = Capabilities {
     bots: false,
     channels: false,
     folders: true,
+    link_pages: false,
 };
 
 const TELEGRAM: Capabilities = Capabilities {
@@ -95,6 +100,7 @@ const TELEGRAM: Capabilities = Capabilities {
     bots: true,
     channels: true,
     folders: true,
+    link_pages: true,
 };
 
 #[cfg(test)]
