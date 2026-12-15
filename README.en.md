@@ -182,7 +182,7 @@ cargo build --release --locked -p zapspace-ui -p zapspace-webcam -p zapspace-whi
 ```
 
 ```bash
-packaging/linux/build-deb.sh 1.1.0 target/release target/installer
+packaging/linux/build-deb.sh 1.1.1 target/release target/installer
 ```
 
 ### Link a WhatsApp number
