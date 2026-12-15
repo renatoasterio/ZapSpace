@@ -4,9 +4,9 @@
 
 # ZapSpace
 
-**Multiple WhatsApp accounts in one native app for macOS, Windows and Linux.**
+**WhatsApp and Telegram, with multiple accounts, in one native app for macOS, Windows and Linux.**
 
-Your business number, a client's number and your personal one in the same window, in one list or one at a time.
+Your business number, a client's number, your personal one and your Telegram account in the same window, in one list or one at a time.
 Written in Rust, with no Electron and no browser: it opens fast and uses little memory.
 
 [Português](README.md) · [English](README.en.md)
@@ -21,16 +21,16 @@ Written in Rust, with no Electron and no browser: it opens fast and uses little 
 
 </div>
 
-![ZapSpace showing three WhatsApp accounts in one window, dark theme](docs/img/zapspace-todas-as-contas.png)
+![ZapSpace showing three WhatsApp numbers and a Telegram account in one window, dark theme, with a Telegram chat open](docs/img/zapspace-todas-as-contas.png)
 
 <sub>Every picture on this page comes from the demo mode, with made-up accounts and chats. The interface is in Brazilian Portuguese.</sub>
 
 ## What it is
 
-ZapSpace is a desktop WhatsApp client (macOS, Windows and Linux) made for people who answer on more than one number. Instead of one browser per account, or switching profiles all day, every number stays connected at the same time in a single app:
+ZapSpace is a desktop WhatsApp and Telegram client (macOS, Windows and Linux) made for people who answer on more than one number and on more than one service. Instead of one browser per account, one app per service, or switching profiles all day, every account stays connected at the same time in a single app:
 
-- **Telegram too.** A personal Telegram account becomes one more account, through the Telegram API: private chats, groups (a group with topics opens into its topics, each one a chat of its own), channels and bots in the same list as your WhatsApp numbers, voice and video calls with one person, and a list without the "joined Telegram" notices or deleted accounts. See [Telegram](docs/TELEGRAM.md) (in Portuguese).
-- **All accounts in one list.** Chats from every number appear together, each tagged with its account's name and color. One click narrows the list to a single number.
+- **WhatsApp and Telegram side by side.** Several WhatsApp numbers, each linked as a linked device, and personal Telegram accounts, through the Telegram API: private chats, groups, channels and bots in the same list, with voice and video calls on both. Each account carries the logo of its service. What comes in from Telegram and what stays out is in [Telegram](docs/TELEGRAM.md) (in Portuguese).
+- **All accounts in one list.** Chats from every account appear together, each tagged with its account's name and color. One click narrows the list to a single account.
 - **You cannot answer from the wrong number without noticing.** The header says which account you are writing from, the text box repeats it, and your bubbles take the account's color.
 - **Native and light.** One Rust process. In demo mode, with three accounts and a chat open, the window uses about 68 MiB of memory and no CPU while idle.
 - **Your data stays on your computer, encrypted.** Messages and keys go into a SQLCipher archive; the master key lives in the system's keyring (macOS Keychain, Windows Credential Manager, the session keyring on Linux).
@@ -40,16 +40,18 @@ ZapSpace is a desktop WhatsApp client (macOS, Windows and Linux) made for people
 
 | | |
 | --- | --- |
-| **Accounts** | Several accounts connected at once, linked by QR code or pairing code; a name, a color and a **message sound** per account; pause, reconnect, remove |
-| **Chats** | Unified list that **shrinks to faces only** (privacy while sharing your screen), All / Unread / Groups filters, **Telegram folders and WhatsApp lists** (kept in sync with the phone), unlimited pins, mute, a draft per chat, start a chat from a phone number; a **right-click menu** on the list (mark as read, pin, mute, info, delete) and, on a group, **leave and delete the group** |
+| **Accounts** | Several **WhatsApp and Telegram** accounts connected at once, each with the logo of its service; a name, a color and a **message sound** per account; pause, reconnect, remove |
+| **WhatsApp** | Several **WhatsApp numbers**, each linked as a linked device, by QR code or pairing code: chats, groups, **status**, stickers, **group calls**, notices from stores and companies and the account's **privacy settings** |
+| **Telegram** | **Personal Telegram accounts**, through the Telegram API: sign in by QR code or by phone number, code and password; private chats, groups, groups with topics (each topic a chat of its own), **channels** (with view counts and sponsored messages) and **bots** (buttons, reply keyboard and commands); history on demand; **voice and video calls** with one person; a list without the "joined Telegram" notices or deleted accounts. What stays out and the step by step are in [Telegram](docs/TELEGRAM.md) (in Portuguese) |
+| **Chats** | Unified list that **shrinks to faces only** (privacy while sharing your screen), All / Unread / Groups filters, **Telegram folders and WhatsApp lists** (kept in sync with the phone), unlimited pins, mute, a draft per chat, start a chat from a phone number or, on Telegram, from a @username; **wa.me and t.me links** open the chat in ZapSpace; a **right-click menu** on the list (mark as read, pin, mute, info, delete) and, on a group, **leave and delete the group** |
 | **Search** | Search the chat list, and **search inside a chat (⌘F)** through its whole history, ignoring accents and case |
 | **Messages** | Text, **reply quoting a message** (double-click or drag it to the right), emoji reactions (full searchable list), edit, forward or **delete for everyone, several at once**, **@** mentions in groups (in an attachment's caption too), **send a contact card**, see **who read** a message you sent, clickable links; **notices from stores and companies** (order, shipping, tracking, with the links of their buttons) and the company's verified name in place of its number |
 | **Media** | Photos, videos, audio and documents, with drag-and-drop and paste; a viewer that **steps through a chat's media with the arrow keys** and, on a right click, **copies or forwards** the open picture; a **photo editor** (crop, rotate, draw, arrows, text, blur); a media gallery per chat |
 | **Voice and video** | Voice notes recorded from the microphone, with a listen-before-sending step; audio and video play inside the window, and video has **pause and a timeline** to jump to any point |
 | **Stickers** | One library for all accounts, make a sticker from any picture, keep the ones you receive |
-| **Calls** | Voice and video calls through the computer's webcam and microphone, one at a time, **group calls included** (up to eight videos side by side); **echo cancellation**, noise suppression and level control on the microphone |
-| **Status** | See your contacts' status (what you have seen leaves the row), **reply to or like** a status, post a photo, video or text with a link preview, remove what you posted |
-| **Settings** | Account privacy (last seen, online, photo, about, groups, read receipts, calls), name, about and blocked contacts |
+| **Calls** | Voice and video calls through the computer's webcam and microphone, one at a time, on WhatsApp and on Telegram; on WhatsApp, **group calls too** (up to eight videos side by side); **echo cancellation**, noise suppression and level control on the microphone |
+| **Status** | On WhatsApp: see your contacts' status (what you have seen leaves the row), **reply to or like** a status, post a photo, video or text with a link preview, remove what you posted |
+| **Settings** | On WhatsApp: account privacy (last seen, online, photo, about, groups, read receipts, calls), name, about and blocked contacts |
 | **In the system** | System notifications on all three; on macOS, an unread badge on the Dock and a menu bar item; on Windows, the taskbar button flashes; on Linux, an unread count on the Ubuntu dock |
 | **Themes** | Light, dark, follow the system, and a **futuristic** one with animated neon lights |
 
@@ -61,6 +63,14 @@ ZapSpace is a desktop WhatsApp client (macOS, Windows and Linux) made for people
 <tr>
 <td align="center"><sub>Search inside a chat with ⌘F</sub></td>
 <td align="center"><sub>Light theme, answering from the business account</sub></td>
+</tr>
+<tr>
+<td width="50%"><img src="docs/img/zapspace-telegram-canal.png" alt="A Telegram channel open, with the view count of each post and a sponsored message"></td>
+<td width="50%"><img src="docs/img/zapspace-telegram-bot.png" alt="A chat with a Telegram bot, with the buttons under the message and the reply keyboard"></td>
+</tr>
+<tr>
+<td align="center"><sub>A Telegram channel, with view counts and the sponsored message</sub></td>
+<td align="center"><sub>A Telegram bot, with its buttons and reply keyboard</sub></td>
 </tr>
 </table>
 
@@ -88,7 +98,7 @@ The Mac is where the app started and is the most complete. What changes on the o
 | **Notifications** | ZapSpace's own; a click opens the chat | Windows'; the taskbar button flashes | The system's; a click opens the chat |
 | **Shortcuts** | **⌘** | **Ctrl** in place of **⌘** | **Ctrl** in place of **⌘** |
 
-## Read this before linking a number
+## Read this before connecting an account
 
 ZapSpace talks to WhatsApp through [`whatsapp-rust`](https://crates.io/crates/whatsapp-rust), an **unofficial** client library. WhatsApp may restrict or ban numbers that use unofficial clients, and this project has no control over that.
 
@@ -102,7 +112,7 @@ ZapSpace is an independent project. It is not affiliated with, endorsed by or ma
 
 ## Try it in a minute, without any account
 
-Demo mode opens the window with three made-up accounts, fake history and messages arriving. It uses no network and does not touch your data.
+Demo mode opens the window with four made-up accounts (three WhatsApp numbers and a Telegram account), fake history and messages arriving. It uses no network and does not touch your data.
 
 ```bash
 cargo run --release -p zapspace-ui -- --demo
@@ -174,9 +184,15 @@ cargo build --release --locked -p zapspace-ui -p zapspace-webcam
 packaging/linux/build-deb.sh 1.0.0 target/release target/installer
 ```
 
-### Link a number
+### Link a WhatsApp number
 
-Open ZapSpace, click **Adicionar**, give the account a name and a color, and scan the QR code with your phone: WhatsApp > Settings > Linked devices > Link a device. You can also type a pairing code on the phone instead.
+Open ZapSpace, click **Adicionar**, pick **WhatsApp** (it is already selected), give the account a name and a color, and scan the QR code with your phone: WhatsApp > Settings > Linked devices > Link a device. You can also type a pairing code on the phone instead.
+
+### Connect a Telegram account
+
+Click **Adicionar**, pick **Telegram**, give the account a name and a color, and scan the QR code with your phone (Telegram > Settings > Devices > Link Desktop Device), or sign in with your phone number, the code and, if the account has one, the two-step verification password. The step by step is in [Telegram](docs/TELEGRAM.md) (in Portuguese).
+
+### Where the data lives
 
 The first time, macOS creates a **"ZapSpace"** item in the Keychain and may ask for permission. Data is kept in:
 
@@ -217,9 +233,9 @@ On Windows and Linux, use **Ctrl** where the table says **⌘**.
 
 ## Privacy and security
 
-- Everything written to disk is encrypted with SQLCipher: messages, contacts, profile pictures and the linked device's keys. The master key is kept in the system's keyring (macOS Keychain, Windows Credential Manager, the session keyring on Linux), and each account uses a derived key.
+- Everything written to disk is encrypted with SQLCipher: messages, contacts, profile pictures, the keys of the device linked to WhatsApp and the Telegram session. The master key is kept in the system's keyring (macOS Keychain, Windows Credential Manager, the session keyring on Linux), and each account uses a derived key.
 - The app **refuses to write** if the SQLite it was built with is not SQLCipher, rather than silently storing plain text.
-- Logs never contain message text. On the Mac they live in `~/Library/Logs/ZapSpace/zapspace.log`, readable only by your user; the Windows and Linux paths are in the table under [Link a number](#link-a-number).
+- Logs never contain message text. On the Mac they live in `~/Library/Logs/ZapSpace/zapspace.log`, readable only by your user; the Windows and Linux paths are in the table under [Where the data lives](#where-the-data-lives).
 - No telemetry and no project server: the app talks to WhatsApp, to Telegram when one of its accounts is connected and, when you ask for a link preview, to the linked site.
 - For a Telegram account, the session is stored encrypted on the computer and is only ever sent to Telegram. Telegram messages live on Telegram's servers and are not end-to-end encrypted; secret chats are not supported. There is no option to hide read marks, typing or presence on a Telegram account, because the API terms forbid it.
 
@@ -236,12 +252,13 @@ The author uses the app with real accounts every day, on the Mac, but not everyt
 - The **right-click menu** of the list, **leave and delete a group** and the **sound per number** were checked on the Mac with a real account.
 - **Sending a contact card**, **mentions in an attachment's caption**, **message info** (who read it), the **admins-only group** notice and clearing **unread when you answer from the phone** were tested only against the simulation.
 - The **account settings** (privacy, blocked contacts, name and about) were tested only against the simulation. Deleting a chat on WhatsApp works with a real account.
+- **Telegram** was tested against a simulated service. With a real account, only the prototype that came before the adapter has run, with the same library. The list of what to check when you link your first account is in [Telegram](docs/TELEGRAM.md) (in Portuguese).
 - **Intel Macs** and older macOS versions are untested.
 - Search inside a chat matches whole words or the start of the last word, not text in the middle of a word.
 
 ## How it is built
 
-A Cargo workspace of ten crates. The engine does not depend on the interface, and everything is tested against an in-memory fake WhatsApp, with no network. The same code builds on all three systems; what belongs to each one sits behind `cfg`.
+A Cargo workspace of ten crates. The engine does not depend on the interface, and everything is tested against an in-memory fake WhatsApp and a fake Telegram, with no network. The same code builds on all three systems; what belongs to each one sits behind `cfg`.
 
 | Crate | Role |
 | --- | --- |
@@ -252,7 +269,7 @@ A Cargo workspace of ten crates. The engine does not depend on the interface, an
 | `zapspace-core` | The engine: accounts, connection supervision, notifications, keys |
 | `zapspace-media` | Prepares attachments: photos, video, audio, thumbnails, stickers |
 | `zapspace-editor` | The photo editor, without an interface |
-| `zapspace-cli` | The `zapspace` command line tool (demo, link, run) |
+| `zapspace-cli` | The `zapspace` command line tool (demo, link, link --telegram, run) |
 | `zapspace-ui` | The window, drawn with egui |
 | `zapspace-webcam` | Helper for video calls on Windows and Linux: opens the webcam and encodes and decodes H.264 |
 

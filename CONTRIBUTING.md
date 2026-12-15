@@ -6,7 +6,7 @@ Obrigado pelo interesse. Este guia diz o que o projeto aceita e como deixar uma 
 
 - **Abra uma issue antes de uma mudança grande.** Assim dá para combinar o caminho antes de você gastar tempo.
 - **Não entram:** envio em massa, respostas automáticas, raspagem de contatos ou qualquer automação de mensagens. O ZapSpace só envia o que a pessoa digita.
-- **Nunca use um número que você não pode perder** para testar. Quase tudo se testa sem conta nenhuma, contra o WhatsApp falso (`zapspace-wa::mock`) ou no modo `--demo`.
+- **Nunca use um número que você não pode perder** para testar. Vale para o WhatsApp e para o Telegram. Quase tudo se testa sem conta nenhuma, contra o WhatsApp falso (`zapspace-wa::mock`), o Telegram simulado dos testes de `zapspace-tg` ou no modo `--demo`.
 
 ## Preparar o ambiente
 

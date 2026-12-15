@@ -2,9 +2,13 @@
 
 Uma **conta pessoal do Telegram** pode ser uma conta do ZapSpace, ao lado dos números de WhatsApp: as conversas dela entram na mesma lista, com notificação, contador de não lidas, busca e histórico cifrado no computador. Vale para conversas privadas, grupos, supergrupos, canais e bots.
 
-O ZapSpace usa a **API do Telegram**. É um aplicativo independente: não é o Telegram oficial, não é mantido nem endossado pelo Telegram, e não usa o nome nem o logotipo dele.
+O ZapSpace usa a **API do Telegram**. É um aplicativo independente: não é o Telegram oficial, não é mantido nem endossado pelo Telegram, e o nome e o ícone do aplicativo não usam a marca dele. Dentro da janela, o logotipo do Telegram só marca quais contas são desse serviço.
 
 Este documento diz o que funciona, o que fica de fora, como conectar a conta e o que ainda precisa ser conferido com uma conta de verdade.
+
+![A conta do Telegram no ZapSpace, com um canal aberto: as visualizações de cada postagem e uma mensagem patrocinada](img/zapspace-telegram-canal.png)
+
+<sub>As imagens são do modo de demonstração, com contas e conversas fictícias.</sub>
 
 ## O que é e o que não é
 
@@ -28,6 +32,17 @@ Este documento diz o que funciona, o que fica de fora, como conectar a conta e o
 - **Fixar e silenciar**, apagar a conversa e sair do grupo ou do canal.
 - **Lista sem ruído**: os avisos de que alguém "entrou no Telegram" não aparecem, e uma conversa que só tem esse aviso, ou que é com uma conta excluída, fica fora da lista. Isso vale só para o ZapSpace: no Telegram elas continuam lá. Se a pessoa escrever, a conversa aparece.
 - **Ligações de voz e de vídeo** com uma pessoa, para quem usa o aplicativo oficial no celular ou no computador: ligar pelo cabeçalho da conversa, atender, recusar, silenciar o microfone e desligar a câmera no meio da ligação. A conversa vai direto entre os dois aparelhos, cifrada de ponta a ponta.
+
+<table>
+<tr>
+<td width="50%"><img src="img/zapspace-telegram-topicos.png" alt="Um grupo com tópicos: a lista dos tópicos e a conversa de um deles"></td>
+<td width="50%"><img src="img/zapspace-telegram-bot.png" alt="Conversa com um bot, com os botões sob a mensagem e o teclado de respostas"></td>
+</tr>
+<tr>
+<td align="center"><sub>Um grupo com tópicos, cada tópico com a sua conversa</sub></td>
+<td align="center"><sub>Um bot, com os botões e o teclado de respostas</sub></td>
+</tr>
+</table>
 
 ## O que fica de fora
 

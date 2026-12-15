@@ -1,6 +1,6 @@
 # Guia de uso do ZapSpace
 
-Tudo o que a janela faz, tela por tela. Para instalar e vincular um número, veja o [README](../README.md).
+Tudo o que a janela faz, tela por tela, com contas do WhatsApp e do Telegram. Para instalar, vincular um número do WhatsApp ou conectar uma conta do Telegram, veja o [README](../README.md). O que é só do Telegram está em [Telegram: a sua conta junto dos números](#telegram-a-sua-conta-junto-dos-números).
 
 Este guia foi escrito no Mac. No **Windows** e no **Linux** a janela é a mesma: use **Ctrl** onde o guia diz **⌘**, e leia "o sistema" onde ele diz "o macOS". O que é diferente em cada um (vídeos, documentos recebidos, notificações, permissões de câmera e microfone) está em [WINDOWS.md](WINDOWS.md) e [LINUX.md](LINUX.md).
 
@@ -8,7 +8,7 @@ Este guia foi escrito no Mac. No **Windows** e no **Linux** a janela é a mesma:
 
 A janela tem três partes, da esquerda para a direita:
 
-- **Barra de contas.** O mosaico **Todas** e um bloco por número, com a cor da conta, o total de conversas não lidas e um ponto de estado (verde: online; âmbar: conectando ou esperando o QR code; vermelho: precisa de você). Quando há contas do WhatsApp e do Telegram juntas, o logotipo do serviço fica no canto de cada bloco. O botão direito num bloco conecta ou pausa a conta, edita o nome, a cor e o som, ou a remove. Embaixo ficam **Adicionar** (dê um nome e uma cor, e a janela mostra o QR code ou o código para digitar no celular). Além das seis cores prontas, o círculo colorido com **+** abre uma roda com todas as cores: arraste na roda e na barra de brilho, ou digite o código (`#25D366`). O ZapSpace só aceita cores em que as mensagens, o nome e a letra da conta continuam legíveis nos três temas e, se preciso, ajusta o brilho sozinho. Também embaixo fica **Contas** (a lista dos números vinculados, com editar, pausar e remover).
+- **Barra de contas.** O mosaico **Todas** e um bloco por conta (um número do WhatsApp ou uma conta do Telegram), com a cor da conta, o total de conversas não lidas e um ponto de estado (verde: online; âmbar: conectando ou esperando o QR code; vermelho: precisa de você). Quando há contas do WhatsApp e do Telegram juntas, o logotipo do serviço fica no canto de cada bloco. O botão direito num bloco conecta ou pausa a conta, edita o nome, a cor e o som, ou a remove. Embaixo ficam **Adicionar** (escolha **WhatsApp** ou **Telegram**, dê um nome e uma cor, e a janela mostra o QR code ou o código para digitar no celular). Além das seis cores prontas, o círculo colorido com **+** abre uma roda com todas as cores: arraste na roda e na barra de brilho, ou digite o código (`#25D366`). O ZapSpace só aceita cores em que as mensagens, o nome e a letra da conta continuam legíveis nos três temas e, se preciso, ajusta o brilho sozinho. Também embaixo fica **Contas** (a lista dos números vinculados, com editar, pausar e remover).
 - **Lista de conversas.** Em **Todas**, as conversas de todos os números aparecem juntas, das fixadas e mais recentes para as mais antigas, e cada linha traz uma etiqueta com o nome e a cor do número a que pertence. Clicando num número, a lista mostra só as conversas dele. Os filtros **Tudo**, **Não lidas** e **Grupos** e a pesquisa (sem diferenciar acento nem caixa) valem para a lista que estiver na tela.
 - **Pastas.** As pastas do Telegram e as listas do WhatsApp que você já tem no celular aparecem depois de **Grupos**; um clique mostra só as conversas daquela pasta. Em **Todas**, um ponto com a cor da conta diz de qual conta é cada pasta. Quando não cabem todas, a roda do mouse sobre essa linha a faz correr para o lado. Para pôr uma conversa numa pasta, ou tirar, use o botão direito na conversa: a seção **Pastas** marca as pastas em que ela está, e **Nova pasta…** cria uma já com a conversa dentro. O botão direito sobre uma pasta a renomeia ou apaga (as conversas continuam onde estão). Tudo isso vale também no celular e nos outros aparelhos da conta, e precisa da conta conectada. Uma pasta é sempre de uma conta só.
 - **Links do navegador.** Um clique em **Conversar** no wa.me, no api.whatsapp.com ou no t.me abre a conversa no ZapSpace, com a mensagem do link já escrita (o navegador pergunta antes, na primeira vez). Com mais de uma conta do serviço, vale a conta na tela; em **Todas**, o ZapSpace pergunta por qual conta conversar. Convites para grupos e canais do Telegram (`t.me/+…`) ainda não abrem aqui. No Mac, se o Telegram também estiver instalado, escolha qual abre os links `tg://` em Ajustes do Sistema ou no próprio navegador; no Windows, o instalador pergunta.
@@ -16,7 +16,7 @@ A janela tem três partes, da esquerda para a direita:
 
 **Temas.** O botão **Tema**, embaixo na barra de contas, troca a aparência da janela: **Igual ao sistema** (claro ou escuro, acompanhando o macOS), **Claro**, **Escuro** e **Futurista**. O futurista é um tema escuro em azul profundo, com luzes de neon que se movem devagar atrás das mensagens, um brilho que pulsa na conta selecionada e um feixe de luz sob o cabeçalho. A escolha fica guardada para as próximas vezes. As animações só rodam com a janela em primeiro plano e a poucos quadros por segundo; ainda assim, o tema futurista gasta mais processador do que os outros, que ficam parados quando nada acontece.
 
-![O aviso de versão nova, no alto da janela](img/zapspace-atualizacao.png)
+![O aviso de versão nova, no alto da janela, e a janela com o que mudou](img/zapspace-atualizacao.png)
 
 **Atualizações.** Quando sai uma versão nova do ZapSpace, uma faixa em destaque aparece no alto da janela, "Nova versão: ZapSpace 0.3.0", com uma linha das novidades e três botões, e uma janela mostra o que mudou (as notas da versão, divididas em novidades e correções), com **Atualizar agora**, **Depois** e **Ver no GitHub**. A janela abre sozinha uma vez a cada vez que o ZapSpace é aberto; depois, **Novidades** na faixa a traz de volta. **Atualizar** baixa a versão (a faixa mostra quanto falta, e **Cancelar** desiste), confere o arquivo e instala: no macOS o aplicativo é trocado e abre de novo sozinho; no Windows o ZapSpace fecha, o instalador roda e o ZapSpace volta; no Linux o pacote `.deb` vai para a pasta Downloads e abre no instalador do sistema, que pede a sua senha (a faixa também traz o comando para o terminal, com **Copiar comando**). **Agora não** tira a faixa e não pergunta de novo por aquela versão; a seguinte volta a avisar. Nada é baixado sem você clicar em **Atualizar**. O ZapSpace confere ao abrir e uma vez por dia; para conferir na hora, abra **Contas** e clique em **Procurar atualização** (ao lado está a versão instalada). Sem rede, nada aparece. Se você estiver numa ligação, espere terminar antes de atualizar: o aplicativo fecha.
 
@@ -70,15 +70,19 @@ Sem `--demo`, a janela abre os seus dados de verdade, os mesmos da ferramenta de
 
 Em **Adicionar**, escolha **Telegram**, dê um nome e uma cor e clique em **Continuar**. O ZapSpace mostra um QR code para ler no celular (Telegram > Configurações > Dispositivos > Conectar dispositivo). **Entrar com o número de telefone** troca o QR code pelo número, pelo código que o Telegram manda e, se a conta tiver, pela senha da verificação em duas etapas. O passo a passo está em [Telegram](TELEGRAM.md).
 
-A conta aparece na barra de contas como qualquer número, com um **@** no canto do bloco; em **Todas**, as conversas dela trazem a mesma marca. O que muda numa conversa do Telegram:
+A conta aparece na barra de contas como qualquer número, com o logotipo do Telegram no canto do bloco quando há contas dos dois serviços. O que muda numa conta do Telegram:
 
-- Não há ligações, status nem as configurações de privacidade do WhatsApp: o que a conta não faz não aparece.
+- Não há status, ligações em grupo nem as configurações de privacidade do WhatsApp: o que a conta não faz não aparece.
+- **Ligações de voz e de vídeo** são com uma pessoa, pelos mesmos botões do cabeçalho da conversa, para quem usa o aplicativo oficial do Telegram no celular ou no computador.
+- **Pastas.** As pastas da conta aparecem como filtros da lista; criar, renomear e apagar uma pasta muda a pasta também no Telegram.
 - **Nova conversa** é pelo @nome de usuário (também serve um endereço `t.me/nome`) ou pelo número de quem permite ser achado por ele.
 - **O histórico vem quando você pede.** Cada conversa chega com a última mensagem; subir a conversa busca o que é mais antigo.
 - **Canais.** Onde só administradores publicam, a caixa de texto dá lugar a um aviso. Cada postagem mostra quantas pessoas viram, e as mensagens marcadas como **Patrocinado** são as que o próprio Telegram exibe no canal. Um canal aberto sem estar inscrito traz o botão **Entrar no canal**.
 - **Bots.** Os botões ficam sob a mensagem e o teclado de respostas prontas, sobre a caixa de texto. Digitar **/** lista os comandos do bot. Um bot com quem você nunca falou traz o botão **Iniciar**.
 - **Grupos com tópicos** (as comunidades do Telegram) aparecem na lista como uma linha só, com o sinal # e a soma do que não foi lido nos tópicos. Um clique mostra os tópicos do grupo, cada um com a sua conversa; a seta volta para a lista. Silenciar e marcar como lido valem por tópico.
 - **Leitura, "digitando" e presença** seguem as regras do Telegram: não há como escondê-las numa conta dele.
+
+![Um grupo do Telegram com tópicos: a lista dos tópicos e a conversa de um deles](img/zapspace-telegram-topicos.png)
 
 ## Linha de comando
 
