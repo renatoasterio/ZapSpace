@@ -453,6 +453,16 @@ pub struct SoundElsewhere {
     pub done: f32,
 }
 
+/// What a call is, in words: "Ligação de voz", "Ligação de vídeo em grupo".
+pub fn call_kind(video: bool, group: bool) -> &'static str {
+    match (video, group) {
+        (true, true) => "Ligação de vídeo em grupo",
+        (true, false) => "Ligação de vídeo",
+        (false, true) => "Ligação de voz em grupo",
+        (false, false) => "Ligação de voz",
+    }
+}
+
 /// A call that is ringing on one of the accounts.
 pub struct Ringing {
     pub account: AccountId,
@@ -461,6 +471,8 @@ pub struct Ringing {
     pub name: String,
     pub video: bool,
     pub group: bool,
+    /// Silenced here: it shows, and no longer rings.
+    pub hushed: bool,
     since: std::time::Instant,
 }
 
@@ -644,6 +656,13 @@ pub struct Model {
     pub thumbed: Vec<(AccountId, i64)>,
     /// The calls ringing now, oldest first.
     pub ringing: Vec<Ringing>,
+    /// Calls arrive without ringing: they show, and make no sound.
+    pub calls_silent: bool,
+    /// The ring heard while a call arrives, until it is answered, refused or silenced. Inside,
+    /// nothing when no speaker could play it: it is not tried again until the next ring.
+    ring_tone: Option<Option<crate::speaker::Playing>>,
+    /// Calls that began to ring and deserve a banner, until the window hands them over.
+    call_alerts: Vec<Alert>,
     /// The call answered or placed here, if any.
     pub talk: Option<Talk>,
     /// A call to a group the user is being asked about.
@@ -668,6 +687,10 @@ pub struct Model {
     pub story_pictures: Vec<StoryPicture>,
     /// The number a conversation is being started with: the chat opens when it is found.
     finding: Option<(AccountId, String)>,
+    /// A link that more than one account could open: the window asks which.
+    pub link_choice: Option<crate::link::Link>,
+    /// The message a link brought, for the chat it opens: which account, who, the words.
+    link_text: Option<(AccountId, String, String)>,
     /// Who would see a status of each account, as last answered: `None` inside when it
     /// could not be asked. Nothing for an account means the answer has not come yet.
     pub status_reach: HashMap<AccountId, Option<StatusReach>>,
@@ -741,6 +764,9 @@ impl Model {
             sticker_files: HashMap::new(),
             thumbed: Vec::new(),
             ringing: Vec::new(),
+            calls_silent: false,
+            ring_tone: None,
+            call_alerts: Vec::new(),
             talk: None,
             group_call_asked: None,
             pretend_sound: false,
@@ -754,6 +780,8 @@ impl Model {
             stories_seen: std::collections::HashSet::new(),
             story_pictures: Vec::new(),
             finding: None,
+            link_choice: None,
+            link_text: None,
             status_reach: HashMap::new(),
             status_draft: None,
             link_asks: Vec::new(),
@@ -833,6 +861,11 @@ impl Model {
     /// The messages that deserve a banner since the last call.
     pub fn take_alerts(&mut self) -> Vec<Alert> {
         std::mem::take(&mut self.alerts)
+    }
+
+    /// The calls that began to ring since the last call, each deserving a banner.
+    pub fn take_call_alerts(&mut self) -> Vec<Alert> {
+        std::mem::take(&mut self.call_alerts)
     }
 
     /// The sound a message to this number makes.
@@ -1051,6 +1084,15 @@ impl Model {
                                 self.set_scope(Scope::Account(index));
                             }
                             self.open_chat(index, &jid);
+                            // A link that came with a message leaves it written, to be sent.
+                            if let Some((_, _, text)) =
+                                self.link_text.take_if(|(on, who, _)| *on == account && *who == phone)
+                            {
+                                let draft = self.tabs[index].drafts.entry(jid.clone()).or_default();
+                                if draft.trim().is_empty() {
+                                    *draft = text;
+                                }
+                            }
                         }
                     }
                     Ok(None) if handle => self.notice = Some(format!("Ninguém usa o nome {shown} no Telegram.")),
@@ -1141,12 +1183,21 @@ impl Model {
                         if self.ringing.len() >= 4 {
                             self.ringing.remove(0);
                         }
+                        if !was_ringing && let Some(tab) = self.tabs.iter().find(|tab| tab.handle.id() == account) {
+                            self.call_alerts.push(Alert {
+                                chat: name.clone(),
+                                account: tab.profile.label.clone(),
+                                what: call_kind(call.video, call.group).to_owned(),
+                                target: (account, call.from.clone()),
+                            });
+                        }
                         self.ringing.push(Ringing {
                             account,
                             id: call.id,
                             name,
                             video: call.video,
                             group: call.group,
+                            hushed: false,
                             since: std::time::Instant::now(),
                         });
                     }
@@ -1395,6 +1446,7 @@ impl Model {
                         self.alerts.push(Alert {
                             chat: title,
                             account: tab.profile.label.clone(),
+                            what: "Nova mensagem".to_owned(),
                             target: (account, chat.clone()),
                         });
                     }
@@ -1663,13 +1715,16 @@ impl Model {
         Some((tab, folder))
     }
 
-    /// The folders of the accounts in view, each with the position of its account.
+    /// The folders of the accounts in view, each with the position of its account. A folder
+    /// of every unread chat is left out: the "Não lidas" filter already shows the same.
     pub fn folders_in_scope(&self) -> Vec<(usize, &Folder)> {
         let tabs = match self.scope {
             Scope::All => 0..self.tabs.len(),
             Scope::Account(index) => index..(index + 1).min(self.tabs.len()),
         };
-        tabs.flat_map(|tab| self.tabs[tab].folders.iter().map(move |folder| (tab, folder))).collect()
+        tabs.flat_map(|tab| self.tabs[tab].folders.iter().map(move |folder| (tab, folder)))
+            .filter(|(_, folder)| !folder.is_every_unread())
+            .collect()
     }
 
     /// Changes a folder of the account at `tab`, on the service.
@@ -2822,6 +2877,45 @@ impl Model {
         account.handle.start_chat(phone);
     }
 
+    /// Follows a link of WhatsApp or Telegram the system handed over: the chat it points to
+    /// opens on the account of its service. With more than one such account, the one on
+    /// screen takes it; otherwise the window asks which ([`Self::link_choice`]).
+    pub fn open_link(&mut self, link: crate::link::Link) {
+        use crate::link::Link;
+        let channel = link.channel();
+        let able: Vec<usize> =
+            self.tabs.iter().enumerate().filter(|(_, tab)| tab.profile.channel == channel).map(|(i, _)| i).collect();
+        let service = format::channel_name(channel);
+        if matches!(link, Link::TelegramInvite) {
+            self.notice = Some("O ZapSpace ainda não entra em grupos e canais por link de convite.".to_owned());
+            return;
+        }
+        match able.as_slice() {
+            [] => self.notice = Some(format!("Nenhuma conta do {service} no ZapSpace para abrir o link.")),
+            [only] => self.follow_link(*only, link),
+            _ => match self.scope {
+                Scope::Account(on_screen) if able.contains(&on_screen) => self.follow_link(on_screen, link),
+                _ => self.link_choice = Some(link),
+            },
+        }
+    }
+
+    /// Opens what `link` points to from the account at `tab`.
+    pub fn follow_link(&mut self, tab: usize, link: crate::link::Link) {
+        use crate::link::Link;
+        self.link_choice = None;
+        let (who, text) = match link {
+            Link::WhatsApp { phone, text } => (phone, text),
+            Link::Telegram { who, text } => (who, text),
+            Link::TelegramInvite => return,
+        };
+        let Some(account) = self.tabs.get(tab).map(|tab| tab.handle.id()) else {
+            return;
+        };
+        self.link_text = text.map(|text| (account, who.clone(), text));
+        self.start_chat(tab, &who);
+    }
+
     /// When something of a chat was sent, the short way: the hour today, then the day.
     pub fn stamp(&self, at: Timestamp) -> String {
         self.clock.list_stamp(at, Timestamp::now())
@@ -3161,6 +3255,36 @@ impl Model {
     /// Takes a call off the screen. It keeps ringing on the phone.
     pub fn dismiss_call(&mut self, id: &str) {
         self.ringing.retain(|ringing| ringing.id != id);
+    }
+
+    /// Stops the ring of a call here; it stays on screen, to be answered or refused.
+    pub fn hush_call(&mut self, id: &str) {
+        if let Some(ringing) = self.ringing.iter_mut().find(|ringing| ringing.id == id) {
+            ringing.hushed = true;
+        }
+    }
+
+    /// Lets calls ring when they arrive, or makes them arrive silently, now and in the next runs.
+    pub fn set_calls_silent(&mut self, silent: bool) {
+        self.calls_silent = silent;
+        crate::theme::keep_silent_calls(silent);
+    }
+
+    /// Whether a ring should be heard now: a call arrives that was not silenced, and no call
+    /// is going on here, whose sound it would cover.
+    pub fn ring_wanted(&self) -> bool {
+        !self.calls_silent && self.talk.is_none() && self.ringing.iter().any(|ringing| !ringing.hushed)
+    }
+
+    /// Starts the ring when one is wanted and stops it when it is not. `quiet` plays nothing
+    /// (a script at the controls).
+    pub fn tend_ring(&mut self, quiet: bool) {
+        if !self.ring_wanted() || quiet {
+            self.ring_tone = None;
+        } else if self.ring_tone.is_none() {
+            let (rate, samples) = crate::chime::ringtone();
+            self.ring_tone = Some(crate::speaker::Playing::tone(rate, samples));
+        }
     }
 
     /// Lets go of calls that rang for too long. Returns when to look again, if any rings.
@@ -4026,7 +4150,7 @@ mod tests {
     use tokio::sync::broadcast;
     use tokio::time::{sleep, timeout};
     use zapspace_core::{StaticKeys, WorkspaceConfig};
-    use zapspace_model::DeliveryStatus;
+    use zapspace_model::{DeliveryStatus, FolderRules};
     use zapspace_wa::mock::{MockBackend, MockServer, fake_history};
 
     use super::*;
@@ -4354,6 +4478,50 @@ mod tests {
     }
 
     #[test]
+    fn a_call_that_arrives_rings_gets_a_banner_and_can_be_silenced() {
+        use zapspace_wa::{CallNotice, CallState};
+
+        let mut fixture = Fixture::new();
+        fixture.model.pretend_sound = true;
+        fixture.settle();
+        let ring = |id: &str, video| CallNotice {
+            id: id.into(),
+            from: jid(ANA),
+            video,
+            group: false,
+            state: CallState::Ringing,
+        };
+        fixture.servers[EMPRESA].call(ring("C1", false));
+        fixture.settle();
+        assert!(fixture.model.ring_wanted());
+        let banners = fixture.model.take_call_alerts();
+        assert_eq!(banners.len(), 1);
+        assert_eq!((banners[0].chat.as_str(), banners[0].what.as_str()), ("Ana Souza", "Ligação de voz"));
+        assert_eq!(banners[0].target.1, jid(ANA), "a click on it opens the chat with whoever calls");
+        assert!(fixture.model.take_alerts().is_empty(), "nor is it taken for a message, with its sound");
+
+        // Silenced, it stays on screen to be answered, and no longer rings.
+        fixture.model.hush_call("C1");
+        assert_eq!(fixture.model.ringing.len(), 1);
+        assert!(!fixture.model.ring_wanted());
+        // Another one that comes rings again.
+        fixture.servers[PESSOAL].call(ring("C2", true));
+        fixture.settle();
+        assert!(fixture.model.ring_wanted());
+        assert_eq!(fixture.model.take_call_alerts()[0].what, "Ligação de vídeo");
+
+        // With calls set to arrive silently, nothing rings, and they still show.
+        fixture.model.set_calls_silent(true);
+        assert!(!fixture.model.ring_wanted());
+        assert_eq!(fixture.model.ringing.len(), 2);
+        fixture.model.set_calls_silent(false);
+
+        // Answered, the ring stops: the call has a sound of its own.
+        fixture.model.answer_call("C2", false);
+        assert!(!fixture.model.ring_wanted());
+    }
+
+    #[test]
     fn a_call_is_answered_here_and_one_is_placed_from_the_open_chat() {
         use zapspace_wa::{CallNotice, CallState};
 
@@ -4552,6 +4720,34 @@ mod tests {
         assert!(fixture.model.list.len() > 1);
         fixture.model.set_folder(PESSOAL, "1");
         assert!(fixture.model.folder.is_none(), "there is no such folder any more");
+    }
+
+    #[test]
+    fn a_folder_of_every_unread_chat_is_not_a_second_unread_filter() {
+        let mut fixture = Fixture::new();
+        fixture.settle();
+        let every = FolderRules::CONTACTS
+            .with(FolderRules::NON_CONTACTS)
+            .with(FolderRules::GROUPS)
+            .with(FolderRules::CHANNELS)
+            .with(FolderRules::BOTS)
+            .with(FolderRules::NO_READ);
+        let mut unread = Folder::new("1", "Não Lido");
+        unread.rules = every.with(FolderRules::NO_ARCHIVED);
+        // Without the muted ones it is not the same as the filter, and stays.
+        let mut quiet = Folder::new("2", "Não lidas sem silêncio");
+        quiet.rules = every.with(FolderRules::NO_MUTED);
+        let mut picked = Folder::new("3", "Escolhidas");
+        picked.rules = every;
+        picked.chats.push(jid(BRUNO));
+        fixture.servers[PESSOAL].set_folders(vec![unread, quiet, picked]);
+        fixture.settle();
+        let names = |fixture: &Fixture| {
+            fixture.model.folders_in_scope().iter().map(|(_, folder)| folder.name.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(names(&fixture), ["Não lidas sem silêncio", "Escolhidas"]);
+        fixture.model.set_scope(Scope::Account(PESSOAL));
+        assert_eq!(names(&fixture), ["Não lidas sem silêncio", "Escolhidas"]);
     }
 
     #[test]

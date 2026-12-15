@@ -138,6 +138,8 @@ pub struct Dialogs {
     /// The folder the window is about, and the name being typed for it.
     folder: Option<FolderJob>,
     folder_name: String,
+    /// The wheel of every colour, open under the swatches of the account window.
+    wheel: super::color_wheel::Picker,
 }
 
 /// What the user chose in a window this frame.
@@ -174,6 +176,8 @@ enum Outcome {
     Hear(Chime),
     /// Change a folder of the account at this position.
     Folder(usize, zapspace_core::FolderChange),
+    /// Let calls ring when they arrive, or make them arrive silently.
+    SilentCalls(bool),
 }
 
 /// For how long a chat is to keep quiet.
@@ -213,6 +217,7 @@ impl Default for Dialogs {
             app_built_in: false,
             folder: None,
             folder_name: String::new(),
+            wheel: super::color_wheel::Picker::default(),
         }
     }
 }
@@ -252,6 +257,7 @@ impl Dialogs {
         self.label = format!("Conta {}", existing + 1);
         self.phone.clear();
         self.color = ACCOUNT_COLORS[existing % ACCOUNT_COLORS.len()];
+        self.wheel.close();
         self.focus_name = true;
     }
 
@@ -262,6 +268,7 @@ impl Dialogs {
         self.open = Open::Edit(tab);
         self.label = account.profile.label.clone();
         self.color = account.profile.color;
+        self.wheel.close();
         self.chime = Chime::from_word(account.profile.sound.as_deref());
         self.focus_name = true;
     }
@@ -486,6 +493,7 @@ impl Dialogs {
             Outcome::Hear(chime) => {
                 model.chimes.play(chime);
             }
+            Outcome::SilentCalls(silent) => model.set_calls_silent(silent),
             Outcome::Save(tab) => {
                 model.set_appearance(tab, self.label.trim(), self.color);
                 model.set_chime(tab, self.chime);
@@ -511,7 +519,8 @@ impl Dialogs {
 
     fn add_form(&mut self, ui: &mut Ui, model: &Model, palette: &Palette) -> Outcome {
         heading(ui, palette, "Adicionar conta");
-        ui.add_space(6.0);
+        hint(ui, palette, "Escolha o serviço e como a conta vai aparecer no ZapSpace.");
+        ui.add_space(10.0);
         let accent = account_color(self.color);
         let gap = 8.0;
         let kinds = [Channel::WhatsApp, Channel::Telegram];
@@ -521,15 +530,16 @@ impl Dialogs {
             for channel in kinds {
                 let chosen = self.channel == channel;
                 let name = format::channel_name(channel);
-                if channel_tile(ui, palette, width, icons::of_channel(channel), name, accent, chosen).clicked()
-                    && !chosen
-                {
+                if channel_tile(ui, palette, width, channel, name, accent, chosen).clicked() && !chosen {
                     self.channel = channel;
                     self.focus_name = true;
                 }
             }
         });
-        ui.add_space(10.0);
+        ui.add_space(12.0);
+        let about = format!("Nova conta do {}", format::channel_name(self.channel));
+        account_preview(ui, palette, &self.label, self.color, self.channel, &about);
+        ui.add_space(12.0);
         match self.channel {
             Channel::WhatsApp => self.add_number(ui, palette),
             Channel::Telegram => self.add_telegram(ui, model, palette),
@@ -540,24 +550,18 @@ impl Dialogs {
     /// program's own when it carries them; otherwise they are the user's, typed here, or
     /// the ones another account of this window was given.
     fn add_telegram(&mut self, ui: &mut Ui, model: &Model, palette: &Palette) -> Outcome {
-        hint(
-            ui,
-            palette,
-            "Conecta uma conta do Telegram pela API do Telegram. O ZapSpace é um aplicativo independente: não é \
-             o Telegram oficial.",
-        );
-        ui.add_space(10.0);
         let name = self.name_field(ui, palette);
         self.color_field(ui, palette);
+        let accent = account_color(self.color);
 
-        if self.app_built_in {
-            hint(ui, palette, "No passo seguinte você lê um QR code com o celular ou entra com o número de telefone.");
-        }
         let other = telegram_account(model).filter(|_| !self.app_built_in);
         if let Some(other) = other {
-            ui.checkbox(
+            super::attach::tick_box(
+                ui,
+                palette,
+                accent,
+                &format!("Usar os mesmos dados de \"{}\"", other.profile.label),
                 &mut self.app_shared,
-                RichText::new(format!("Usar os mesmos dados de \"{}\"", other.profile.label)).size(13.5),
             );
             hint(ui, palette, "Desmarque para informar o api_id e o api_hash de outro aplicativo.");
         }
@@ -565,7 +569,7 @@ impl Dialogs {
         let mut wrong = None;
         let mut left = false;
         if typed {
-            ui.label(RichText::new("Dados do aplicativo").font(fonts::medium(12.5)).color(palette.weak));
+            field_label(ui, palette, "Dados do aplicativo");
             for step in [
                 "1. Abra my.telegram.org e entre com o número da conta.",
                 "2. Em \"API development tools\", crie um aplicativo com qualquer nome.",
@@ -574,22 +578,26 @@ impl Dialogs {
                 ui.label(RichText::new(step).font(fonts::regular(12.5)).color(palette.text));
             }
             ui.add_space(4.0);
-            let id = ui.add(
+            let id = styled_field(
+                ui,
+                palette,
+                accent,
+                Icon::Hash,
                 egui::TextEdit::singleline(&mut self.app_id)
                     .font(fonts::regular(14.5))
                     .hint_text("api_id")
-                    .char_limit(12)
-                    .desired_width(f32::INFINITY)
-                    .margin(vec2(12.0, 9.0)),
+                    .char_limit(12),
             );
-            let hash = ui.add(
+            let hash = styled_field(
+                ui,
+                palette,
+                accent,
+                Icon::Lock,
                 egui::TextEdit::singleline(&mut *self.app_hash)
                     .font(fonts::regular(14.5))
                     .password(true)
                     .hint_text("api_hash")
-                    .char_limit(40)
-                    .desired_width(f32::INFINITY)
-                    .margin(vec2(12.0, 9.0)),
+                    .char_limit(40),
             );
             left = id.lost_focus() || hash.lost_focus();
             hint(
@@ -610,14 +618,25 @@ impl Dialogs {
                 ui.label(RichText::new(format::app_data_text(problem)).color(palette.warning_text).size(12.0));
             }
         }
-        ui.add_space(14.0);
+        ui.add_space(6.0);
+        callout(
+            ui,
+            palette,
+            Icon::Info,
+            if self.app_built_in {
+                "No passo seguinte você lê um QR code com o celular ou entra com o número de telefone. O ZapSpace \
+                 conecta pela API do Telegram e não é o aplicativo oficial."
+            } else {
+                "O ZapSpace conecta pela API do Telegram e não é o aplicativo oficial."
+            },
+        );
 
         let filled = !typed || format::telegram_app(&self.app_id, &self.app_hash).is_ok();
         let ready = !self.label.trim().is_empty() && filled && wrong.is_none();
         let enter = ui.input(|input| input.key_pressed(Key::Enter)) && (name.lost_focus() || left);
         let mut outcome = Outcome::Stay;
-        ui.horizontal(|ui| {
-            let accent = account_color(self.color);
+        foot_rule(ui, palette);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if primary(ui, "Continuar", accent, ready).clicked() || (enter && ready) {
                 outcome = Outcome::AddTelegram;
             }
@@ -629,38 +648,35 @@ impl Dialogs {
     }
 
     fn add_number(&mut self, ui: &mut Ui, palette: &Palette) -> Outcome {
-        hint(
-            ui,
-            palette,
-            "Dê um nome e uma cor ao número. Eles aparecem na barra lateral, na lista e nas mensagens que você escreve.",
-        );
-        ui.add_space(10.0);
         let name = self.name_field(ui, palette);
         self.color_field(ui, palette);
 
-        ui.label(RichText::new("Número do celular (opcional)").font(fonts::medium(12.5)).color(palette.weak));
-        let phone = ui.add(
-            egui::TextEdit::singleline(&mut self.phone)
-                .font(fonts::regular(14.5))
-                .hint_text("5511999990000")
-                .desired_width(f32::INFINITY)
-                .margin(vec2(12.0, 9.0)),
-        );
-        hint(
+        field_label(ui, palette, "Número do celular (opcional)");
+        let accent = account_color(self.color);
+        let phone = styled_field(
             ui,
             palette,
-            "Por padrão você lê um QR code com o celular. Se preferir digitar um código no celular, informe o número com DDI.",
+            accent,
+            Icon::Phone,
+            egui::TextEdit::singleline(&mut self.phone).font(fonts::regular(14.5)).hint_text("+55 11 99999-0000"),
         );
         if self.phone_incomplete() {
             ui.label(RichText::new("O número parece incompleto.").color(palette.warning_text).size(12.0));
         }
-        ui.add_space(14.0);
+        ui.add_space(6.0);
+        callout(
+            ui,
+            palette,
+            Icon::Info,
+            "No passo seguinte você lê um QR code com o celular. Se preferir digitar um código no celular, \
+             informe o número com o código do país.",
+        );
 
         let ready = !self.label.trim().is_empty() && !self.phone_incomplete();
         let enter = ui.input(|input| input.key_pressed(Key::Enter)) && (name.lost_focus() || phone.lost_focus());
         let mut outcome = Outcome::Stay;
-        ui.horizontal(|ui| {
-            let accent = account_color(self.color);
+        foot_rule(ui, palette);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if primary(ui, "Vincular", accent, ready).clicked() || (enter && ready) {
                 outcome = Outcome::Add;
             }
@@ -1673,12 +1689,16 @@ impl Dialogs {
     }
 
     fn name_field(&mut self, ui: &mut Ui, palette: &Palette) -> egui::Response {
-        ui.label(RichText::new("Nome").font(fonts::medium(12.5)).color(palette.weak));
-        let name = ui.add(
+        field_label(ui, palette, "Nome");
+        let accent = account_color(self.color);
+        let name = styled_field(
+            ui,
+            palette,
+            accent,
+            Icon::Person,
             egui::TextEdit::singleline(&mut self.label)
                 .font(fonts::regular(14.5))
-                .desired_width(f32::INFINITY)
-                .margin(vec2(12.0, 9.0))
+                .hint_text("Empresa, Pessoal, Loja…")
                 .char_limit(24),
         );
         if std::mem::take(&mut self.focus_name) {
@@ -1689,7 +1709,7 @@ impl Dialogs {
     }
 
     fn color_field(&mut self, ui: &mut Ui, palette: &Palette) {
-        ui.label(RichText::new("Cor").font(fonts::medium(12.5)).color(palette.weak));
+        field_label(ui, palette, "Cor");
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             // A colour that is not one of the presets (set elsewhere) is kept as one more choice.
@@ -1709,7 +1729,17 @@ impl Dialogs {
                     self.color = color;
                 }
             }
+            self.wheel.swatch(ui, palette, self.color);
         });
+        if self.wheel.is_open() {
+            ui.add_space(6.0);
+            self.wheel.show(ui, palette, &mut self.color);
+            hint(
+                ui,
+                palette,
+                "Arraste na roda para escolher a cor. O brilho se ajusta para as mensagens continuarem legíveis.",
+            );
+        }
         ui.add_space(6.0);
     }
 }
@@ -1840,12 +1870,12 @@ fn channel_tile(
     ui: &mut Ui,
     palette: &Palette,
     width: f32,
-    icon: Icon,
+    channel: Channel,
     label: &str,
     accent: Color32,
     chosen: bool,
 ) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(vec2(width, 64.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 52.0), Sense::click());
     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, chosen, label));
     let fill = if chosen {
         palette.chip_fill(accent)
@@ -1854,14 +1884,23 @@ fn channel_tile(
     } else {
         palette.raised
     };
-    ui.painter().rect_filled(rect, 14.0, fill);
+    let painter = ui.painter();
+    painter.rect_filled(rect, 14.0, fill);
     if chosen {
-        ui.painter().rect_stroke(rect, 14.0, Stroke::new(1.5, accent), egui::StrokeKind::Inside);
+        painter.rect_stroke(rect, 14.0, Stroke::new(1.5, accent), egui::StrokeKind::Inside);
     }
-    let ink = if chosen { palette.chip_text(accent) } else { palette.weak };
-    icons::draw(ui.painter(), pos2(rect.center().x, rect.top() + 23.0), 19.0, icon, ink);
-    let at = pos2(rect.center().x, rect.top() + 46.0);
-    paint::centered_line(ui.painter(), at, label, fonts::medium(12.5), palette.text, width - 10.0);
+    // The logo and the name side by side, in the middle of the button.
+    let words = painter.layout_no_wrap(label.to_owned(), fonts::semibold(14.0), palette.text);
+    let whole = 24.0 + 10.0 + words.size().x;
+    let left = rect.center().x - whole / 2.0;
+    super::brand::draw(painter, pos2(left + 12.0, rect.center().y), 24.0, channel);
+    painter.galley(pos2(left + 34.0, rect.center().y - words.size().y / 2.0), words, palette.text);
+    if chosen {
+        // A tick in the corner: this one.
+        let dot = pos2(rect.right() - 16.0, rect.top() + 16.0);
+        painter.circle_filled(dot, 8.0, accent);
+        icons::draw(painter, dot, 11.0, Icon::Check, on_color(accent));
+    }
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -1997,6 +2036,152 @@ pub(super) fn secondary(ui: &mut Ui, label: &str) -> egui::Response {
     ui.add(button).on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+/// The small title over a field.
+fn field_label(ui: &mut Ui, palette: &Palette, text: &str) {
+    ui.label(RichText::new(text).font(fonts::medium(12.5)).color(palette.weak));
+}
+
+/// A field to write in, in the look of the window: a rounded box with a drawing before the
+/// words, ringed in `accent` while it has the cursor.
+fn styled_field(
+    ui: &mut Ui,
+    palette: &Palette,
+    accent: Color32,
+    icon: Icon,
+    edit: egui::TextEdit<'_>,
+) -> egui::Response {
+    let shown = egui::Frame::new()
+        .fill(palette.raised)
+        .corner_radius(12)
+        .inner_margin(egui::Margin { left: 12, right: 8, top: 3, bottom: 3 })
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let (mark, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
+                let field = ui.add(edit.frame(egui::Frame::NONE).desired_width(f32::INFINITY).margin(vec2(4.0, 8.0)));
+                (mark, field)
+            })
+            .inner
+        });
+    let (mark, field) = shown.inner;
+    let focused = field.has_focus();
+    icons::draw(ui.painter(), mark.center(), 16.0, icon, if focused { accent } else { palette.weak });
+    let ring = if focused {
+        Stroke::new(1.5, accent)
+    } else if shown.response.hovered() || field.hovered() {
+        Stroke::new(1.0, palette.line)
+    } else {
+        Stroke::NONE
+    };
+    ui.painter().rect_stroke(shown.response.rect, 12.0, ring, egui::StrokeKind::Inside);
+    field
+}
+
+/// A note in a card of its own, after a drawing: what to know before going on.
+fn callout(ui: &mut Ui, palette: &Palette, icon: Icon, text: &str) {
+    egui::Frame::new()
+        .fill(crate::theme::mix(palette.panel, palette.raised, 0.6))
+        .stroke(Stroke::new(1.0, palette.line))
+        .corner_radius(12)
+        .inner_margin(egui::Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                icons::draw_at(ui, 16.0, icon, palette.weak);
+                ui.add(egui::Label::new(RichText::new(text).font(fonts::regular(12.5)).color(palette.weak)).wrap());
+            });
+        });
+}
+
+/// How the account will look: its tile, its name and its service, in a card of its colour.
+fn account_preview(ui: &mut Ui, palette: &Palette, label: &str, color: Rgb, channel: Channel, about: &str) {
+    let fill = account_color(color);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 72.0), Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, 16.0, crate::theme::mix(palette.panel, fill, if palette.dark { 0.16 } else { 0.12 }));
+    painter.rect_stroke(rect, 16.0, Stroke::new(1.0, fill.gamma_multiply(0.45)), egui::StrokeKind::Inside);
+    let tile = Rect::from_center_size(pos2(rect.left() + 40.0, rect.center().y), vec2(46.0, 46.0));
+    let name = if label.trim().is_empty() { "Sem nome" } else { label.trim() };
+    paint::tile(painter, tile, 14.0, fill, &format::first_letter(name), on_color(fill));
+    let mark = tile.left_bottom() + vec2(3.0, -3.0);
+    painter.circle_filled(mark, 9.0, palette.panel);
+    super::brand::draw(painter, mark, 14.0, channel);
+    let left = tile.right() + 14.0;
+    let room = rect.right() - left - 16.0;
+    paint::ellipsized(painter, pos2(left, rect.center().y - 10.0), name, fonts::semibold(16.0), palette.text, room);
+    paint::ellipsized(painter, pos2(left, rect.center().y + 12.0), about, fonts::regular(12.5), palette.weak, room);
+}
+
+/// A round button with a drawing and no words: what it does is said when the pointer is over it.
+fn icon_button(ui: &mut Ui, palette: &Palette, icon: Icon, ink: Color32, what: &str) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, what));
+    if response.hovered() {
+        ui.painter().circle_filled(rect.center(), 17.0, palette.hover);
+    }
+    icons::draw(ui.painter(), rect.center(), 18.0, icon, ink);
+    response.on_hover_text(what).on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// A quiet button: a drawing and a word, filled only under the pointer.
+fn quiet_button(ui: &mut Ui, palette: &Palette, icon: Icon, label: &str) -> egui::Response {
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), fonts::medium(13.0), palette.weak);
+    let (rect, response) = ui.allocate_exact_size(vec2(galley.size().x + 44.0, 34.0), Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    let ink = if response.hovered() { palette.text } else { palette.weak };
+    if response.hovered() {
+        ui.painter().rect_filled(rect, 17.0, palette.hover);
+    }
+    icons::draw(ui.painter(), pos2(rect.left() + 18.0, rect.center().y), 14.0, icon, ink);
+    ui.painter().galley(pos2(rect.left() + 32.0, rect.center().y - galley.size().y / 2.0), galley, ink);
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// A switch that slides on and off, with what it is about at its left.
+fn switch_line(ui: &mut Ui, palette: &Palette, accent: Color32, title: &str, about: &str, on: &mut bool) {
+    let width = ui.available_width();
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 52.0), Sense::click());
+    let ticked = *on;
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, ticked, title));
+    if response.clicked() {
+        *on = !*on;
+    }
+    let painter = ui.painter();
+    let track = Rect::from_center_size(pos2(rect.right() - 24.0, rect.center().y), vec2(40.0, 22.0));
+    let t = ui.ctx().animate_bool(response.id, *on);
+    let fill = crate::theme::mix(palette.line, accent, t);
+    painter.rect_filled(track, 11.0, fill);
+    let knob = pos2(track.left() + 11.0 + t * 18.0, track.center().y);
+    painter.circle_filled(knob, 8.5, if t > 0.5 { on_color(accent) } else { palette.panel });
+    let room = track.left() - rect.left() - 16.0;
+    paint::ellipsized(
+        painter,
+        pos2(rect.left(), rect.center().y - 9.0),
+        title,
+        fonts::medium(14.0),
+        palette.text,
+        room,
+    );
+    paint::ellipsized(
+        painter,
+        pos2(rect.left(), rect.center().y + 11.0),
+        about,
+        fonts::regular(12.0),
+        palette.weak,
+        room,
+    );
+    response.on_hover_cursor(egui::CursorIcon::PointingHand);
+}
+
+/// The line over the buttons at the foot of a window.
+fn foot_rule(ui: &mut Ui, palette: &Palette) {
+    ui.add_space(14.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+    ui.painter().line_segment([rect.left_center(), rect.right_center()], Stroke::new(1.0, palette.line));
+    ui.add_space(14.0);
+}
+
 // ---------------------------------------------------------------------------
 // The list of accounts
 // ---------------------------------------------------------------------------
@@ -2005,53 +2190,84 @@ fn manage_list(ui: &mut Ui, model: &Model, palette: &Palette, update_asked: &mut
     let mut outcome = Outcome::Stay;
     heading(ui, palette, "Contas");
     hint(ui, palette, "Os números vinculados a este ZapSpace. Cada um tem a sua cor, em todo lugar.");
-    ui.add_space(10.0);
+    ui.add_space(12.0);
     if model.tabs.is_empty() {
-        ui.label(RichText::new("Nenhum número vinculado ainda.").font(fonts::regular(13.5)).color(palette.weak));
+        callout(
+            ui,
+            palette,
+            Icon::Info,
+            "Nenhuma conta vinculada ainda. Adicione um número do WhatsApp ou uma conta do Telegram.",
+        );
     }
     for (index, tab) in model.tabs.iter().enumerate() {
         if let Some(chosen) = account_line(ui, index, tab, palette) {
             outcome = chosen;
         }
+        ui.add_space(8.0);
     }
-    ui.add_space(14.0);
+    ui.add_space(8.0);
+    field_label(ui, palette, "Ligações");
+    // For a meeting: calls still show, in a band and a banner, without a sound.
+    let mut ring = !model.calls_silent;
+    egui::Frame::new().fill(palette.raised).corner_radius(14).inner_margin(egui::Margin::symmetric(14, 4)).show(
+        ui,
+        |ui| {
+            switch_line(
+                ui,
+                palette,
+                palette.accent,
+                "Tocar quando alguém ligar",
+                "Desligado, a ligação aparece no topo da janela e no aviso do sistema, sem som.",
+                &mut ring,
+            );
+        },
+    );
+    if ring == model.calls_silent {
+        outcome = Outcome::SilentCalls(!ring);
+    }
+    foot_rule(ui, palette);
     ui.horizontal(|ui| {
-        if primary(ui, "Adicionar número", palette.accent, true).clicked() {
-            outcome = Outcome::Open(Open::Add);
-        }
-        if secondary(ui, "Fechar").clicked() {
+        ui.label(
+            RichText::new(concat!("ZapSpace ", env!("CARGO_PKG_VERSION")))
+                .font(fonts::regular(12.5))
+                .color(palette.weak),
+        );
+        // The answer comes in a band at the top of the window: this one gets out of its way.
+        let asked = quiet_button(ui, palette, Icon::Rotate, "Procurar atualização")
+            .on_hover_text("Confere agora se saiu uma versão mais nova do ZapSpace")
+            .clicked();
+        if asked {
+            *update_asked = true;
             outcome = Outcome::Close;
         }
-        // The answer comes in a band at the top of the window: this one gets out of its way.
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let asked = secondary(ui, "Procurar atualização")
-                .on_hover_text("Confere agora se saiu uma versão mais nova do ZapSpace")
-                .clicked();
-            if asked {
-                *update_asked = true;
+            if primary(ui, "Adicionar conta", palette.accent, true).clicked() {
+                outcome = Outcome::Open(Open::Add);
+            }
+            if secondary(ui, "Fechar").clicked() {
                 outcome = Outcome::Close;
             }
-            ui.label(
-                RichText::new(concat!("Versão ", env!("CARGO_PKG_VERSION")))
-                    .font(fonts::regular(12.5))
-                    .color(palette.weak),
-            );
         });
     });
     outcome
 }
 
-/// One account in the list: its tile, its name and state, and the buttons that act on it.
+/// One account in the list: a card with its tile and service, its name, its state and number,
+/// and round buttons that act on it.
 fn account_line(ui: &mut Ui, index: usize, tab: &AccountTab, palette: &Palette) -> Option<Outcome> {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 60.0), Sense::hover());
+    let (rect, card) = ui.allocate_exact_size(vec2(ui.available_width(), 68.0), Sense::hover());
     let color = account_color(tab.profile.color);
     let painter = ui.painter();
-    painter.line_segment(
-        [pos2(rect.left(), rect.bottom()), pos2(rect.right(), rect.bottom())],
-        Stroke::new(1.0, palette.line),
-    );
-    let mark = Rect::from_center_size(pos2(rect.left() + 20.0, rect.center().y), vec2(40.0, 40.0));
+    let fill = if card.hovered() { crate::theme::mix(palette.raised, palette.hover, 0.5) } else { palette.raised };
+    painter.rect_filled(rect, 14.0, fill);
+    // A strip of the account's colour at the left edge.
+    let strip = Rect::from_min_max(rect.left_top() + vec2(0.0, 14.0), pos2(rect.left() + 3.0, rect.bottom() - 14.0));
+    painter.rect_filled(strip, 2.0, color);
+    let mark = Rect::from_center_size(pos2(rect.left() + 36.0, rect.center().y), vec2(42.0, 42.0));
     paint::tile(painter, mark, 13.0, color, &format::first_letter(&tab.profile.label), on_color(color));
+    let corner = mark.left_bottom() + vec2(3.0, -3.0);
+    painter.circle_filled(corner, 8.5, fill);
+    super::brand::draw(painter, corner, 13.0, tab.profile.channel);
 
     /// What a button of the line does.
     #[derive(Clone, Copy)]
@@ -2063,24 +2279,20 @@ fn account_line(ui: &mut Ui, index: usize, tab: &AccountTab, palette: &Palette) 
     }
     let running =
         !matches!(tab.link, LinkState::Stopped | LinkState::LoggedOut | LinkState::NotLinked | LinkState::Blocked(_));
-    let toggle = if running { "Pausar" } else { "Conectar" };
+    let (toggle_icon, toggle) =
+        if running { (Icon::Pause, "Pausar (deixa de receber)") } else { (Icon::Play, "Conectar") };
     let mut chosen = None;
-    let mut right = rect.right();
-    for (label, color, act) in [
-        ("Remover", palette.alert, Act::Remove),
-        (toggle, palette.text, Act::Toggle),
-        ("Editar", palette.text, Act::Edit),
-        ("Configurações", palette.text, Act::Settings),
-    ] {
-        let galley = ui.painter().layout_no_wrap(label.to_owned(), fonts::medium(12.5), color);
-        let width = galley.size().x + 22.0;
-        let button = Rect::from_center_size(pos2(right - width / 2.0, rect.center().y), vec2(width, 30.0));
-        let response = ui.interact(button, ui.make_persistent_id(("account_action", index, label)), Sense::click());
-        if response.hovered() {
-            ui.painter().rect_filled(button, 9.0, palette.hover);
-        }
-        ui.painter().galley(button.center() - galley.size() / 2.0, galley, color);
-        if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+    let buttons = [
+        (Icon::Trash, palette.alert, "Remover conta…", Act::Remove),
+        (toggle_icon, palette.text, toggle, Act::Toggle),
+        (Icon::Pencil, palette.text, "Editar nome, cor e som", Act::Edit),
+        (Icon::Gear, palette.text, "Configurações", Act::Settings),
+    ];
+    let mut right = rect.right() - 10.0;
+    for (icon, ink, what, act) in buttons {
+        let button = Rect::from_center_size(pos2(right - 17.0, rect.center().y), vec2(34.0, 34.0));
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(button).id_salt(("account_action", index, what)));
+        if icon_button(&mut child, palette, icon, ink, what).clicked() {
             match act {
                 Act::Remove => chosen = Some(Outcome::Open(Open::Remove(index))),
                 Act::Edit => chosen = Some(Outcome::Open(Open::Edit(index))),
@@ -2091,33 +2303,51 @@ fn account_line(ui: &mut Ui, index: usize, tab: &AccountTab, palette: &Palette) 
         }
         right = button.left() - 2.0;
     }
-    // The name and the state take whatever room the buttons leave.
-    let text_left = mark.right() + 12.0;
-    let room = (right - 12.0 - text_left).max(60.0);
+    // The name, and under it the state in a small pill and the number.
+    let text_left = mark.right() + 14.0;
+    let room = (right - 10.0 - text_left).max(60.0);
     let painter = ui.painter();
     paint::ellipsized(
         painter,
-        pos2(text_left, rect.center().y - 10.0),
+        pos2(text_left, rect.center().y - 11.0),
         &tab.profile.label,
         fonts::semibold(15.0),
         palette.text,
         room,
     );
-    let status_y = rect.center().y + 10.0;
-    painter.circle_filled(pos2(text_left + 3.5, status_y), 3.5, rail::state_color(&tab.link, palette));
-    let mut status = format::status_label(tab.profile.channel, &tab.link).to_owned();
-    if let Some(phone) = tab.profile.phone.as_deref() {
-        status.push_str("   ");
-        status.push_str(&format::pretty_digits(phone));
-    }
+    let state = rail::state_color(&tab.link, palette);
+    let words = painter.layout_no_wrap(
+        format::status_label(tab.profile.channel, &tab.link).to_owned(),
+        fonts::medium(11.5),
+        palette.text,
+    );
+    let pill_width = (words.size().x + 26.0).min(room);
+    let pill = Rect::from_min_size(pos2(text_left, rect.center().y + 3.0), vec2(pill_width, 20.0));
+    painter.rect_filled(pill, 10.0, state.gamma_multiply(0.16));
+    painter.circle_filled(pos2(pill.left() + 9.0, pill.center().y), 3.5, state);
+    let words_room = pill.width() - 20.0;
+    let status = format::status_label(tab.profile.channel, &tab.link);
     paint::ellipsized(
         painter,
-        pos2(text_left + 12.0, status_y),
-        &status,
-        fonts::regular(12.5),
-        palette.weak,
-        room - 12.0,
+        pos2(pill.left() + 17.0, pill.center().y),
+        status,
+        fonts::medium(11.5),
+        palette.text,
+        words_room,
     );
+    if let Some(phone) = tab.profile.phone.as_deref() {
+        let left = pill.right() + 8.0;
+        if right - 10.0 - left > 40.0 {
+            paint::ellipsized(
+                painter,
+                pos2(left, pill.center().y),
+                &format::pretty_digits(phone),
+                fonts::regular(12.0),
+                palette.weak,
+                right - 10.0 - left,
+            );
+        }
+    }
     chosen
 }
 

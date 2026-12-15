@@ -44,6 +44,9 @@ Name: "en"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+; Links of wa.me and t.me open here (link.rs). Left to choose: it takes them from WhatsApp and
+; Telegram Desktop, when those are installed.
+Name: "links"; Description: "Abrir links do WhatsApp e do Telegram (wa.me, t.me) no ZapSpace"
 
 [Files]
 ; The window and its camera helper: the command-line tool (zapspace.exe) is for development.
@@ -56,6 +59,14 @@ Source: "ZapSpace.ico"; DestDir: "{app}"; Flags: ignoreversion
 ; The name of this shortcut is what desk.rs looks for to know it may use the identity.
 Name: "{userprograms}\ZapSpace"; Filename: "{app}\ZapSpace.exe"; IconFilename: "{app}\ZapSpace.ico"; AppUserModelID: "ASOFT.ZapSpace"
 Name: "{userdesktop}\ZapSpace"; Filename: "{app}\ZapSpace.exe"; IconFilename: "{app}\ZapSpace.ico"; AppUserModelID: "ASOFT.ZapSpace"; Tasks: desktopicon
+
+[Registry]
+Root: HKCU; Subkey: "Software\Classes\whatsapp"; ValueType: string; ValueName: ""; ValueData: "URL:WhatsApp"; Flags: uninsdeletekey; Tasks: links
+Root: HKCU; Subkey: "Software\Classes\whatsapp"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""; Tasks: links
+Root: HKCU; Subkey: "Software\Classes\whatsapp\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\ZapSpace.exe"" ""%1"""; Tasks: links
+Root: HKCU; Subkey: "Software\Classes\tg"; ValueType: string; ValueName: ""; ValueData: "URL:Telegram"; Flags: uninsdeletekey; Tasks: links
+Root: HKCU; Subkey: "Software\Classes\tg"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""; Tasks: links
+Root: HKCU; Subkey: "Software\Classes\tg\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\ZapSpace.exe"" ""%1"""; Tasks: links
 
 [Run]
 Filename: "{app}\ZapSpace.exe"; Description: "{cm:LaunchProgram,ZapSpace}"; Flags: nowait postinstall skipifsilent

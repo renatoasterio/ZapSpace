@@ -238,8 +238,8 @@ fn account(ui: &mut Ui, model: &Model, index: usize, palette: &Palette) -> (Resp
         if model.mixed_channels() {
             // Which service the account is of, at the corner the state leaves free.
             let mark = tile.left_bottom() + vec2(2.0, -2.0);
-            ui.painter().circle_filled(mark, 8.5, palette.rail);
-            icons::draw(ui.painter(), mark, 11.0, icons::of_channel(tab.profile.channel), palette.text);
+            ui.painter().circle_filled(mark, 9.0, palette.rail);
+            super::brand::draw(ui.painter(), mark, 14.0, tab.profile.channel);
         }
     }
     let response = response.on_hover_text(hover_text(tab));

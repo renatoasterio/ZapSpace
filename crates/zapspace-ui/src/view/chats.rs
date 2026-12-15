@@ -1054,8 +1054,11 @@ fn paint_row(
     let program = !channel && chat.flags.has(zapspace_model::ChatFlags::BOT);
     // A closed topic: only who runs the group writes in it.
     let closed = chat.jid.is_topic() && chat.flags.has(zapspace_model::ChatFlags::READ_ONLY);
+    if foreign {
+        super::brand::draw(painter, pos2(right - 7.0, second_line), 14.0, tab.profile.channel);
+        right -= 21.0;
+    }
     for (shown, icon) in [
-        (foreign, icons::of_channel(tab.profile.channel)),
         (chat.pinned, Icon::Pin),
         (muted, Icon::Muted),
         (channel, Icon::Megaphone),

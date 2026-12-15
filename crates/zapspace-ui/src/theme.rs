@@ -36,7 +36,7 @@ pub fn on_color(background: Color32) -> Color32 {
     };
     let luminance =
         0.2126 * channel(background.r()) + 0.7152 * channel(background.g()) + 0.0722 * channel(background.b());
-    if luminance > 0.40 { Color32::from_rgb(0x0b, 0x14, 0x1a) } else { Color32::WHITE }
+    if luminance > 0.30 { Color32::from_rgb(0x0b, 0x14, 0x1a) } else { Color32::WHITE }
 }
 
 /// Avatar backgrounds for contacts, picked by [`crate::format::tint_index`]. White letters read on all of them.
@@ -136,6 +136,29 @@ pub fn keep_narrow_list(narrow: bool) {
         && (narrow || error.kind() != std::io::ErrorKind::NotFound)
     {
         tracing::warn!(%error, "the width of the list of chats could not be kept");
+    }
+}
+
+/// The file beside the look's that says calls arrive without ringing.
+fn silent_calls_file() -> Option<PathBuf> {
+    KEPT.get()?.as_ref().map(|file| file.with_file_name("ligacoes-sem-toque"))
+}
+
+/// Whether calls were left to arrive without ringing in the last run.
+pub fn silent_calls() -> bool {
+    silent_calls_file().is_some_and(|file| file.is_file())
+}
+
+/// Keeps for the next runs whether calls arrive without ringing.
+pub fn keep_silent_calls(silent: bool) {
+    let Some(file) = silent_calls_file() else {
+        return;
+    };
+    let kept = if silent { std::fs::write(&file, "1") } else { std::fs::remove_file(&file) };
+    if let Err(error) = kept
+        && (silent || error.kind() != std::io::ErrorKind::NotFound)
+    {
+        tracing::warn!(%error, "whether calls ring could not be kept");
     }
 }
 
@@ -368,6 +391,30 @@ pub fn install(ctx: &Context) {
     }
 }
 
+/// The WCAG contrast ratio of two colours: 1 (none) to 21 (black on white).
+pub fn contrast(a: Color32, b: Color32) -> f32 {
+    let luminance = |color: Color32| {
+        let channel = |value: u8| {
+            let value = f32::from(value) / 255.0;
+            if value <= 0.039_28 { value / 12.92 } else { ((value + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * channel(color.r()) + 0.7152 * channel(color.g()) + 0.0722 * channel(color.b())
+    };
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// Whether everything an account's colour is painted under still reads, in every look of the
+/// window: the messages on its bubbles, its name on its chip and the letter on its tile. The
+/// colours a user picks are held to it.
+pub fn legible(account: Color32) -> bool {
+    [Palette::plain(true), Palette::plain(false), Palette::neon()].iter().all(|palette| {
+        contrast(palette.text, palette.outgoing(account)) >= 7.0
+            && contrast(palette.chip_text(account), palette.chip_fill(account)) >= 4.5
+            && contrast(on_color(account), account) >= 3.0
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -405,19 +452,6 @@ mod tests {
                 assert_ne!(palette.outgoing(account_color(color)), palette.incoming);
             }
         }
-    }
-
-    /// The WCAG contrast ratio of two colours: 1 (none) to 21 (black on white).
-    fn contrast(a: Color32, b: Color32) -> f32 {
-        let luminance = |color: Color32| {
-            let channel = |value: u8| {
-                let value = f32::from(value) / 255.0;
-                if value <= 0.039_28 { value / 12.92 } else { ((value + 0.055) / 1.055).powf(2.4) }
-            };
-            0.2126 * channel(color.r()) + 0.7152 * channel(color.g()) + 0.0722 * channel(color.b())
-        };
-        let (a, b) = (luminance(a), luminance(b));
-        (a.max(b) + 0.05) / (a.min(b) + 0.05)
     }
 
     #[test]

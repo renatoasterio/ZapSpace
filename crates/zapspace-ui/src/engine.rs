@@ -702,6 +702,30 @@ fn pretend_attachment(place: usize, message: &mut Message) {
     }
 }
 
+/// Contact cards near the newest end of a conversation: one somebody shared of a person
+/// who has a picture, and one the account owner shared of a number nobody here knows.
+fn pretend_cards(talk: &mut [Message], account: &DemoAccount) {
+    let count = talk.len();
+    if count < 3 {
+        return;
+    }
+    let (name, number, _) = account.people[1];
+    let from = talk[count - 1].clone();
+    let theirs = &mut talk[count - 2];
+    theirs.from_me = false;
+    theirs.sender = from.sender;
+    theirs.sender_name = from.sender_name;
+    theirs.status = DeliveryStatus::Delivered;
+    theirs.kind = MessageKind::Contact;
+    theirs.text = Some(zapspace_model::card_text(name, number));
+    let mine = &mut talk[count - 3];
+    mine.from_me = true;
+    mine.sender_name = None;
+    mine.status = DeliveryStatus::Read;
+    mine.kind = MessageKind::Contact;
+    mine.text = Some(zapspace_model::card_text("Despachante Silva", "5521969391515"));
+}
+
 /// A pretend group conversation: members talk, the account owner answers now and then.
 fn group_history(group: &Jid, members: &[(Jid, String)], count: usize, days: u64) -> Vec<Message> {
     let span = Duration::from_secs(days * 86_400);
@@ -775,8 +799,12 @@ async fn open_demo(
             .iter()
             .map(|&index| (person_jid(account.people[index].1), account.people[index].0.to_owned()))
             .collect();
-        for (name, number, days) in account.people {
-            server.queue_history(fake_history(&person_jid(number), name, history, *days));
+        for (index, (name, number, days)) in account.people.iter().enumerate() {
+            let mut talk = fake_history(&person_jid(number), name, history, *days);
+            if index == 0 {
+                pretend_cards(&mut talk, account);
+            }
+            server.queue_history(talk);
         }
         server.queue_history(group_history(&group, &members, history, 3));
         let in_group = members
@@ -1266,12 +1294,20 @@ async fn pretend_telegram(
         meta(&trails, "Trilhas do Brasil", ChatFlags::READ_ONLY.with(ChatFlags::NOT_JOINED)),
         meta(&orders, "Pedidos da Padaria", ChatFlags::BOT),
     ]);
-    // Folders made on the phone: one by hand, one that takes every channel.
+    // Folders made on the phone: one by hand, one that takes every channel, and Telegram's
+    // own "Não Lido", which the window leaves out for its own "Não lidas".
     let mut work = Folder::new("2", "Trabalho");
     work.chats = vec![friend.clone(), group.clone(), orders.clone()];
     let mut reading = Folder::new("3", "Leituras");
     reading.rules = FolderRules::CHANNELS;
-    server.set_folders(vec![work, reading]);
+    let mut unread = Folder::new("4", "Não Lido");
+    unread.rules = FolderRules::CONTACTS
+        .with(FolderRules::NON_CONTACTS)
+        .with(FolderRules::GROUPS)
+        .with(FolderRules::CHANNELS)
+        .with(FolderRules::BOTS)
+        .with(FolderRules::NO_READ);
+    server.set_folders(vec![work, reading, unread]);
     server.tell_contacts(
         TG_PEOPLE
             .iter()

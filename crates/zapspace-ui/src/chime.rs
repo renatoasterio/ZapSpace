@@ -132,6 +132,37 @@ pub fn ringback() -> (u32, Vec<i16>) {
     (RATE, out)
 }
 
+/// The ring of a call that arrives, as a telephone rings: two short bursts of a quick
+/// trill between two notes, then quiet, five seconds in all, to be played over and over
+/// ([`Playing::tone`]) until the call is answered, refused, silenced or over. As loud as
+/// the sounds of messages: it is meant to be heard from across the room.
+pub fn ringtone() -> (u32, Vec<i16>) {
+    const NOTES: [f32; 2] = [1_318.5, 1_568.0];
+    /// Each note of the trill lasts this long, in seconds.
+    const STEP: f32 = 0.05;
+    /// The two bursts: when each starts and how long it lasts, in seconds.
+    const BURSTS: [(f32, f32); 2] = [(0.0, 0.8), (1.2, 0.8)];
+    let mut out = vec![0.0_f32; 5 * RATE as usize];
+    // A few milliseconds to rise and to fall, so that nothing clicks.
+    let edge = 0.01 * RATE as f32;
+    for (at, length) in BURSTS {
+        let start = (at * RATE as f32) as usize;
+        let count = (length * RATE as f32) as usize;
+        let mut phase = 0.0_f32;
+        for index in 0..count {
+            let time = index as f32 / RATE as f32;
+            let pitch = NOTES[(time / STEP) as usize % 2];
+            phase = (phase + TAU * pitch / RATE as f32) % TAU;
+            let rise = (index as f32 / edge).min(1.0);
+            let fall = ((count - index) as f32 / edge).min(1.0);
+            out[start + index] = (phase.sin() + 0.2 * (2.0 * phase).sin()) * rise * fall;
+        }
+    }
+    let loudest = out.iter().fold(0.0_f32, |most, sample| most.max(sample.abs()));
+    let scale = PEAK / loudest.max(f32::EPSILON);
+    (RATE, out.iter().map(|sample| (sample * scale * f32::from(i16::MAX)) as i16).collect())
+}
+
 /// One tone of a sound: a pitch that may glide, struck and dying away.
 struct Note {
     /// When it starts, in seconds.
@@ -264,6 +295,26 @@ mod tests {
         assert!(tone[second..].iter().all(|&sample| sample == 0), "silence until it rings again");
         // It starts and ends in silence, where one round meets the next too.
         assert!(tone[0].unsigned_abs() < 200 && tone[second - 1].unsigned_abs() < 200);
+    }
+
+    #[test]
+    fn the_ring_of_a_call_has_two_bursts_in_five_seconds_and_quiet_after() {
+        let (rate, ring) = ringtone();
+        assert_eq!(ring.len(), 5 * rate as usize);
+        let loud = |from: f32, to: f32| {
+            ring[(from * rate as f32) as usize..(to * rate as f32) as usize]
+                .iter()
+                .map(|sample| i32::from(*sample).abs())
+                .max()
+                .unwrap_or(0)
+        };
+        let most = (PEAK * f32::from(i16::MAX)) as i32;
+        assert!(loud(0.1, 0.7) > most * 9 / 10, "the first burst");
+        assert!(loud(0.85, 1.15) == 0, "a breath between the two");
+        assert!(loud(1.3, 1.9) > most * 9 / 10, "the second burst");
+        assert!(loud(2.05, 5.0) == 0, "quiet until it rings again");
+        // It starts and ends at nothing, so that it never clicks when played over and over.
+        assert!(ring[0].abs() < 50 && ring[ring.len() - 1] == 0);
     }
 
     #[test]
