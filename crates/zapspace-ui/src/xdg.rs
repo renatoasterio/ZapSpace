@@ -1,8 +1,8 @@
 //! The Linux desktop, through what every one of them has: `xdg-open` for opening a file
 //! in the program the user chose for it, the file manager's own D-Bus call to show a
 //! file in its folder, and `zenity` (GNOME) or `kdialog` (KDE) for the window that
-//! chooses files. Like PowerShell on Windows, they spare the window a toolkit of its
-//! own and any unsafe code.
+//! chooses files and the one that saves a file. Like PowerShell on Windows, they spare
+//! the window a toolkit of its own and any unsafe code.
 
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
@@ -112,12 +112,51 @@ pub fn kdialog_args(ask: &Ask<'_>, home: &Path) -> Vec<String> {
     args
 }
 
+/// The arguments for `zenity` to ask where a file is saved: it starts at `start`, the
+/// folder and the name together, and asks before a file that is there is replaced.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "Linux only; tested everywhere"))]
+pub fn zenity_save_args(title: &str, start: &Path) -> Vec<String> {
+    vec![
+        "--file-selection".to_owned(),
+        "--save".to_owned(),
+        "--confirm-overwrite".to_owned(),
+        format!("--title={title}"),
+        format!("--filename={}", start.display()),
+    ]
+}
+
+/// The same for `kdialog`, which asks about a file that is there by itself.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "Linux only; tested everywhere"))]
+pub fn kdialog_save_args(title: &str, start: &Path) -> Vec<String> {
+    vec!["--title".to_owned(), title.to_owned(), "--getsavefilename".to_owned(), start.display().to_string()]
+}
+
 /// Shows the chooser and waits for the user: `zenity` where there is one, else `kdialog`.
 /// An empty list means they changed their mind.
 #[cfg(target_os = "linux")]
 pub fn choose(ask: &Ask<'_>) -> Result<Vec<PathBuf>, String> {
-    let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from);
-    let tries: [(&str, Vec<String>); 2] = [("zenity", zenity_args(ask)), ("kdialog", kdialog_args(ask, &home))];
+    let home = home();
+    ask_one_of("escolher arquivos", [("zenity", zenity_args(ask)), ("kdialog", kdialog_args(ask, &home))])
+}
+
+/// Shows the window for saving a file, which starts from `name` in `folder` (the user's
+/// own folder, without one), and waits for the user. `None` means they changed their mind.
+#[cfg(target_os = "linux")]
+pub fn choose_save(title: &str, name: &str, folder: Option<&Path>) -> Result<Option<PathBuf>, String> {
+    let start = folder.map_or_else(home, Path::to_owned).join(name);
+    let tries = [("zenity", zenity_save_args(title, &start)), ("kdialog", kdialog_save_args(title, &start))];
+    ask_one_of("escolher onde salvar", tries).map(|mut paths| paths.pop())
+}
+
+#[cfg(target_os = "linux")]
+fn home() -> PathBuf {
+    std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from)
+}
+
+/// Runs the first of `tries` that is installed and gives back the paths it printed.
+/// `what` is what the window is for, in the words of a line that says it did not open.
+#[cfg(target_os = "linux")]
+fn ask_one_of(what: &str, tries: [(&str, Vec<String>); 2]) -> Result<Vec<PathBuf>, String> {
     for (program, args) in tries {
         let output = Command::new(program).args(&args).stdin(Stdio::null()).stderr(Stdio::null()).output();
         match output {
@@ -125,12 +164,12 @@ pub fn choose(ask: &Ask<'_>) -> Result<Vec<PathBuf>, String> {
             Ok(output) if output.status.success() || output.status.code() == Some(1) => {
                 return Ok(paths(&String::from_utf8_lossy(&output.stdout)));
             }
-            Ok(_) => return Err("O sistema não abriu a janela para escolher arquivos.".to_owned()),
+            Ok(_) => return Err(format!("O sistema não abriu a janela para {what}.")),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return Err("Não consegui abrir a janela para escolher arquivos.".to_owned()),
+            Err(_) => return Err(format!("Não consegui abrir a janela para {what}.")),
         }
     }
-    Err("Para escolher arquivos, instale o zenity (sudo apt install zenity).".to_owned())
+    Err(format!("Para {what}, instale o zenity (sudo apt install zenity)."))
 }
 
 /// The paths in what the chooser printed. Anything that is not an absolute path is left out.
@@ -174,6 +213,25 @@ mod tests {
             ["--title", "Escolha o que enviar", "--getopenfilename", "--multiple", "--separate-output", "/home/ana"]
         );
         assert_eq!(kdialog_args(&one, home), ["--title", "Som", "--getopenfilename", "/home/ana", "*.mp3 *.ogg|Áudio"]);
+    }
+
+    #[test]
+    fn the_windows_for_saving_start_from_the_folder_and_the_name() {
+        let start = Path::new("/home/ana/Downloads/Foto do ZapSpace.jpg");
+        assert_eq!(
+            zenity_save_args("Salvar como", start),
+            [
+                "--file-selection",
+                "--save",
+                "--confirm-overwrite",
+                "--title=Salvar como",
+                "--filename=/home/ana/Downloads/Foto do ZapSpace.jpg"
+            ]
+        );
+        assert_eq!(
+            kdialog_save_args("Salvar como", start),
+            ["--title", "Salvar como", "--getsavefilename", "/home/ana/Downloads/Foto do ZapSpace.jpg"]
+        );
     }
 
     #[test]

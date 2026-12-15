@@ -2883,9 +2883,11 @@ fn draw_rows(
                     acts.push(RowAct::Open(Box::new(message.clone()), MediaPart::Main, Want::Keep));
                     ui.close();
                 }
-                if menu::item(ui, palette, Icon::ChevronDown, "Salvar em Downloads") {
-                    acts.push(RowAct::Open(Box::new(message.clone()), MediaPart::Main, Want::Save));
-                    ui.close();
+                for (icon, save) in [(Icon::Download, Want::Save), (Icon::Folder, Want::SaveAs)] {
+                    if menu::item(ui, palette, icon, save.verb()) {
+                        acts.push(RowAct::Open(Box::new(message.clone()), MediaPart::Main, save));
+                        ui.close();
+                    }
                 }
             }
             if message.from_me && message.status == DeliveryStatus::Pending {

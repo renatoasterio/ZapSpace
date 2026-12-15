@@ -4,7 +4,7 @@
 //! file to its private viewing folder (see `AccountHandle::fetch_media`) and this module decides
 //! what happens with it: a photo goes to the viewer inside the window, a sound is played, a
 //! video or a document is shown by the system's Quick Look, and anything can be copied to the
-//! Downloads folder.
+//! Downloads folder, or to wherever the user says in the system's own window for saving.
 //!
 //! On the Mac, Quick Look is done by the system's own tool (`qlmanage`), as a child process.
 //! Windows and Linux have none: see [`show`]. A sound is played by [`crate::speaker`], which
@@ -45,6 +45,8 @@ pub enum Want {
     Look,
     /// Copy it to the Downloads folder.
     Save,
+    /// Copy it to where the user says, under the name they give it.
+    SaveAs,
     /// Keep a sticker somebody sent in the library, to send it too.
     Keep,
 }
@@ -57,6 +59,7 @@ impl Want {
             Self::Play => "Tocar",
             Self::Look => "Abrir com a Visualização Rápida",
             Self::Save => "Salvar em Downloads",
+            Self::SaveAs => "Salvar como…",
             Self::Keep => "Guardar nas minhas figurinhas",
         }
     }
@@ -192,6 +195,11 @@ pub enum Next {
         from: PathBuf,
         name: String,
     },
+    /// Ask the user where `from` goes, with `name` as the name to start from.
+    SaveAs {
+        from: PathBuf,
+        name: String,
+    },
     /// Put the sticker at `path` in the library.
     Keep {
         path: PathBuf,
@@ -315,6 +323,7 @@ impl Opened {
                 Next::Nothing
             }
             Want::Save => Next::Save { from: path, name: waiting.name },
+            Want::SaveAs => Next::SaveAs { from: path, name: waiting.name },
             Want::Keep => Next::Keep { path },
         }
     }
@@ -549,27 +558,51 @@ fn save_name(message: &Message) -> String {
     format!("{what} do ZapSpace")
 }
 
-/// A name with nothing in it that could make it a path.
+/// A name with nothing in it that could make it a path. Windows refuses a few signs more
+/// in a name than the others do.
 fn clean_name(name: &str) -> String {
-    let cleaned: String =
-        name.chars().map(|c| if c == '/' || c == ':' || c == '\\' || c.is_control() { '-' } else { c }).collect();
+    let unfit = |c: char| {
+        matches!(c, '/' | ':' | '\\')
+            || c.is_control()
+            || (cfg!(windows) && matches!(c, '<' | '>' | '"' | '|' | '?' | '*'))
+    };
+    let cleaned: String = name.chars().map(|c| if unfit(c) { '-' } else { c }).collect();
     cleaned.trim().trim_start_matches('.').chars().take(120).collect::<String>().trim().to_owned()
+}
+
+/// A name and the ending that says what kind of file it is, when it has one: what comes
+/// after the last dot, if it is short and made of letters and digits alone.
+fn split_ending(name: &str) -> Option<(&str, &str)> {
+    name.rsplit_once('.').filter(|(stem, ending)| {
+        !stem.is_empty() && !ending.is_empty() && ending.len() <= 8 && ending.chars().all(char::is_alphanumeric)
+    })
+}
+
+/// The name the copy of `from` goes by: `name`, made fit to be one, with the ending of
+/// `from` when it has none of its own. Returns it in two, the ending last.
+fn fitted_name(from: &Path, name: &str) -> (String, String) {
+    let name = clean_name(name);
+    let name = if name.is_empty() { "Arquivo do ZapSpace".to_owned() } else { name };
+    match split_ending(&name) {
+        Some((stem, ending)) => (stem.to_owned(), ending.to_owned()),
+        None => {
+            let ending = from.extension().and_then(|ending| ending.to_str()).unwrap_or("bin").to_owned();
+            (name.trim_end_matches('.').to_owned(), ending)
+        }
+    }
+}
+
+/// The name the system's window for saving starts from: the one the copy of `from` would
+/// get in the Downloads folder, with its ending.
+pub fn suggested_name(from: &Path, name: &str) -> String {
+    let (stem, ending) = fitted_name(from, name);
+    format!("{stem}.{ending}")
 }
 
 /// Copies `from` into `folder` as `name` (given the extension of `from` if it has none), never
 /// over a file that is there: a number is added instead. Returns the name it got.
 pub fn save_copy(from: &Path, folder: &Path, name: &str) -> std::io::Result<String> {
-    let name = clean_name(name);
-    let name = if name.is_empty() { "Arquivo do ZapSpace".to_owned() } else { name };
-    let (stem, mut extension) = match name.rsplit_once('.') {
-        Some((stem, extension)) if !stem.is_empty() && extension.len() <= 8 && !extension.contains(' ') => {
-            (stem.to_owned(), extension.to_owned())
-        }
-        _ => (name.clone(), String::new()),
-    };
-    if extension.is_empty() {
-        extension = from.extension().and_then(|extension| extension.to_str()).unwrap_or("bin").to_owned();
-    }
+    let (stem, extension) = fitted_name(from, name);
     std::fs::create_dir_all(folder)?;
     for attempt in 1..=999 {
         let candidate =
@@ -594,9 +627,70 @@ pub fn save_copy(from: &Path, folder: &Path, name: &str) -> std::io::Result<Stri
     Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "too many files with this name"))
 }
 
+/// A file the user wants saved where they say.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SaveAsk {
+    /// The file, as it was brought from the server.
+    pub from: PathBuf,
+    /// The name the system's window starts from, with its ending.
+    pub name: String,
+    /// The folder it opens in, when one is known.
+    pub folder: Option<PathBuf>,
+}
+
+/// Copies `from` to `to`, the place the user chose in the system's window for saving. A
+/// file that is there is replaced: the window asked about it before it let the name
+/// through. A name left without an ending gets the one of `from`, and that one is new to
+/// the window, so it never replaces anything (a number is added instead). Returns where
+/// the copy is.
+pub fn save_as(from: &Path, to: &Path) -> std::io::Result<PathBuf> {
+    let nowhere = || std::io::Error::new(std::io::ErrorKind::InvalidInput, "not the path of a file");
+    let folder = to.parent().filter(|folder| !folder.as_os_str().is_empty()).ok_or_else(nowhere)?;
+    let name = to.file_name().ok_or_else(nowhere)?;
+    if let Some(name) = name.to_str()
+        && split_ending(name).is_none()
+    {
+        return save_copy(from, folder, name).map(|name| folder.join(name));
+    }
+    // Written beside it first: a copy that fails half way leaves what was there as it was.
+    let mut partial = std::ffi::OsString::from(".");
+    partial.push(name);
+    partial.push(".zapspace-salvando");
+    let partial = folder.join(partial);
+    let written = std::fs::File::open(from)
+        .and_then(|mut source| std::io::copy(&mut source, &mut std::fs::File::create(&partial)?))
+        .and_then(|_| std::fs::rename(&partial, to));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&partial);
+    }
+    written.map(|()| to.to_owned())
+}
+
+/// Asks the user where the file of `ask` goes, through `choose` (the system's window: it
+/// is given the name and the folder to start from, and waits for the user), and copies
+/// it there. `Ok(None)` means they changed their mind, and nothing was written. `Err`
+/// is what to tell them.
+pub fn save_where_asked(
+    ask: &SaveAsk,
+    choose: impl FnOnce(&str, Option<&Path>) -> Result<Option<PathBuf>, String>,
+) -> Result<Option<PathBuf>, String> {
+    let Some(to) = choose(&ask.name, ask.folder.as_deref().filter(|folder| folder.is_dir()))? else {
+        return Ok(None);
+    };
+    save_as(&ask.from, &to).map(Some).map_err(|_| {
+        let folder = to.parent().and_then(Path::file_name).map(|folder| folder.to_string_lossy().into_owned());
+        match folder {
+            Some(folder) => format!("Não foi possível salvar: não consegui gravar na pasta \"{folder}\"."),
+            None => "Não foi possível salvar: não consegui gravar nesse lugar.".to_owned(),
+        }
+    })
+}
+
 /// The user's Downloads folder.
 pub fn downloads() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Downloads"))
+    // Windows names the user's folder in a variable of its own.
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE").filter(|_| cfg!(windows)))?;
+    Some(PathBuf::from(home).join("Downloads"))
 }
 
 #[cfg(test)]
@@ -757,6 +851,124 @@ mod tests {
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2, "nothing was written outside the folder");
         assert!(save_copy(&dir.path().join("gone.jpg"), &to, "x").is_err());
         assert!(!to.join("x.jpg").exists(), "a copy that failed leaves no empty file");
+    }
+
+    #[test]
+    fn saving_somewhere_else_waits_for_the_file_and_then_asks_where() {
+        let mut opened = quiet();
+        let video = message(MessageKind::Video, MediaInfo { duration_ms: 9000, ..MediaInfo::default() });
+        assert_eq!(Want::SaveAs.verb(), "Salvar como…");
+        assert!(opened.ask(key(MediaPart::Main), Want::SaveAs, &video), "it is brought first, like any other");
+        assert_eq!(opened.busy(&key(MediaPart::Main)), Busy::Loading);
+        let path = PathBuf::from("/tmp/viewing/abc-a.mp4");
+        assert_eq!(
+            opened.arrived(key(MediaPart::Main), Ok(path.clone())),
+            Next::SaveAs { from: path, name: "Vídeo do ZapSpace".into() }
+        );
+        assert!(opened.viewer.is_none(), "nothing is shown: it was only to be saved");
+        // One that cannot be had says why, and no window is asked for.
+        assert!(opened.ask(key(MediaPart::Main), Want::SaveAs, &video));
+        assert!(matches!(opened.arrived(key(MediaPart::Main), Err(FetchError::Offline)), Next::Notice(_)));
+    }
+
+    #[test]
+    fn the_window_for_saving_starts_from_a_name_with_the_ending_of_the_file() {
+        let photo = Path::new("/tmp/viewing/0123abcd-a.jpg");
+        assert_eq!(suggested_name(photo, "Foto do ZapSpace"), "Foto do ZapSpace.jpg");
+        assert_eq!(
+            suggested_name(Path::new("/tmp/viewing/9f-a.ogg"), "Nota de voz do ZapSpace"),
+            "Nota de voz do ZapSpace.ogg"
+        );
+        assert_eq!(suggested_name(Path::new("/tmp/viewing/9f-a.mp4"), "Vídeo do ZapSpace"), "Vídeo do ZapSpace.mp4");
+        // A document keeps the name and the ending it came with, whatever the file is called here.
+        assert_eq!(suggested_name(Path::new("/tmp/viewing/9f-a.bin"), "relatório.final.pdf"), "relatório.final.pdf");
+        // What looks like an ending and is not one does not count.
+        assert_eq!(suggested_name(photo, "Praia. Dia 2"), "Praia. Dia 2.jpg");
+        assert_eq!(suggested_name(photo, "Praia."), "Praia.jpg");
+        assert_eq!(suggested_name(photo, "  "), "Arquivo do ZapSpace.jpg");
+        assert_eq!(suggested_name(photo, "../../escapou"), "-..-escapou.jpg", "never a path");
+        assert_eq!(suggested_name(Path::new("/tmp/viewing/sem-final"), "Arquivo"), "Arquivo.bin");
+        // Windows refuses a few signs more in a name.
+        let asked = suggested_name(photo, "O que é isto?");
+        assert_eq!(asked, if cfg!(windows) { "O que é isto-.jpg" } else { "O que é isto?.jpg" });
+    }
+
+    #[test]
+    fn saving_where_the_user_said_replaces_only_what_the_window_asked_about() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("0123abcd-a.jpg");
+        std::fs::write(&from, b"picture").unwrap();
+        let folder = dir.path().join("Fotos");
+        std::fs::create_dir(&folder).unwrap();
+
+        // The name as it was chosen, ending and all.
+        let chosen = folder.join("Praia.jpg");
+        assert_eq!(save_as(&from, &chosen).unwrap(), chosen);
+        assert_eq!(std::fs::read(&chosen).unwrap(), b"picture");
+        // The user may give it another ending: it is their file.
+        assert_eq!(save_as(&from, &folder.join("Praia.jpeg")).unwrap(), folder.join("Praia.jpeg"));
+        // A file that is there was asked about by the window: it is replaced.
+        std::fs::write(&chosen, b"an older picture").unwrap();
+        assert_eq!(save_as(&from, &chosen).unwrap(), chosen);
+        assert_eq!(std::fs::read(&chosen).unwrap(), b"picture");
+
+        // A name left without an ending gets the one of the file...
+        assert_eq!(save_as(&from, &folder.join("Serra")).unwrap(), folder.join("Serra.jpg"));
+        // ...and that name the window never asked about: nothing is replaced.
+        std::fs::write(folder.join("Mar.jpg"), b"somebody else's").unwrap();
+        assert_eq!(save_as(&from, &folder.join("Mar")).unwrap(), folder.join("Mar (2).jpg"));
+        assert_eq!(std::fs::read(folder.join("Mar.jpg")).unwrap(), b"somebody else's");
+
+        // A copy that fails leaves what was there as it was, and nothing half written.
+        std::fs::write(&chosen, b"kept").unwrap();
+        assert!(save_as(&dir.path().join("gone.jpg"), &chosen).is_err());
+        assert_eq!(std::fs::read(&chosen).unwrap(), b"kept");
+        assert!(save_as(&from, &dir.path().join("no such folder").join("x.jpg")).is_err());
+        let mut left: Vec<String> = std::fs::read_dir(&folder)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["Mar (2).jpg", "Mar.jpg", "Praia.jpeg", "Praia.jpg", "Serra.jpg"]);
+        assert!(save_as(&from, Path::new("Praia.jpg")).is_err(), "a bare name is no place");
+    }
+
+    #[test]
+    fn the_window_for_saving_is_asked_and_giving_up_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("0123abcd-a.jpg");
+        std::fs::write(&from, b"picture").unwrap();
+        let folder = dir.path().join("Fotos");
+        std::fs::create_dir(&folder).unwrap();
+        let ask = SaveAsk { from: from.clone(), name: "Foto do ZapSpace.jpg".into(), folder: Some(folder.clone()) };
+
+        // The window starts from the name and the folder; the user gives up.
+        let gave_up = save_where_asked(&ask, |name, start| {
+            assert_eq!((name, start), ("Foto do ZapSpace.jpg", Some(folder.as_path())));
+            Ok(None)
+        });
+        assert_eq!(gave_up, Ok(None));
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0, "nothing was written");
+
+        // The user chooses a place: the copy is there.
+        let chosen = folder.join("Praia.jpg");
+        assert_eq!(save_where_asked(&ask, |_, _| Ok(Some(chosen.clone()))), Ok(Some(chosen.clone())));
+        assert_eq!(std::fs::read(&chosen).unwrap(), b"picture");
+
+        // A folder that is gone is not where the window starts.
+        let lost = SaveAsk { folder: Some(dir.path().join("apagada")), ..ask.clone() };
+        let started = save_where_asked(&lost, |_, start| {
+            assert_eq!(start, None);
+            Ok(None)
+        });
+        assert_eq!(started, Ok(None));
+
+        // A window that did not open says so in its own words, and a copy that failed names the folder.
+        let closed = save_where_asked(&ask, |_, _| Err("O sistema não abriu a janela.".to_owned()));
+        assert_eq!(closed, Err("O sistema não abriu a janela.".to_owned()));
+        let nowhere = dir.path().join("Sem pasta").join("x.jpg");
+        let failed = save_where_asked(&ask, |_, _| Ok(Some(nowhere.clone()))).unwrap_err();
+        assert_eq!(failed, "Não foi possível salvar: não consegui gravar na pasta \"Sem pasta\".");
     }
 
     #[test]
