@@ -458,6 +458,9 @@ pub fn refusal_text(reason: zapspace_wa::SendRefusal) -> &'static str {
     match reason {
         SendRefusal::TooLarge => "A mensagem não foi enviada: o arquivo é maior do que este serviço aceita.",
         SendRefusal::NotAllowed => "A mensagem não foi enviada: este serviço não aceita esse tipo de mensagem.",
+        SendRefusal::Failed => {
+            "A mensagem não foi enviada. Confira a conexão e use o botão direito nela para tentar de novo."
+        }
     }
 }
 

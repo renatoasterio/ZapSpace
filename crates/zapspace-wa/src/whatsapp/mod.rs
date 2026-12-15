@@ -63,7 +63,7 @@ use zapspace_model::{
 
 use crate::{
     AccountContext, Backend, CallAudio, CallNotice, CallState, CallVideo, Command, Committed, Event, Profile, Reply,
-    Session, StatusAudience,
+    SendRefusal, Session, StatusAudience,
 };
 
 /// Setting a call up (keys, the offer or the answer, the relay) may take this long.
@@ -1468,6 +1468,15 @@ async fn queue(queue: &mpsc::Sender<Outgoing>, bridge: &Bridge, job: Outgoing) {
     }
 }
 
+/// What the app is told of a message that did not go out: that it failed, for the person
+/// to know and ask again; or only that it is no longer waiting, when it was the person who
+/// gave up on it.
+fn not_sent(bridge: &Bridge, chat: Jid, id: MessageId) -> Event {
+    let given_up = bridge.is_cancelled(&id);
+    bridge.forget_cancel(&id);
+    if given_up { Event::Rejected { chat, id } } else { Event::Refused { chat, id, reason: SendRefusal::Failed } }
+}
+
 /// Sends texts and attachments one after the other, in the order the app gave
 /// them.
 async fn send_loop(client: Arc<Client>, bridge: Arc<Bridge>, mut jobs: mpsc::Receiver<Outgoing>) {
@@ -1483,7 +1492,7 @@ async fn send_loop(client: Arc<Client>, bridge: Arc<Bridge>, mut jobs: mpsc::Rec
                 if deliver(&client, &bridge, &chat, &id, message).await {
                     Event::Accepted { chat, id, timestamp: Timestamp::now(), raw: None, server_id: None }
                 } else {
-                    Event::Rejected { chat, id }
+                    not_sent(&bridge, chat, id)
                 }
             }
             Outgoing::Contact { chat, id, name, phone } => {
@@ -1492,7 +1501,7 @@ async fn send_loop(client: Arc<Client>, bridge: Arc<Bridge>, mut jobs: mpsc::Rec
                 if deliver(&client, &bridge, &chat, &id, message).await {
                     Event::Accepted { chat, id, timestamp: Timestamp::now(), raw: Some(sent), server_id: None }
                 } else {
-                    Event::Rejected { chat, id }
+                    not_sent(&bridge, chat, id)
                 }
             }
             Outgoing::Forward { chat, id, text, raw } => match forwarded_message(text.as_deref(), raw.as_deref()) {
@@ -1501,7 +1510,7 @@ async fn send_loop(client: Arc<Client>, bridge: Arc<Bridge>, mut jobs: mpsc::Rec
                     if deliver(&client, &bridge, &chat, &id, message).await {
                         Event::Accepted { chat, id, timestamp: Timestamp::now(), raw: Some(sent), server_id: None }
                     } else {
-                        Event::Rejected { chat, id }
+                        not_sent(&bridge, chat, id)
                     }
                 }
                 None => {
@@ -1516,15 +1525,15 @@ async fn send_loop(client: Arc<Client>, bridge: Arc<Bridge>, mut jobs: mpsc::Rec
             Outgoing::Status { id, media, to } => {
                 let chat = Jid::new(Jid::STATUS);
                 let sent = timeout(MEDIA_JOB_MAX, deliver_media(&client, &bridge, &chat, &id, &media, Some(&to))).await;
-                bridge.forget_cancel(&id);
                 match sent {
                     Ok(Some(raw)) => {
+                        bridge.forget_cancel(&id);
                         Event::Accepted { chat, id, timestamp: Timestamp::now(), raw: Some(raw), server_id: None }
                     }
-                    Ok(None) => Event::Rejected { chat, id },
+                    Ok(None) => not_sent(&bridge, chat, id),
                     Err(_) => {
                         warn!("the status took too long and was given up on");
-                        Event::Rejected { chat, id }
+                        not_sent(&bridge, chat, id)
                     }
                 }
             }
@@ -1534,20 +1543,20 @@ async fn send_loop(client: Arc<Client>, bridge: Arc<Bridge>, mut jobs: mpsc::Rec
                     Some(raw) => {
                         Event::Accepted { chat, id, timestamp: Timestamp::now(), raw: Some(raw), server_id: None }
                     }
-                    None => Event::Rejected { chat, id },
+                    None => not_sent(&bridge, chat, id),
                 }
             }
             Outgoing::Media { chat, id, media } => {
                 let sent = timeout(MEDIA_JOB_MAX, deliver_media(&client, &bridge, &chat, &id, &media, None)).await;
-                bridge.forget_cancel(&id);
                 match sent {
                     Ok(Some(raw)) => {
+                        bridge.forget_cancel(&id);
                         Event::Accepted { chat, id, timestamp: Timestamp::now(), raw: Some(raw), server_id: None }
                     }
-                    Ok(None) => Event::Rejected { chat, id },
+                    Ok(None) => not_sent(&bridge, chat, id),
                     Err(_) => {
                         warn!("the attachment took too long and was given up on");
-                        Event::Rejected { chat, id }
+                        not_sent(&bridge, chat, id)
                     }
                 }
             }
@@ -1614,17 +1623,17 @@ async fn deliver(client: &Client, bridge: &Bridge, chat: &Jid, message_id: &Mess
         return false;
     };
 
+    let mut fresh = false;
     for attempt in 1..=SEND_ATTEMPTS {
         if !wait_until_online(bridge).await {
             warn!("gave up waiting for the connection to send a text");
             return false;
         }
-        let request =
-            SendRequest::new(&to, message.clone()).with_options(SendOptions::default().with_message_id(id.clone()));
+        let request = SendRequest::new(&to, message.clone()).with_options(send_options(&id, fresh));
         match timeout(SEND_ATTEMPT, client.send(request)).await {
             Ok(Ok(_)) => return true,
-            Ok(Err(error)) if attempt < SEND_ATTEMPTS && is_transient(&error) => {
-                debug!(%error, attempt, "sending failed, trying again");
+            Ok(Err(error)) if attempt < SEND_ATTEMPTS && tries_again(&error, &mut fresh) => {
+                debug!(%error, attempt, fresh, "sending failed, trying again");
                 sleep(Duration::from_secs(u64::from(attempt) * 2)).await;
             }
             Ok(Err(error)) => {
@@ -1732,6 +1741,7 @@ async fn deliver_media(
     };
 
     let mut uploaded: Option<outgoing::Uploaded> = None;
+    let mut fresh = false;
     for attempt in 1..=SEND_ATTEMPTS {
         if !wait_until_online(bridge).await {
             warn!("gave up waiting for the connection to send an attachment");
@@ -1793,6 +1803,7 @@ async fn deliver_media(
 
         let mut message = outgoing::message(uploaded.clone()?, sound.clone(), media)?;
         outgoing::point_at(&mut message, &pointed);
+        let asks_again = fresh;
         let sending = async {
             match &audience {
                 Some(people) => {
@@ -1800,15 +1811,15 @@ async fn deliver_media(
                     client.status().send_raw(message.clone(), people, options).await.map(drop)
                 }
                 None => {
-                    let options = SendOptions::default().with_message_id(id.clone());
+                    let options = send_options(&id, asks_again);
                     client.send(SendRequest::new(&to, message.clone()).with_options(options)).await.map(drop)
                 }
             }
         };
         match timeout(SEND_ATTEMPT, sending).await {
             Ok(Ok(())) => return Some(whatsapp_rust::waproto::codec::message_to_vec(&message)),
-            Ok(Err(error)) if attempt < SEND_ATTEMPTS && is_transient(&error) => {
-                debug!(%error, attempt, "sending failed, trying again");
+            Ok(Err(error)) if attempt < SEND_ATTEMPTS && tries_again(&error, &mut fresh) => {
+                debug!(%error, attempt, fresh, "sending failed, trying again");
                 sleep(Duration::from_secs(u64::from(attempt) * 2)).await;
             }
             Ok(Err(error)) => {
@@ -1879,7 +1890,7 @@ async fn deliver_status_text(
         let options = StatusSendOptions::default().with_privacy(status_privacy(client)).with_message_id(id.clone());
         match timeout(SEND_ATTEMPT, client.status().send_raw(message.clone(), &people, options)).await {
             Ok(Ok(_)) => return Some(whatsapp_rust::waproto::codec::message_to_vec(&message)),
-            Ok(Err(error)) if attempt < SEND_ATTEMPTS && is_transient(&error) => {
+            Ok(Err(error)) if attempt < SEND_ATTEMPTS && again(&error) == Again::Wait => {
                 debug!(%error, attempt, "publishing failed, trying again");
                 sleep(Duration::from_secs(u64::from(attempt) * 2)).await;
             }
@@ -1962,9 +1973,66 @@ async fn status_audience(client: &Client) -> StatusAudience {
     }
 }
 
-/// Failures that are about the connection and not about the message.
-fn is_transient(error: &SendError) -> bool {
-    matches!(error, SendError::NotLoggedIn | SendError::Client(_))
+/// What a send that failed asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Again {
+    /// The failure is about the connection and not about the message: the same send, once
+    /// the connection is there.
+    Wait,
+    /// The server refused one of the questions that come before a message goes out, or no
+    /// device of the other side could be written to. What is kept here about who receives
+    /// it may be old (a phone that was changed, a device that was unlinked): the same send,
+    /// with the devices and the group asked for again.
+    Fresh,
+    /// The message itself cannot go.
+    No,
+}
+
+fn again(error: &SendError) -> Again {
+    use whatsapp_rust::request::IqError;
+    match error {
+        SendError::NotLoggedIn | SendError::Client(_) => Again::Wait,
+        // A question to the server that the connection did not carry. The library tells of
+        // these apart from the ones above, and they are the same thing: the link fell while
+        // the message was on its way out.
+        SendError::Iq(
+            IqError::Timeout
+            | IqError::NotConnected
+            | IqError::Socket(_)
+            | IqError::EncryptSend(_)
+            | IqError::ClientState(_)
+            | IqError::Disconnected(_)
+            | IqError::InternalChannelClosed,
+        ) => Again::Wait,
+        SendError::Iq(IqError::ServerError { .. })
+        | SendError::NoRecipientDevice(_)
+        | SendError::PrimaryDeviceRejected(_) => Again::Fresh,
+        _ => Again::No,
+    }
+}
+
+/// Whether a send that failed with `error` is worth another attempt. Asking for the
+/// devices again is tried once: `fresh` says it is to be done, and that it was.
+fn tries_again(error: &SendError, fresh: &mut bool) -> bool {
+    match again(error) {
+        Again::Wait => true,
+        Again::Fresh if !*fresh => {
+            *fresh = true;
+            true
+        }
+        Again::Fresh | Again::No => false,
+    }
+}
+
+/// How a message goes out under `id`; with `fresh`, without trusting what is kept about
+/// the devices of who receives it and about the group.
+fn send_options(id: &whatsapp_rust::MessageId, fresh: bool) -> SendOptions {
+    let options = SendOptions::default().with_message_id(id.clone());
+    if !fresh {
+        return options;
+    }
+    let again = whatsapp_rust::cache::Freshness::Refresh;
+    options.with_device_freshness(again).with_group_metadata_freshness(again)
 }
 
 /// The server answered one of the questions that come before a message goes out with an
@@ -2702,7 +2770,53 @@ async fn mark_read(client: &Client, chat: &Jid, messages: &[ReadTarget]) {
 
 #[cfg(test)]
 mod tests {
-    use super::{answered, pointed_digits, upright_turns};
+    use super::{Again, again, answered, pointed_digits, send_options, tries_again, upright_turns};
+
+    #[test]
+    fn a_send_the_connection_did_not_carry_is_tried_again_and_not_given_up_on() {
+        use whatsapp_rust::request::IqError;
+        use whatsapp_rust::send::SendError;
+
+        // The link fell while the message was on its way out: every way the library says it.
+        for error in [
+            SendError::NotLoggedIn,
+            SendError::Iq(IqError::NotConnected),
+            SendError::Iq(IqError::Timeout),
+            SendError::Iq(IqError::InternalChannelClosed),
+        ] {
+            assert_eq!(again(&error), Again::Wait, "{error}");
+            let mut fresh = false;
+            assert!(tries_again(&error, &mut fresh) && tries_again(&error, &mut fresh), "{error}");
+            assert!(!fresh, "nothing about the devices is asked again for a fallen link");
+        }
+        // What is wrong with the message itself stays wrong.
+        let wrong = SendError::InvalidRequest("x".into());
+        assert_eq!(again(&wrong), Again::No);
+        assert!(!tries_again(&wrong, &mut false));
+    }
+
+    #[test]
+    fn the_devices_are_asked_for_again_once_and_only_when_told_to() {
+        use whatsapp_rust::Freshness;
+        use whatsapp_rust::send::SendError;
+        use whatsapp_rust::wacore::send::PrimaryDeviceRejected;
+
+        let refused = SendError::PrimaryDeviceRejected(PrimaryDeviceRejected::new(400));
+        assert_eq!(again(&refused), Again::Fresh);
+        let mut fresh = false;
+        assert!(tries_again(&refused, &mut fresh), "once, with the devices asked for again");
+        assert!(fresh);
+        assert!(!tries_again(&refused, &mut fresh), "refused again with fresh devices: it is given up on");
+
+        let id = whatsapp_rust::MessageId::new("3EB0ABCDEF").unwrap();
+        let plain = send_options(&id, false);
+        assert_eq!(plain.device_freshness, Freshness::CachePreferred);
+        assert_eq!(plain.group_metadata_freshness, Freshness::CachePreferred);
+        let asked = send_options(&id, true);
+        assert_eq!(asked.device_freshness, Freshness::Refresh);
+        assert_eq!(asked.group_metadata_freshness, Freshness::Refresh);
+        assert_eq!(asked.message_id, Some(id), "the same message, under the same id");
+    }
 
     #[test]
     fn an_answer_says_what_it_answers_and_is_read_back_the_same() {

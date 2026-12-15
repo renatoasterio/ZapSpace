@@ -1025,12 +1025,17 @@ async fn what_the_service_will_not_take_is_told_with_its_reason() {
         _ => None,
     });
     assert_eq!(refused.await, (MessageId::new("A"), SendRefusal::NotAllowed));
+    // What may go at another time is told too, so that the person knows to ask again.
     run.tell(text("B", ana())).await;
+    let failed = run.until(|event| match event {
+        Event::Refused { id, reason, .. } => Some((id, reason)),
+        _ => None,
+    });
+    assert_eq!(failed.await, (MessageId::new("B"), SendRefusal::Failed));
     let rejected = |event| match event {
         Event::Rejected { id, .. } => Some(id),
         _ => None,
     };
-    assert_eq!(run.until(rejected).await, MessageId::new("B"));
     // Somebody the account never saw cannot be written to.
     run.tell(text("C", Jid::tg_user(404))).await;
     let refused = run.until(|event| match event {
@@ -1038,7 +1043,7 @@ async fn what_the_service_will_not_take_is_told_with_its_reason() {
         _ => None,
     });
     assert_eq!(refused.await, MessageId::new("C"));
-    // What the user gave up before its turn does not go.
+    // What the user gave up before its turn does not go, and there is nothing to tell them.
     run.tell(Command::CancelSend { id: MessageId::new("D") }).await;
     run.tell(text("D", ana())).await;
     assert_eq!(run.until(rejected).await, MessageId::new("D"));
