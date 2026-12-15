@@ -106,8 +106,10 @@ pub async fn run<W: Wire>(ctx: Arc<Ctx<W>>, mut queue: mpsc::UnboundedReceiver<C
             }
             _ => None,
         };
-        let outcome = if ctx.state().cancelled.remove(&id) { Err(Failure::Rejected) } else { one(&ctx, command).await };
-        ctx.state().cancelled.remove(&id);
+        let waiting = ctx.state().cancelled.remove(&id);
+        let outcome = if waiting { Err(Failure::Rejected) } else { one(&ctx, command).await };
+        // Given up on by the person, before its turn or on its way: nothing to tell them.
+        let given_up = ctx.state().cancelled.remove(&id) || waiting;
         let mut page = None;
         let mut rewritten = None;
         let event = match outcome {
@@ -128,7 +130,8 @@ pub async fn run<W: Wire>(ctx: Arc<Ctx<W>>, mut queue: mpsc::UnboundedReceiver<C
                     server_id: sent.number.map(convert::id_of),
                 }
             }
-            Err(Failure::Rejected) => Event::Rejected { chat, id },
+            Err(Failure::Rejected) if given_up => Event::Rejected { chat, id },
+            Err(Failure::Rejected) => Event::Refused { chat, id, reason: SendRefusal::Failed },
             Err(Failure::Refused(reason)) => Event::Refused { chat, id, reason },
         };
         if !ctx.tell(event).await {

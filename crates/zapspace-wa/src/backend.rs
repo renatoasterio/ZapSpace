@@ -840,6 +840,9 @@ pub enum SendRefusal {
     TooLarge,
     /// The service does not carry this kind of message, or not for this account.
     NotAllowed,
+    /// It did not go out this time: the connection fell on the way, or the service did not
+    /// take it. Nothing says it never will, so it is kept, to be tried again when asked.
+    Failed,
 }
 
 /// The app's answer about a batch of messages: "they are stored".
