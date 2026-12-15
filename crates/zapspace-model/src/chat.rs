@@ -1,5 +1,7 @@
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
+
 use crate::{Jid, Message, MessageKind, Reaction, Timestamp};
 
 /// Where a batch of messages came from, which decides whether it counts as new.
@@ -328,18 +330,115 @@ impl fmt::Debug for SearchHit {
 
 /// What a web address shows of itself, to go with a text that carries it: the title of
 /// the page, a line about it and a small picture (a JPEG).
-#[derive(Clone, PartialEq, Eq)]
+///
+/// It is kept with the message it goes with (see [`crate::Extra::link`]), as part of one
+/// small text: the picture is written there in base64, which is why it has to stay small
+/// ([`LinkPreview::PICTURE_BYTES`]).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LinkPreview {
     /// The address as it is written in the text.
     pub url: String,
     pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "picture_text")]
     pub thumbnail: Option<Vec<u8>>,
+    /// The pixels of the picture, when they are known before the picture is here: a
+    /// service that keeps it apart from the message says them first, and the card is
+    /// laid out by them while the picture is brought.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<(u32, u32)>,
+}
+
+impl LinkPreview {
+    /// The longest a title and a line about the page are kept, in characters.
+    pub const TITLE_CHARS: usize = 160;
+    pub const LINE_CHARS: usize = 300;
+    /// The biggest picture kept with a message, in bytes. A bigger one is left out.
+    pub const PICTURE_BYTES: usize = 48 * 1024;
+
+    /// The pixels of the picture: as said, or read from the picture itself.
+    pub fn picture_size(&self) -> Option<(u32, u32)> {
+        self.size.or_else(|| self.thumbnail.as_deref().and_then(crate::picture_size))
+    }
+
+    /// The same page held to what is kept of one: a stranger wrote it. The words are cut
+    /// to their longest, a picture too big to keep is left out, and a page with no title
+    /// is none at all.
+    pub fn kept(mut self) -> Option<Self> {
+        let cut = |text: &str, most: usize| -> String {
+            let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            match line.char_indices().nth(most) {
+                Some((at, _)) => format!("{}…", line[..at].trim_end()),
+                None => line,
+            }
+        };
+        self.title = cut(&self.title, Self::TITLE_CHARS);
+        self.description = self.description.map(|line| cut(&line, Self::LINE_CHARS)).filter(|line| !line.is_empty());
+        self.thumbnail = self.thumbnail.filter(|picture| !picture.is_empty() && picture.len() <= Self::PICTURE_BYTES);
+        (!self.title.is_empty() && !self.url.trim().is_empty()).then_some(self)
+    }
 }
 
 impl fmt::Debug for LinkPreview {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LinkPreview").field("thumbnail", &self.thumbnail.as_ref().map(Vec::len)).finish_non_exhaustive()
+    }
+}
+
+/// A picture as text, for the one small text a message's extras are kept as: base64,
+/// about a third longer than the bytes, where a list of numbers would be four times.
+mod picture_text {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    const LETTERS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+    pub(super) fn encode(bytes: &[u8]) -> String {
+        let mut text = String::with_capacity(bytes.len().div_ceil(3) * 4);
+        for chunk in bytes.chunks(3) {
+            let group = u32::from(chunk[0]) << 16
+                | u32::from(chunk.get(1).copied().unwrap_or(0)) << 8
+                | u32::from(chunk.get(2).copied().unwrap_or(0));
+            for place in 0..4 {
+                if place <= chunk.len() {
+                    text.push(char::from(LETTERS[(group >> (18 - 6 * place) & 63) as usize]));
+                } else {
+                    text.push('=');
+                }
+            }
+        }
+        text
+    }
+
+    /// `None` for what is not base64.
+    pub(super) fn decode(text: &str) -> Option<Vec<u8>> {
+        let letters = text.trim_end_matches('=').as_bytes();
+        let mut bytes = Vec::with_capacity(letters.len() * 3 / 4);
+        for chunk in letters.chunks(4) {
+            if chunk.len() == 1 {
+                return None;
+            }
+            let mut group = 0u32;
+            for (place, letter) in chunk.iter().enumerate() {
+                let value = LETTERS.iter().position(|known| known == letter)? as u32;
+                group |= value << (18 - 6 * place);
+            }
+            let whole = group.to_be_bytes();
+            bytes.extend_from_slice(&whole[1..chunk.len()]);
+        }
+        Some(bytes)
+    }
+
+    pub(super) fn serialize<S: Serializer>(picture: &Option<Vec<u8>>, to: S) -> Result<S::Ok, S::Error> {
+        match picture {
+            Some(bytes) => to.serialize_str(&encode(bytes)),
+            None => to.serialize_none(),
+        }
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<Option<Vec<u8>>, D::Error> {
+        // A picture that cannot be read is no picture: the rest of the page still stands.
+        Ok(Option::<String>::deserialize(from)?.and_then(|text| decode(&text)))
     }
 }
 
@@ -391,5 +490,68 @@ mod tests {
         assert!(work.holds(&friend, now));
         // One put in by hand stays, whatever the rules.
         assert!(work.holds(&stranger, now));
+    }
+
+    fn page() -> LinkPreview {
+        LinkPreview {
+            url: "https://exemplo.com.br/receitas".into(),
+            title: "Receitas de pão".into(),
+            description: Some("Pão caseiro, passo a passo.".into()),
+            thumbnail: Some(vec![0xff, 0xd8, 0xff, 0x00, 0x7f, 0x80, 0xfe]),
+            size: None,
+        }
+    }
+
+    #[test]
+    fn a_picture_goes_into_text_and_comes_back_whatever_its_length() {
+        assert_eq!(picture_text::encode(b""), "");
+        assert_eq!(picture_text::encode(b"f"), "Zg==");
+        assert_eq!(picture_text::encode(b"fo"), "Zm8=");
+        assert_eq!(picture_text::encode(b"foobar"), "Zm9vYmFy");
+        for length in 0..40usize {
+            let bytes: Vec<u8> = (0..length).map(|at| (at * 37 + 201) as u8).collect();
+            assert_eq!(picture_text::decode(&picture_text::encode(&bytes)), Some(bytes));
+        }
+        assert_eq!(picture_text::decode("não é"), None);
+        assert_eq!(picture_text::decode("Z"), None);
+    }
+
+    #[test]
+    fn a_page_is_kept_as_text_with_its_picture_and_read_back() {
+        let text = serde_json::to_string(&page()).unwrap();
+        assert!(text.contains("\"thumbnail\":\"/9j/AH+A/g==\""), "{text}");
+        assert_eq!(serde_json::from_str::<LinkPreview>(&text).unwrap(), page());
+
+        let bare = LinkPreview { description: None, thumbnail: None, ..page() };
+        let text = serde_json::to_string(&bare).unwrap();
+        assert_eq!(text, r#"{"url":"https://exemplo.com.br/receitas","title":"Receitas de pão"}"#);
+        assert_eq!(serde_json::from_str::<LinkPreview>(&text).unwrap(), bare);
+        // A picture that is not what it should be is left out; the page stays.
+        let broken = r#"{"url":"https://a.example","title":"A","thumbnail":"***"}"#;
+        assert_eq!(serde_json::from_str::<LinkPreview>(broken).unwrap().thumbnail, None);
+    }
+
+    #[test]
+    fn what_a_stranger_says_of_a_page_is_held_to_a_size() {
+        let long = "palavra ".repeat(200);
+        let big = LinkPreview {
+            title: format!("  {long}"),
+            description: Some(long.clone()),
+            thumbnail: Some(vec![7; LinkPreview::PICTURE_BYTES + 1]),
+            ..page()
+        };
+        let kept = big.kept().unwrap();
+        assert!(kept.title.chars().count() <= LinkPreview::TITLE_CHARS + 1 && kept.title.ends_with('…'));
+        assert!(kept.description.unwrap().chars().count() <= LinkPreview::LINE_CHARS + 1);
+        assert_eq!(kept.thumbnail, None);
+        assert_eq!(page().kept(), Some(page()));
+        assert_eq!(LinkPreview { title: "  \n ".into(), ..page() }.kept(), None);
+        assert_eq!(LinkPreview { description: Some("   ".into()), ..page() }.kept().unwrap().description, None);
+    }
+
+    #[test]
+    fn the_pixels_of_a_page_s_picture_are_the_ones_said_or_the_picture_s_own() {
+        assert_eq!(page().picture_size(), None, "three bytes of a picture say no size");
+        assert_eq!(LinkPreview { size: Some((320, 168)), thumbnail: None, ..page() }.picture_size(), Some((320, 168)));
     }
 }

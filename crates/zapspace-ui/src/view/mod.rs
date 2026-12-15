@@ -12,6 +12,7 @@ mod emoji;
 mod extras;
 mod forward;
 mod icons;
+mod linkcard;
 mod media;
 mod menu;
 mod paint;

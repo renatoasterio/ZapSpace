@@ -51,8 +51,8 @@ pub use image;
 pub use kind::{Class, classify, mime_for_extension};
 pub use link::fetch_preview as fetch_link_preview;
 pub use photo::{
-    PREVIEW_MAX_SIDE, PhotoOptions, THUMBNAIL_SIDE, decode_preview, load as load_picture, prepare as prepare_picture,
-    sharp_preview, thumbnail as picture_thumbnail,
+    PREVIEW_MAX_SIDE, PhotoOptions, THUMBNAIL_SIDE, card_picture, decode_preview, load as load_picture,
+    prepare as prepare_picture, sharp_preview, thumbnail as picture_thumbnail,
 };
 pub use tools::Cancel;
 pub use transcribe::{TranscribeError, Transcript, transcribe};

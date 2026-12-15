@@ -248,12 +248,43 @@ O círculo "Meu status" abre o painel de anexos apontado para o status da conta.
 
 ### Status de texto, link com prévia e remover status (2026-12-03)
 
-"Meu status" agora abre um menu: **Foto ou vídeo** (o painel de anexos) ou **Texto**. O texto (até 700 caracteres) é escrito num cartão da cor da conta e publicado com ⌘ Enter ou pelo botão. Um endereço da web no texto ganha prévia: `zapspace_media::fetch_link_preview` busca a página com o `curl` do sistema (só `http`/`https`, 10 s, tamanho limitado), lê título, descrição e imagem, e a miniatura passa pelo mesmo decodificador com limites das fotos. O × da prévia publica sem ela. No visualizador, o seu status tem uma **lixeira**: com a confirmação, o status publicado é removido para quem recebeu, e o que ainda está saindo ou falhou é descartado. Nada disso foi exercitado numa conta real; os detalhes e as ressalvas estão em [ARQUITETURA.md](ARQUITETURA.md), em "Status de texto, prévia de link e remoção".
+"Meu status" agora abre um menu: **Foto ou vídeo** (o painel de anexos) ou **Texto**. O texto (até 700 caracteres) é escrito num cartão da cor da conta e publicado com ⌘ Enter ou pelo botão. Um endereço da web no texto ganha prévia: `zapspace_media::fetch_link_preview` busca a página com o `curl` do sistema (só `http`/`https`, 12 s, tamanho limitado, nunca endereços do computador ou da rede local), lê título, descrição e imagem, e a miniatura passa pelo mesmo decodificador com limites das fotos. O × da prévia publica sem ela. No visualizador, o seu status tem uma **lixeira**: com a confirmação, o status publicado é removido para quem recebeu, e o que ainda está saindo ou falhou é descartado. Nada disso foi exercitado numa conta real; os detalhes e as ressalvas estão em [ARQUITETURA.md](ARQUITETURA.md), em "Status de texto, prévia de link e remoção".
 
 ### Miniatura nítida e figurinhas dos contatos (2026-12-03)
 
 - **Miniatura nítida.** A miniatura que vem dentro da mensagem de uma foto tem poucas dezenas de pixels e fica borrada ao encher o balão. Quando uma foto recebida aparece na tela com uma miniatura menor que 160 px, a janela baixa o arquivo uma vez e guarda no lugar uma prévia de até 320 px (`sharp_preview`, `Archive::replace_thumbnail`). Isso significa baixar toda foto que passa pela tela, como o WhatsApp faz por padrão; os arquivos ficam na pasta esvaziada a cada sessão. Vídeos continuam com a miniatura que chegou.
 - **Guardar figurinha recebida.** O botão direito numa figurinha oferece "Guardar nas minhas figurinhas": o arquivo vai para a biblioteca como chegou (a animada continua animada) e passa a aparecer no painel de figurinhas. A mesma figurinha não entra duas vezes; o som de uma figurinha com som não é guardado.
+
+### Prévia de link nas conversas (2026-12-15)
+
+Um endereço da web na caixa de texto de uma conversa ganha a prévia da página em cima da caixa, com um × para dispensar; a mensagem enviada e a recebida mostram o cartão da página no balão, e um clique nele abre o endereço no navegador. É o mesmo código da prévia do status de texto: a faixa (`view/linkcard.rs`) serve aos dois lugares.
+
+**De onde vem a prévia.**
+
+| Serviço | Ao escrever | No balão |
+| --- | --- | --- |
+| WhatsApp | `zapspace_media::fetch_link_preview` lê a página do site, daqui | o que foi mostrado ao escrever (enviadas) ou o que veio na mensagem (recebidas) |
+| Telegram | o servidor do Telegram é quem lê a página; pede-se a ele a que iria com a mensagem (`messages.getWebPagePreview`) | a página que o servidor pôs na mensagem; a imagem é pedida ao Telegram quando o cartão entra na tela |
+
+No WhatsApp a mensagem sai como texto estendido com `matched_text`, `title`, `description` e `jpeg_thumbnail`, que é o que o aplicativo oficial desenha. No Telegram não se manda prévia nenhuma: o × vira `no_webpage` no envio.
+
+**Privacidade.** A regra é não fazer pela pessoa um pedido que ela não fez.
+
+- Só endereços `http` e `https`, só o **primeiro** do texto, e só os que a pessoa escreveu ou colou. **A prévia de um link recebido nunca é buscada no site**: o cartão de uma mensagem que chegou mostra o que veio nela.
+- O pedido só parte 0,9 s depois de a digitação parar, um por vez; trocar o endereço cancela o que estava a caminho.
+- Nada do computador ou da rede local é pedido: `localhost`, nomes sem ponto, `.local`, `.lan`, `.internal`, `.home.arpa` e parecidos, `127.x`, `10.x`, `172.16–31.x`, `192.168.x`, `169.254.x` (link-local), CGNAT `100.64–127.x`, `::1`, `fc00::/7`, `fe80::/10` e os endereços IPv4 escritos como IPv6. O nome é resolvido aqui e o `curl` é preso a essa resposta (`--resolve`), para o nome não apontar para um lugar na conferência e outro no pedido.
+- Redirecionamentos são seguidos um a um (no máximo cinco), cada destino passando pela mesma conferência; o `curl` não os segue sozinho.
+- Sem cookies, sem ler a configuração de `curl` da pessoa (`--disable`), com o agente de um navegador comum.
+- Limites: 12 s por pedido, 768 KB de página (só as marcas `<meta>` e o `<title>` são lidos, como texto), 6 MB de imagem, decodificada com teto de memória.
+- No WhatsApp o site vê o endereço IP de quem escreve o link, mesmo que a mensagem não seja enviada. É o que o aplicativo oficial faz. No Telegram o site vê o servidor do Telegram, e o Telegram fica sabendo o endereço antes do envio.
+
+**Peso.** A imagem do cartão é reduzida antes de ser guardada e enviada: JPEG de até 320 px no lado maior e 16 KB (`photo::card_picture`). O cartão fica com a mensagem no arquivo da conta, dentro do texto de extras que ela já tinha (sem mudança de esquema), e o que passa de 48 KB de imagem é descartado. Na tela, a imagem usa o mesmo cache de miniaturas das fotos (32 texturas, as menos usadas saem). Nenhuma dependência nova: a busca usa o `curl` do sistema, como a do status.
+
+Medido num Mac com Apple Silicon (2026-12-15), com a busca compilada em modo otimizado e quatro sites públicos: de 0,2 a 3,1 s de espera pela rede, fora da thread da janela, e de 30 a 100 ms de processador somando o `curl`; ler os 768 KB de página leva 0,05 ms e reduzir uma capa de 1200×630 leva 12 ms; o pico de memória da busca fica de 3 a 11 MiB acima do repouso (a imagem do site aberta para ser reduzida) e é devolvido ao terminar. O cartão guardado com a mensagem pesou de 8 a 17 KB. Um endereço da rede local é recusado em menos de 1 ms, sem nenhum pedido. Na janela (demonstração, compilação de desenvolvimento), a conversa com quatro cartões na tela ficou em 101 a 105 MiB e 1,3 a 1,8% de um núcleo em repouso, contra 100 a 102 MiB e 1,2 a 1,4% em conversas sem cartão: a diferença está dentro da variação entre uma abertura e outra. Cada imagem de cartão na tela ocupa no máximo 320×320 pixels (0,4 MiB).
+
+**Falha silenciosa.** Site fora do ar, lento, sem título, com erro 4xx/5xx ou sem imagem: não há prévia (ou há sem imagem) e nenhum aviso; a mensagem sai só com o texto. Enviar antes de a prévia chegar também manda só o texto no WhatsApp; no Telegram o servidor faz a prévia de qualquer jeito e o balão mostra a que ele devolver na resposta do envio.
+
+**Limites conhecidos.** O envio real não foi exercitado com contas de verdade, nem no WhatsApp nem no Telegram: só com os adaptadores de teste e na demonstração. No WhatsApp vai só a miniatura pequena, sem a imagem em alta que o aplicativo oficial também sobe. Uma página que o Telegram ainda está montando na hora do envio chega depois por um aviso que o ZapSpace não trata: o balão fica sem cartão. Editar uma mensagem não refaz a prévia; se o endereço sai do texto, o cartão sai junto. A busca precisa do `curl` (parte do macOS, do Windows 10 em diante e de praticamente toda distribuição Linux); sem ele não há prévia no WhatsApp, e nada mais muda.
 
 ## 12. Transcrição de áudio
 

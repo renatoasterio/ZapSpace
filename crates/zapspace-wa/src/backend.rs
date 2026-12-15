@@ -189,6 +189,12 @@ pub enum Command {
         text: String,
         /// The message it answers.
         reply: Option<Reply>,
+        /// The page of the first web address in the text, to go with it as a card. Where
+        /// the service makes the page itself ([`zapspace_model::Capabilities::link_pages`])
+        /// nothing of it is sent: the service is only let do it.
+        link: Option<LinkPreview>,
+        /// The text goes without the page of its address, where the service would make one.
+        bare_link: bool,
     },
     /// Send somebody's contact card: a name and a phone number (digits, with the
     /// country code).
@@ -479,6 +485,19 @@ pub enum Command {
         chat: Jid,
         reply: oneshot::Sender<Result<Vec<BotCommand>, ()>>,
     },
+    /// What the service makes of the first web address in `text`, for the services that
+    /// make the page themselves: asked while the text is being written, to show what
+    /// will go with it. `None` when it makes nothing of it.
+    LinkPage {
+        text: String,
+        reply: oneshot::Sender<Option<LinkPreview>>,
+    },
+    /// The picture of the page of a message's address, where the service keeps it apart
+    /// from the message: a small JPEG. `raw` is what was kept of the message.
+    LinkPicture {
+        raw: Vec<u8>,
+        reply: oneshot::Sender<Option<Vec<u8>>>,
+    },
     /// The sponsored messages the service wants shown in a channel, now. They are not
     /// kept: they are asked for each time the channel is opened.
     Sponsored {
@@ -526,6 +545,12 @@ impl Command {
             Self::Sponsored { reply, .. } => {
                 let _ = reply.send(Ok(Vec::new()));
             }
+            Self::LinkPage { reply, .. } => {
+                let _ = reply.send(None);
+            }
+            Self::LinkPicture { reply, .. } => {
+                let _ = reply.send(None);
+            }
             _ => {}
         }
     }
@@ -541,6 +566,8 @@ impl Command {
                 | Self::Join { .. }
                 | Self::PressButton { .. }
                 | Self::BotCommands { .. }
+                | Self::LinkPage { .. }
+                | Self::LinkPicture { .. }
                 | Self::Sponsored { .. }
                 | Self::SponsoredSeen { .. }
                 | Self::SponsoredClicked { .. }

@@ -34,6 +34,9 @@ use crate::record::Recording;
 use crate::service::{self, Older, Place, Pressing, Service};
 use crate::thread::{Change, Thread};
 
+mod draft_link;
+pub use draft_link::to_open;
+
 /// Chats read per account. The archive caps it at 5,000; a list that long is
 /// searched, not scrolled.
 const CHAT_LIMIT: usize = 1_000;
@@ -195,6 +198,8 @@ pub struct AccountTab {
     /// What the user typed and did not send, per chat, so that nothing is lost
     /// by changing chat or account.
     pub drafts: HashMap<Jid, String>,
+    /// The pages of the web addresses in them, and in the messages on screen.
+    links: draft_link::Links,
     /// Who is in the groups the user wrote "@" in, as the server told it.
     members: HashMap<Jid, Vec<Person>>,
     /// When each of those groups was last asked about.
@@ -284,6 +289,7 @@ impl AccountTab {
             loaded_at: None,
             selected: None,
             drafts: HashMap::new(),
+            links: draft_link::Links::default(),
             members: HashMap::new(),
             members_asked: HashMap::new(),
             hushed: std::collections::HashSet::new(),
@@ -1031,7 +1037,9 @@ impl Model {
                 }
             }
             Msg::LinkPreview { serial, preview } => {
-                if let Some(draft) = self.status_draft.as_mut().filter(|draft| draft.serial == serial)
+                if draft_link::is_of_a_message(serial) {
+                    self.draft_page_came(serial, preview);
+                } else if let Some(draft) = self.status_draft.as_mut().filter(|draft| draft.serial == serial)
                     && let Page::Fetching { shown } = &draft.page
                 {
                     draft.page = match preview {
@@ -1098,6 +1106,9 @@ impl Model {
             }
             Event::StatusReach { account, reach } => {
                 self.status_reach.insert(account, reach);
+            }
+            Event::LinkPage { serial, page, .. } => {
+                self.draft_page_came(serial, page);
             }
             Event::GroupMembers { account, chat, members } => {
                 let Some(tab) = self.tab_mut(account) else {
@@ -2002,10 +2013,8 @@ impl Model {
             return false;
         }
         let text = point_by_address(text, tab.pointing.remove(&jid).unwrap_or_default());
-        match self.replying.take() {
-            Some(replying) => tab.handle.send_reply(&jid, text, replying.quote),
-            None => tab.handle.send_text(&jid, text),
-        };
+        let quote = self.replying.take().map(|replying| replying.quote);
+        tab.links.send(&tab.handle, &jid, text, quote);
         tab.drafts.remove(&jid);
         self.service.sent();
         true
@@ -4431,6 +4440,7 @@ fn pretend_page(shown: &str) -> LinkPreview {
         title: "Página de demonstração".to_owned(),
         description: Some("Na demonstração nada é buscado na internet: esta prévia é de mentira.".to_owned()),
         thumbnail,
+        size: None,
     }
 }
 
@@ -4827,6 +4837,116 @@ mod tests {
     }
 
     #[test]
+    fn a_message_goes_with_the_page_of_its_address_unless_the_user_takes_it_away() {
+        let mut fixture = Fixture::new();
+        fixture.settle();
+        fixture.model.open_chat(EMPRESA, &jid(ANA));
+        let write = |model: &mut Model, text: &str| *model.draft_mut().unwrap() = text.to_owned();
+        let page = |title: &str| LinkPreview {
+            url: "https://www.exemplo.com.br/pao".into(),
+            title: title.into(),
+            description: Some("Receita de pão".into()),
+            thumbnail: Some(vec![0xff, 0xd8, 0xff]),
+            size: None,
+        };
+        let came = |model: &mut Model, serial: u64, preview: Option<LinkPreview>| {
+            model.apply(Msg::LinkPreview { serial, preview });
+        };
+        // What the service was handed with the last message: its words, its page, "without a page".
+        let last = |fixture: &mut Fixture| {
+            fixture.settle();
+            let sent = fixture.servers[EMPRESA].sent().pop().expect("a message went");
+            (sent.text, sent.link, sent.bare_link)
+        };
+
+        // Words with no address have no page, and nothing to wait for.
+        write(&mut fixture.model, "oi, tudo bem?");
+        assert!(fixture.model.tend_draft_link().is_none());
+        assert!(fixture.model.draft_page().is_none());
+
+        // An address is typed: its page is asked for once the typing rests, not before.
+        write(&mut fixture.model, "veja www.exemplo.com.br/pao agora");
+        assert!(fixture.model.tend_draft_link().is_some(), "it waits for the typing to rest");
+        assert!(fixture.model.take_link_asks().is_empty());
+        fixture.model.rest_draft_link();
+        assert!(fixture.model.tend_draft_link().is_none());
+        let asks = fixture.model.take_link_asks();
+        assert_eq!(asks.len(), 1);
+        assert_eq!(asks[0].address, "https://www.exemplo.com.br/pao");
+        // Only the first address counts: another one further on asks for nothing.
+        write(&mut fixture.model, "veja www.exemplo.com.br/pao agora, e https://exemplo.org/outra");
+        assert!(fixture.model.tend_draft_link().is_none());
+        assert!(fixture.model.take_link_asks().is_empty());
+
+        // The answer to another asking is let go; the one to this is shown, with the
+        // address as it is written.
+        came(&mut fixture.model, asks[0].serial + 7, Some(page("Outra")));
+        assert!(fixture.model.draft_page().is_none());
+        came(&mut fixture.model, asks[0].serial, Some(page("Pão caseiro")));
+        let shown = LinkPreview { url: "www.exemplo.com.br/pao".into(), ..page("Pão caseiro") };
+        assert_eq!(fixture.model.draft_page().map(|(_, page)| page), Some(&shown));
+        // The status being written is another matter: it never saw this one.
+        assert!(fixture.model.status_draft.is_none());
+
+        // Sent: the page goes with the words, and the box is left with nothing.
+        assert!(fixture.model.send_draft());
+        let words = "veja www.exemplo.com.br/pao agora, e https://exemplo.org/outra".to_owned();
+        assert_eq!(last(&mut fixture), (words, Some(shown), false));
+        assert!(fixture.model.draft_page().is_none());
+        assert!(fixture.model.tend_draft_link().is_none());
+
+        // Taken away: it does not come back for that address while this message is written,
+        // and the message says it goes without one.
+        let bring = |fixture: &mut Fixture, words: &str| {
+            write(&mut fixture.model, words);
+            fixture.model.tend_draft_link();
+            fixture.model.rest_draft_link();
+            fixture.model.tend_draft_link();
+            fixture.model.take_link_asks()
+        };
+        let asks = bring(&mut fixture, "https://exemplo.com.br/a");
+        came(&mut fixture.model, asks[0].serial, Some(page("A")));
+        assert!(fixture.model.draft_page().is_some());
+        fixture.model.drop_draft_page();
+        assert!(fixture.model.draft_page().is_none());
+        assert!(bring(&mut fixture, "https://exemplo.com.br/a é este").is_empty(), "it is not asked again");
+        assert!(fixture.model.send_draft());
+        assert_eq!(last(&mut fixture), ("https://exemplo.com.br/a é este".to_owned(), None, true));
+
+        // The next message starts with nothing set aside: the same address has its page again.
+        let first = bring(&mut fixture, "https://exemplo.com.br/a");
+        assert_eq!(first.len(), 1);
+        // Another address in its place: what was being asked is stopped, and its answer let go.
+        let second = bring(&mut fixture, "https://exemplo.com.br/b");
+        assert!(first[0].cancel.is_cancelled() && !second[0].cancel.is_cancelled());
+        came(&mut fixture.model, first[0].serial, Some(page("A")));
+        assert!(fixture.model.draft_page().is_none());
+        // A site with nothing to show: no page, no complaint, and the message goes alone.
+        came(&mut fixture.model, second[0].serial, None);
+        assert!(fixture.model.draft_page().is_none());
+        assert!(fixture.model.notice.is_none());
+        assert!(fixture.model.send_draft());
+        assert_eq!(last(&mut fixture), ("https://exemplo.com.br/b".to_owned(), None, false));
+
+        // Sent before the page came: it goes without it, and the late answer finds nobody.
+        let late = bring(&mut fixture, "https://exemplo.com.br/c");
+        assert!(fixture.model.send_draft());
+        assert!(late[0].cancel.is_cancelled());
+        came(&mut fixture.model, late[0].serial, Some(page("C")));
+        assert!(fixture.model.draft_page().is_none());
+        assert_eq!(last(&mut fixture), ("https://exemplo.com.br/c".to_owned(), None, false));
+
+        // Where nothing is asked of the network (a demonstration), the page is a pretend one.
+        fixture.model.pretend_sound = true;
+        assert!(bring(&mut fixture, "https://exemplo.org/demo").is_empty());
+        assert_eq!(fixture.model.draft_page().map(|(_, page)| page.url.as_str()), Some("https://exemplo.org/demo"));
+        // The words are erased: the page goes with them.
+        write(&mut fixture.model, "");
+        assert!(fixture.model.tend_draft_link().is_none());
+        assert!(fixture.model.draft_page().is_none());
+    }
+
+    #[test]
     fn a_status_of_words_goes_out_with_the_page_of_its_address_and_is_taken_back() {
         use zapspace_model::ContactInfo;
 
@@ -4864,6 +4984,7 @@ mod tests {
             title: title.into(),
             description: None,
             thumbnail: None,
+            size: None,
         };
         // An answer to an older asking is let go; the one awaited is shown under the
         // address as it was written.

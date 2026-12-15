@@ -8,7 +8,7 @@
 //! before the picture is downloaded. These do both.
 
 use whatsapp_rust::waproto::whatsapp as wa;
-use zapspace_model::{MessageKind, OutgoingMedia};
+use zapspace_model::{LinkPreview, MessageKind, OutgoingMedia};
 
 /// What the CDN answered when the encrypted file went up: where it is and the
 /// keys to open it. The same fields as `whatsapp_rust::upload::UploadResponse`.
@@ -72,6 +72,37 @@ pub fn contact(name: &str, phone: &str) -> wa::Message {
     card.vcard = Some(vcard);
     let mut message = wa::Message::default();
     message.contact_message = MessageField::some(card);
+    message
+}
+
+/// The message of a text. Words and nothing else go as they are; with `context` (the
+/// message they answer, the people they point at) or with the page of their address
+/// (`link`) they go as an extended text. The page is the card the other side draws: the
+/// address as it is written in the words, the title, a line about it and a small JPEG.
+pub fn text(words: String, context: Option<wa::ContextInfo>, link: Option<&LinkPreview>) -> wa::Message {
+    use whatsapp_rust::waproto::protobuf::MessageField;
+
+    // A page whose address is not in the words would be a card for something else.
+    let link = link.filter(|link| !link.url.is_empty() && words.contains(link.url.as_str()));
+    if context.is_none() && link.is_none() {
+        let mut message = wa::Message::default();
+        message.conversation = Some(words);
+        return message;
+    }
+    let mut extended = wa::message::ExtendedTextMessage::default();
+    extended.text = Some(words);
+    if let Some(context) = context {
+        extended.context_info = MessageField::some(context);
+    }
+    if let Some(link) = link {
+        extended.matched_text = Some(link.url.clone());
+        extended.title = Some(link.title.clone());
+        extended.description = link.description.clone();
+        extended.jpeg_thumbnail = link.thumbnail.clone();
+        extended.preview_type = Some(wa::message::extended_text_message::PreviewType::NONE);
+    }
+    let mut message = wa::Message::default();
+    message.extended_text_message = MessageField::some(extended);
     message
 }
 
@@ -219,8 +250,51 @@ pub fn message(upload: Uploaded, sound: Option<Uploaded>, media: &OutgoingMedia)
 mod tests {
     use zapspace_model::MediaInfo;
 
-    use super::super::convert::{describe, media_info};
+    use super::super::convert::{describe, link_of, media_info};
     use super::*;
+
+    fn page() -> LinkPreview {
+        LinkPreview {
+            url: "https://exemplo.com.br/pao".into(),
+            title: "Pão caseiro".into(),
+            description: Some("Receita de pão, passo a passo.".into()),
+            thumbnail: Some(vec![0xff, 0xd8, 0xff, 1, 2, 3]),
+            size: None,
+        }
+    }
+
+    #[test]
+    fn a_text_takes_the_page_of_its_address_along_and_it_is_read_back_on_the_other_side() {
+        let words = "olha que bom: https://exemplo.com.br/pao";
+        let message = text(words.to_owned(), None, Some(&page()));
+        let extended = message.extended_text_message.as_option().expect("an extended text");
+        assert_eq!(extended.text.as_deref(), Some(words));
+        assert_eq!(extended.matched_text.as_deref(), Some("https://exemplo.com.br/pao"));
+        assert_eq!(extended.title.as_deref(), Some("Pão caseiro"));
+        assert_eq!(extended.description.as_deref(), Some("Receita de pão, passo a passo."));
+        assert_eq!(extended.jpeg_thumbnail.as_deref(), Some(&[0xff, 0xd8, 0xff, 1, 2, 3][..]));
+        assert!(message.conversation.is_none());
+        // What goes out is what this program shows when it comes in.
+        assert_eq!(describe(&message).unwrap(), (MessageKind::Text, Some(words.to_owned())));
+        assert_eq!(link_of(&message), Some(page()));
+    }
+
+    #[test]
+    fn a_text_without_a_page_goes_as_plain_words_and_a_page_of_another_address_is_left_out() {
+        let plain = text("oi".to_owned(), None, None);
+        assert_eq!(plain.conversation.as_deref(), Some("oi"));
+        assert!(plain.extended_text_message.as_option().is_none());
+        // The address was edited out of the words after the page was made.
+        let other = text("mudei de ideia".to_owned(), None, Some(&page()));
+        assert_eq!(other.conversation.as_deref(), Some("mudei de ideia"));
+        // An answer keeps what it answers, with the page or without it.
+        let mut context = wa::ContextInfo::default();
+        context.stanza_id = Some("ABC".into());
+        let answer = text("veja https://exemplo.com.br/pao".to_owned(), Some(context), Some(&page()));
+        let extended = answer.extended_text_message.as_option().unwrap();
+        assert_eq!(extended.context_info.as_option().and_then(|context| context.stanza_id.as_deref()), Some("ABC"));
+        assert_eq!(extended.title.as_deref(), Some("Pão caseiro"));
+    }
 
     fn uploaded() -> Uploaded {
         Uploaded {

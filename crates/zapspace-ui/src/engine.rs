@@ -19,8 +19,8 @@ use zapspace_core::{AccountHandle, StaticKeys, Workspace, WorkspaceConfig};
 use zapspace_media::image::{DynamicImage, Rgb as Pixel, RgbImage};
 use zapspace_model::{
     AccountId, Button, ButtonAction, Change, ChatFlags, ChatMeta, DeliveryStatus, Extra, Folder, FolderRules, Jid,
-    Keyboard, LinkState, LoginAsk, LoginInput, LoginStep, MediaInfo, MediaPart, Message, MessageChange, MessageId,
-    MessageKind, PairingPrompt, Reaction, Rgb, Secret, Span, SpanStyle, Timestamp,
+    Keyboard, LinkPreview, LinkState, LoginAsk, LoginInput, LoginStep, MediaInfo, MediaPart, Message, MessageChange,
+    MessageId, MessageKind, PairingPrompt, Reaction, Rgb, Secret, Span, SpanStyle, Timestamp,
 };
 use zapspace_wa::mock::{MockBackend, MockLogin, MockServer, fake_history, fake_incoming, spawn_chatter};
 use zapspace_wa::{BotCommand, ButtonAnswer, Sponsored};
@@ -739,6 +739,73 @@ fn pretend_cards(talk: &mut [Message], account: &DemoAccount) {
     mine.text = Some(zapspace_model::card_text("Despachante Silva", "5521969391515"));
 }
 
+/// Web addresses at the newest end of a conversation, each with the page it went or came
+/// with: a wide picture over the words, an address alone, an emblem beside them, and a
+/// page with no picture. They are made up here: nothing is asked of any site.
+fn pretend_pages(talk: &mut [Message]) {
+    let count = talk.len();
+    if count < 4 {
+        return;
+    }
+    let picture = |wide: u32, tall: u32, scene: usize| {
+        zapspace_media::card_picture(&DynamicImage::ImageRgb8(pretend_scene(wide, tall, scene))).ok()
+    };
+    let page = |url: &str, title: &str, line: &str, thumbnail: Option<Vec<u8>>| LinkPreview {
+        url: url.to_owned(),
+        title: title.to_owned(),
+        description: Some(line.to_owned()).filter(|line| !line.is_empty()),
+        thumbnail,
+        size: None,
+    };
+    let pages = [
+        (
+            false,
+            "Olha a receita que eu te falei: https://exemplo.com.br/pao-caseiro",
+            page(
+                "https://exemplo.com.br/pao-caseiro",
+                "Pão caseiro em cinco passos",
+                "Farinha, água, sal e fermento: a receita de pão que dá certo de primeira, com o tempo de cada etapa.",
+                picture(320, 168, 1),
+            ),
+        ),
+        (
+            true,
+            "https://exemplo.com.br/feira-de-sabado",
+            page(
+                "https://exemplo.com.br/feira-de-sabado",
+                "Feira de sábado: o que está na época",
+                "Frutas, verduras e legumes do mês, e onde encontrar os produtores da região.",
+                picture(320, 180, 3),
+            ),
+        ),
+        (
+            false,
+            "E a loja deles fica aqui www.exemplo.com.br/loja",
+            page("www.exemplo.com.br/loja", "Loja do Exemplo", "Fermentos, farinhas e utensílios.", picture(96, 96, 2)),
+        ),
+        (
+            true,
+            "Achei o horário: https://exemplo.com.br/horarios",
+            page("https://exemplo.com.br/horarios", "Horários de funcionamento", "", None),
+        ),
+    ];
+    let theirs = talk.iter().find(|message| !message.from_me).cloned();
+    for (message, (mine, words, link)) in talk[count - pages.len()..].iter_mut().zip(pages) {
+        message.kind = MessageKind::Text;
+        message.text = Some(words.to_owned());
+        (message.media, message.quote) = (None, None);
+        message.from_me = mine;
+        match (&theirs, mine) {
+            (Some(theirs), false) => {
+                (message.sender, message.sender_name) = (theirs.sender.clone(), theirs.sender_name.clone());
+                message.status = DeliveryStatus::Delivered;
+            }
+            _ => (message.sender_name, message.status) = (None, DeliveryStatus::Read),
+        }
+        message.extra = Some(Extra { link: Some(Box::new(link)), ..Extra::default() });
+    }
+}
+
 /// A pretend group conversation: members talk, the account owner answers now and then.
 fn group_history(group: &Jid, members: &[(Jid, String)], count: usize, days: u64) -> Vec<Message> {
     let span = Duration::from_secs(days * 86_400);
@@ -816,6 +883,9 @@ async fn open_demo(
             let mut talk = fake_history(&person_jid(number), name, history, *days);
             if index == 0 {
                 pretend_cards(&mut talk, account);
+            }
+            if index == 1 {
+                pretend_pages(&mut talk);
             }
             server.queue_history(talk);
         }
