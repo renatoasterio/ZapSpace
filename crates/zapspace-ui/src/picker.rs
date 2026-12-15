@@ -1,11 +1,11 @@
-//! The system's own window for choosing files.
+//! The system's own window for choosing files, and the one for saving a file.
 //!
 //! On the Mac it is opened through `osascript`: macOS shows it, in the user's language,
 //! with Finder's sidebar, tags and Quick Look. On Windows it is the Explorer dialog,
 //! opened through PowerShell, which every Windows has. On Linux it is `zenity` (or
 //! `kdialog` on KDE), see [`crate::xdg`]. Either way the window needs no
 //! file dialog library of its own. It runs in a process of its own and takes as long as
-//! the user does, so call [`choose_files`] from a thread that can wait.
+//! the user does, so call [`choose_files`] and [`choose_save`] from a thread that can wait.
 
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "macos")]
@@ -42,15 +42,45 @@ const SOUND_SCRIPT: &[&str] = &[
     "return POSIX path of chosen & linefeed",
 ];
 
+/// Asks where a file is to be saved and under what name, and prints the path. The name
+/// to start from comes as the first argument and the folder to open in, when there is
+/// one, as the second. A name that is taken is asked about by the window itself.
+#[cfg(target_os = "macos")]
+const SAVE_SCRIPT: &[&str] = &[
+    "on run argv",
+    "tell me to activate",
+    "try",
+    "if (count of argv) > 1 then",
+    "set chosen to choose file name with prompt \"Salvar como\" default name (item 1 of argv) default location (POSIX file (item 2 of argv))",
+    "else",
+    "set chosen to choose file name with prompt \"Salvar como\" default name (item 1 of argv)",
+    "end if",
+    "on error number -128",
+    "return \"\"",
+    "end try",
+    "return POSIX path of chosen & linefeed",
+    "end run",
+];
+
+/// What the window for saving is called.
+#[cfg(not(target_os = "macos"))]
+const SAVE_TITLE: &str = "Salvar como";
+
+/// What the windows are for, in the words of a line that says one did not open.
+#[cfg(not(target_os = "linux"))]
+const CHOOSING: &str = "escolher arquivos";
+#[cfg(not(target_os = "linux"))]
+const SAVING: &str = "escolher onde salvar";
+
 /// Shows the window and waits for the user. An empty list means they changed their mind.
 #[cfg(target_os = "macos")]
 pub fn choose_files() -> Result<Vec<PathBuf>, String> {
-    choose(SCRIPT)
+    choose(SCRIPT, &[], CHOOSING)
 }
 
 #[cfg(windows)]
 pub fn choose_files() -> Result<Vec<PathBuf>, String> {
-    windows::choose(&windows::script("Escolha o que enviar", None, true))
+    windows::choose(&windows::script("Escolha o que enviar", None, true), CHOOSING)
 }
 
 #[cfg(target_os = "linux")]
@@ -61,13 +91,13 @@ pub fn choose_files() -> Result<Vec<PathBuf>, String> {
 /// The same for one audio file. `None` means they changed their mind.
 #[cfg(target_os = "macos")]
 pub fn choose_sound() -> Result<Option<PathBuf>, String> {
-    choose(SOUND_SCRIPT).map(|mut paths| paths.pop())
+    choose(SOUND_SCRIPT, &[], CHOOSING).map(|mut paths| paths.pop())
 }
 
 #[cfg(windows)]
 pub fn choose_sound() -> Result<Option<PathBuf>, String> {
     let script = windows::script("Escolha o som da figurinha (até 30 segundos)", Some(windows::SOUNDS), false);
-    windows::choose(&script).map(|mut paths| paths.pop())
+    windows::choose(&script, CHOOSING).map(|mut paths| paths.pop())
 }
 
 #[cfg(target_os = "linux")]
@@ -81,19 +111,44 @@ pub fn choose_sound() -> Result<Option<PathBuf>, String> {
     crate::xdg::choose(&ask).map(|mut paths| paths.pop())
 }
 
+/// Shows the system's window for saving a file, which starts from `name` in `folder`
+/// (wherever the system likes, without one), and waits for the user. Returns the path
+/// they settled on: `None` means they changed their mind. A file that is already there
+/// was asked about by the window, and the user said it is to be replaced.
 #[cfg(target_os = "macos")]
-fn choose(script: &[&str]) -> Result<Vec<PathBuf>, String> {
+pub fn choose_save(name: &str, folder: Option<&Path>) -> Result<Option<PathBuf>, String> {
+    let mut args = vec![std::ffi::OsStr::new(name)];
+    args.extend(folder.map(Path::as_os_str));
+    choose(SAVE_SCRIPT, &args, SAVING).map(|mut paths| paths.pop())
+}
+
+#[cfg(windows)]
+pub fn choose_save(name: &str, folder: Option<&Path>) -> Result<Option<PathBuf>, String> {
+    let folder = folder.map(|folder| folder.display().to_string());
+    windows::choose(&windows::save_script(SAVE_TITLE, name, folder.as_deref()), SAVING).map(|mut paths| paths.pop())
+}
+
+#[cfg(target_os = "linux")]
+pub fn choose_save(name: &str, folder: Option<&Path>) -> Result<Option<PathBuf>, String> {
+    crate::xdg::choose_save(SAVE_TITLE, name, folder)
+}
+
+/// Runs `script` and waits for the user. `what` is what its window is for, in the words
+/// of a line that says it did not open.
+#[cfg(target_os = "macos")]
+fn choose(script: &[&str], args: &[&std::ffi::OsStr], what: &str) -> Result<Vec<PathBuf>, String> {
     let mut command = Command::new("osascript");
     for line in script {
         command.arg("-e").arg(line);
     }
     let output = command
+        .args(args)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
-        .map_err(|_| "Não consegui abrir a janela para escolher arquivos.".to_owned())?;
+        .map_err(|_| format!("Não consegui abrir a janela para {what}."))?;
     if !output.status.success() {
-        return Err("O macOS não abriu a janela para escolher arquivos.".to_owned());
+        return Err(format!("O macOS não abriu a janela para {what}."));
     }
     Ok(parse(&String::from_utf8_lossy(&output.stdout)))
 }
@@ -136,16 +191,57 @@ mod windows {
         )
     }
 
-    /// Runs the script and waits for the user.
+    /// The script that shows the dialog for saving and prints the path the user settled
+    /// on. It starts from `name` in `folder`, gives a name left without an ending the one
+    /// of `name`, and asks before a file that is there is replaced.
+    pub fn save_script(title: &str, name: &str, folder: Option<&str>) -> String {
+        let folder = folder
+            .map(|folder| format!("$dialog.InitialDirectory = {}\n", powershell::quoted(folder)))
+            .unwrap_or_default();
+        let ending = name
+            .rsplit_once('.')
+            .map(|(_, ending)| ending)
+            .filter(|ending| !ending.is_empty() && ending.len() <= 8 && ending.chars().all(char::is_alphanumeric));
+        let kind = ending
+            .map(|ending| {
+                let filter = format!("Arquivo {} (*.{ending})|*.{ending}|Todos os arquivos|*.*", ending.to_uppercase());
+                format!(
+                    "$dialog.Filter = {}\n$dialog.DefaultExt = {}\n$dialog.AddExtension = $true\n",
+                    powershell::quoted(&filter),
+                    powershell::quoted(ending)
+                )
+            })
+            .unwrap_or_default();
+        format!(
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n\
+             Add-Type -AssemblyName System.Windows.Forms\n\
+             $owner = New-Object System.Windows.Forms.Form -Property @{{ TopMost = $true; ShowInTaskbar = $false }}\n\
+             $dialog = New-Object System.Windows.Forms.SaveFileDialog\n\
+             $dialog.Title = {title}\n\
+             $dialog.FileName = {name}\n\
+             $dialog.OverwritePrompt = $true\n\
+             {folder}\
+             {kind}\
+             if ($dialog.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {{\n\
+             \x20   [Console]::Out.WriteLine($dialog.FileName)\n\
+             }}\n\
+             $owner.Dispose()\n",
+            title = powershell::quoted(title),
+            name = powershell::quoted(name),
+        )
+    }
+
+    /// Runs the script and waits for the user. `what` is what its window is for, in the
+    /// words of a line that says it did not open.
     #[cfg(windows)]
-    pub fn choose(script: &str) -> Result<Vec<PathBuf>, String> {
+    pub fn choose(script: &str, what: &str) -> Result<Vec<PathBuf>, String> {
         let output = powershell::command(script, true)
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .output()
-            .map_err(|_| "Não consegui abrir a janela para escolher arquivos.".to_owned())?;
+            .map_err(|_| format!("Não consegui abrir a janela para {what}."))?;
         if !output.status.success() {
-            return Err("O Windows não abriu a janela para escolher arquivos.".to_owned());
+            return Err(format!("O Windows não abriu a janela para {what}."));
         }
         Ok(parse(&String::from_utf8_lossy(&output.stdout)))
     }
@@ -165,11 +261,30 @@ mod windows {
             assert!(!many.contains("Filter"));
         }
 
+        #[test]
+        fn the_script_for_saving_starts_from_the_name_and_the_folder() {
+            let photo = save_script("Salvar como", "Foto d'Ana.jpg", Some(r"C:\Users\ana\Downloads"));
+            assert!(photo.contains("System.Windows.Forms.SaveFileDialog"));
+            assert!(photo.contains("$dialog.Title = 'Salvar como'"));
+            assert!(photo.contains("$dialog.FileName = 'Foto d''Ana.jpg'"), "{photo}");
+            assert!(photo.contains(r"$dialog.InitialDirectory = 'C:\Users\ana\Downloads'"));
+            assert!(photo.contains("$dialog.Filter = 'Arquivo JPG (*.jpg)|*.jpg|Todos os arquivos|*.*'"));
+            assert!(photo.contains("$dialog.DefaultExt = 'jpg'"));
+            assert!(photo.contains("$dialog.OverwritePrompt = $true"), "the dialog asks before replacing a file");
+            assert!(photo.contains("WriteLine($dialog.FileName)"));
+            // No folder known, and a name with nothing that says what kind of file it is.
+            let bare = save_script("Salvar como", "Arquivo", None);
+            assert!(!bare.contains("InitialDirectory") && !bare.contains("Filter") && !bare.contains("DefaultExt"));
+            assert!(bare.contains("$dialog.FileName = 'Arquivo'"));
+        }
+
         #[cfg(windows)]
         #[test]
         fn the_scripts_parse() {
             powershell::assert_parses(&script("Escolha o que enviar", None, true));
             powershell::assert_parses(&script("Som", Some(SOUNDS), false));
+            powershell::assert_parses(&save_script("Salvar como", "Foto d'Ana.jpg", Some(r"C:\Users\ana\Downloads")));
+            powershell::assert_parses(&save_script("Salvar como", "Arquivo", None));
         }
     }
 }
@@ -200,7 +315,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     fn the_scripts_compile() {
         let out = tempfile::tempdir().unwrap();
-        for script in [SCRIPT, SOUND_SCRIPT] {
+        for script in [SCRIPT, SOUND_SCRIPT, SAVE_SCRIPT] {
             let mut command = Command::new("osacompile");
             for line in script {
                 command.arg("-e").arg(line);

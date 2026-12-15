@@ -12,7 +12,7 @@
 //! of a hundred events costs one read.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use zapspace_core::{AccountHandle, Event, Focus, FolderChange, Problem, StatusReach, Workspace};
@@ -29,7 +29,7 @@ use crate::attach::{self, Attach, Dispatch, FromLibrary, MAX_ITEMS, Shelf, Sourc
 use crate::desk::{Alert, Counts};
 use crate::faces::Faces;
 use crate::format::{self, Clock};
-use crate::open::{MediaKey, Next, Opened, Want};
+use crate::open::{MediaKey, Next, Opened, SaveAsk, Want};
 use crate::record::Recording;
 use crate::service::{self, Older, Place, Pressing, Service};
 use crate::thread::{Change, Thread};
@@ -111,6 +111,9 @@ pub enum Msg {
         item: u64,
         path: Option<PathBuf>,
     },
+    /// The system's window for saving a file closed: where the copy is, `None` when the
+    /// user gave up, or what to tell them when it could not be made.
+    SavedAs(Result<Option<PathBuf>, String>),
     /// The page of an address in the status being written, or `None` when it has none
     /// that could be shown.
     LinkPreview {
@@ -710,6 +713,13 @@ pub struct Model {
     pub status_draft: Option<StatusDraft>,
     /// Pages to bring for it, until the window hands them over.
     link_asks: Vec<LinkAsk>,
+    /// Files to be saved where the user says, until the window opens the system's window
+    /// for each.
+    save_asks: Vec<SaveAsk>,
+    /// The system's window for saving is open.
+    saving_as: bool,
+    /// The folder it opens in: Downloads, then wherever the last file went.
+    save_folder: Option<PathBuf>,
     /// Work for the background worker that the window has not handed over yet.
     tasks: Vec<Task>,
     /// What only some services have: who is writing, the history asked from the service,
@@ -803,6 +813,9 @@ impl Model {
             status_reach: HashMap::new(),
             status_draft: None,
             link_asks: Vec::new(),
+            save_asks: Vec::new(),
+            saving_as: false,
+            save_folder: None,
             tasks: Vec::new(),
             service: Service::default(),
             renamed: Vec::new(),
@@ -935,6 +948,7 @@ impl Model {
             Msg::Event(event) => self.on_event(event),
             Msg::Resync => self.resync(),
             Msg::Notice(text) => self.notice = Some(text),
+            Msg::SavedAs(outcome) => self.saved_as(outcome),
             Msg::Picked { target, paths, stickers } => {
                 self.attach.picking = false;
                 self.attach.stickers_next = stickers && !paths.is_empty();
@@ -1423,6 +1437,7 @@ impl Model {
                     Next::LoadPicture { key, path } => self.tasks.push(Task::Picture { key, path }),
                     Next::PrepareSound { key, path } => self.tasks.push(Task::Sound { key, path }),
                     Next::Save { from, name } => self.tasks.push(Task::Save { from, name }),
+                    Next::SaveAs { from, name } => self.ask_save_as(from, &name),
                     Next::Keep { path } => {
                         self.tasks.push(Task::KeepSticker { workspace: self.workspace.clone(), path });
                     }
@@ -2917,6 +2932,43 @@ impl Model {
         std::mem::take(&mut self.link_asks)
     }
 
+    /// The files to be saved where the user says, that have piled up since the last call.
+    pub fn take_save_asks(&mut self) -> Vec<SaveAsk> {
+        std::mem::take(&mut self.save_asks)
+    }
+
+    /// The file at `from` is to be saved where the user says: the system's window for
+    /// that is asked for, starting from `name`. One at a time.
+    fn ask_save_as(&mut self, from: PathBuf, name: &str) {
+        if std::mem::replace(&mut self.saving_as, true) {
+            self.notice = Some("A janela de salvar já está aberta: termine ou cancele nela primeiro.".to_owned());
+            return;
+        }
+        let folder = self.save_folder.clone().or_else(crate::open::downloads);
+        self.save_asks.push(SaveAsk { name: crate::open::suggested_name(&from, name), from, folder });
+    }
+
+    /// The system's window for saving closed.
+    fn saved_as(&mut self, outcome: Result<Option<PathBuf>, String>) {
+        self.saving_as = false;
+        match outcome {
+            // The user gave up: nothing happened, and nothing is said.
+            Ok(None) => {}
+            Ok(Some(path)) => {
+                let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+                let folder = path.parent().filter(|folder| !folder.as_os_str().is_empty());
+                let place = folder.and_then(|folder| folder.file_name()).map(|folder| folder.to_string_lossy());
+                self.notice = Some(match place {
+                    Some(place) => format!("Salvo como \"{name}\" na pasta \"{place}\"."),
+                    None => format!("Salvo como \"{name}\"."),
+                });
+                // The next one starts where this one went.
+                self.save_folder = folder.map(Path::to_owned);
+            }
+            Err(text) => self.notice = Some(text),
+        }
+    }
+
     /// Takes a status of `account` back: one that went out, for everybody who got it;
     /// one still on its way or that failed is simply dropped.
     pub fn remove_status(&mut self, account: AccountId, message: &Message) {
@@ -3659,6 +3711,14 @@ impl Model {
     pub fn save_viewed(&mut self) {
         if let Some(viewer) = &self.opened.viewer {
             self.tasks.push(Task::Save { from: viewer.path.clone(), name: viewer.name.clone() });
+        }
+    }
+
+    /// Copies the picture or the film on show to where the user says.
+    pub fn save_viewed_as(&mut self) {
+        if let Some((from, name)) = self.opened.viewer.as_ref().map(|viewer| (viewer.path.clone(), viewer.name.clone()))
+        {
+            self.ask_save_as(from, &name);
         }
     }
 
@@ -4681,6 +4741,89 @@ mod tests {
         assert!(matches!(fixture.model.speech, Stage::Quiet) && !fixture.model.speech_shown);
         assert!(fixture.model.notice.as_deref().is_some_and(|notice| notice.contains("demonstração")));
         assert!(fixture.model.scribe.needs_model());
+    }
+
+    #[test]
+    fn saving_where_the_user_says_asks_for_one_window_at_a_time_and_remembers_the_folder() {
+        use zapspace_model::{MediaInfo, MessageKind};
+
+        use crate::open::Viewer;
+
+        let mut fixture = Fixture::new();
+        fixture.settle();
+        let model = &mut fixture.model;
+        let account = model.tabs[EMPRESA].handle.id();
+        let key = MediaKey { account, chat: jid(ANA), id: MessageId::new("3EB0AAAA"), part: MediaPart::Main };
+        let photo = PathBuf::from("/tmp/viewing/0123abcd-a.jpg");
+        model.opened.viewer = Some(Viewer {
+            key: key.clone(),
+            path: photo.clone(),
+            name: "Foto do ZapSpace".into(),
+            image: None,
+            failed: false,
+            film: false,
+        });
+
+        // From the viewer: the file is here, the window is asked for at once, in Downloads.
+        model.save_viewed_as();
+        let asked = model.take_save_asks();
+        let downloads = crate::open::downloads();
+        assert_eq!(asked, [SaveAsk { from: photo.clone(), name: "Foto do ZapSpace.jpg".into(), folder: downloads }]);
+        assert!(model.take_tasks().is_empty(), "nothing is copied until the user says where");
+        // While it is open, another is not asked for, and a line says why.
+        model.save_viewed_as();
+        assert!(model.take_save_asks().is_empty());
+        assert!(model.notice.take().is_some_and(|text| text.contains("já está aberta")));
+
+        // The user gave up: nothing is said, and the next one opens.
+        model.apply(Msg::SavedAs(Ok(None)));
+        assert_eq!(model.notice, None);
+        model.save_viewed_as();
+        assert_eq!(model.take_save_asks().len(), 1);
+
+        // Saved: a line says under what name and where, and the next window starts there.
+        let fotos = std::env::temp_dir().join("Fotos da praia");
+        model.apply(Msg::SavedAs(Ok(Some(fotos.join("Praia.jpg")))));
+        assert_eq!(model.notice.take().as_deref(), Some("Salvo como \"Praia.jpg\" na pasta \"Fotos da praia\"."));
+
+        // From the menu of a message: the file is brought first, then the window is asked for.
+        let voice = Message {
+            id: key.id.clone(),
+            chat: jid(ANA),
+            sender: jid(ANA),
+            sender_name: None,
+            from_me: false,
+            timestamp: Timestamp::now(),
+            kind: MessageKind::Voice,
+            text: None,
+            status: DeliveryStatus::Delivered,
+            edited: false,
+            forwarded: false,
+            media: Some(MediaInfo { duration_ms: 4000, ..MediaInfo::default() }),
+            raw: None,
+            quote: None,
+            extra: None,
+        };
+        assert!(model.opened.ask(key.clone(), Want::SaveAs, &voice));
+        assert!(model.take_save_asks().is_empty(), "not before the file is here");
+        let sound = PathBuf::from("/tmp/viewing/9f-a.ogg");
+        model.apply(Msg::Event(Event::MediaFetched {
+            account,
+            chat: jid(ANA),
+            message: key.id.clone(),
+            part: MediaPart::Main,
+            outcome: Ok(sound.clone()),
+        }));
+        assert_eq!(
+            model.take_save_asks(),
+            [SaveAsk { from: sound, name: "Nota de voz do ZapSpace.ogg".into(), folder: Some(fotos) }]
+        );
+
+        // A copy that could not be made is told as it came, and the way is free again.
+        model.apply(Msg::SavedAs(Err("Não foi possível salvar: não consegui gravar na pasta \"Fotos\".".into())));
+        assert!(model.notice.take().is_some_and(|text| text.contains("não consegui gravar")));
+        model.save_viewed_as();
+        assert_eq!(model.take_save_asks().len(), 1);
     }
 
     #[test]

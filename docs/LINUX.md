@@ -35,7 +35,7 @@ A chave fica no chaveiro do sistema, e não junto com as conversas. Sem o chavei
 - **Chamadas.** Chamadas de voz e de vídeo funcionam, com a webcam do computador (a embutida do notebook ou uma USB). O vídeo é codificado em H.264, como no Mac. Se a câmera não abrir, o ZapSpace avisa e a ligação segue com voz. O microfone passa pelo mesmo cancelamento de eco, redução de ruído e controle de volume do Mac.
 - **Atalhos.** Use **Ctrl** onde o [guia de uso](GUIA.md) diz **⌘**.
 - **Notificações.** Aparecem como as de qualquer aplicativo, e clicar numa delas abre a conversa. Na dock do Ubuntu, o ícone mostra quantas conversas têm mensagem não lida.
-- **Escolher arquivos.** A janela de escolha usa o `zenity`, que vem no Ubuntu (no KDE, o `kdialog`). Se ela não abrir, instale o zenity com `sudo apt install zenity`.
+- **Escolher arquivos e salvar.** A janela de escolher anexos e a de **Salvar como…** usam o `zenity`, que vem no Ubuntu (no KDE, o `kdialog`). Se ela não abrir, instale o zenity com `sudo apt install zenity`.
 
 ## Se algo não funcionar
 

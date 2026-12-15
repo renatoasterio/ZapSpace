@@ -619,6 +619,9 @@ impl eframe::App for ZapApp {
         if self.drop_hover {
             self.drop_overlay(&ctx);
         }
+        for ask in self.model.take_save_asks() {
+            self.start_save_window(ask);
+        }
         // Whatever the user did above may have asked the worker for something.
         self.worker.submit(self.model.take_tasks());
         for ask in self.model.take_link_asks() {
@@ -647,6 +650,24 @@ impl ZapApp {
         if spawned.is_err() {
             self.model.attach.picking = false;
             self.model.notice = Some("Não consegui abrir a janela para escolher arquivos.".to_owned());
+        }
+    }
+
+    /// Opens the system's window for saving a file, and copies the file of `ask` to where
+    /// the user says in it. The window is another process and takes as long as the user
+    /// does: a thread of its own waits for it, and this one goes on drawing.
+    fn start_save_window(&mut self, ask: crate::open::SaveAsk) {
+        // A script is at the controls: there is nobody to answer a window of the system.
+        if self.model.opened.quiet {
+            self.model.apply(Msg::SavedAs(Ok(None)));
+            return;
+        }
+        let control = self.control.clone();
+        let spawned = std::thread::Builder::new().name("zapspace-save".into()).spawn(move || {
+            control.post(Msg::SavedAs(crate::open::save_where_asked(&ask, picker::choose_save)));
+        });
+        if spawned.is_err() {
+            self.model.apply(Msg::SavedAs(Err("Não consegui abrir a janela para escolher onde salvar.".to_owned())));
         }
     }
 

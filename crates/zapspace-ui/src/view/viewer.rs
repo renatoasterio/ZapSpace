@@ -9,8 +9,9 @@
 //! many is on show.
 //!
 //! A right click on what is on show opens its menu: copy the picture, as a picture, for
-//! other programs (Command-C does the same), or send the message it came in on to other
-//! chats.
+//! other programs (Command-C does the same), send the message it came in on to other
+//! chats, or save the file, in the Downloads folder or where the user says. The top has
+//! the two ways of saving too.
 //!
 //! It covers the window until it is closed: with Escape, with its button, or with a click
 //! beside the picture. The picture is one texture, made when the file is opened and dropped
@@ -28,7 +29,7 @@ use super::icons::{self, Icon};
 use super::{menu, paint};
 use crate::film::Film;
 use crate::fonts;
-use crate::open::MediaKey;
+use crate::open::{MediaKey, Want};
 use crate::state::Model;
 use crate::theme::Palette;
 
@@ -69,6 +70,7 @@ enum Outcome {
     Stay,
     Close,
     Save,
+    SaveAs,
     Forward(Box<Message>),
 }
 
@@ -179,20 +181,29 @@ pub fn show(ctx: &Context, model: &mut Model, state: &mut State) -> Option<Messa
                         Color32::WHITE,
                     );
                     let click = ui.interact(rect, ui.scope_id().with("picture"), Sense::click());
-                    if pixels.is_some() || forwardable.is_some() {
-                        menu::context(&click, &palette, menu::NARROW, |ui| {
-                            if pixels.is_some() && menu::item(ui, &palette, Icon::Copy, "Copiar imagem") {
-                                copy = true;
-                                ui.close();
-                            }
-                            if let Some(message) = &forwardable
-                                && menu::item(ui, &palette, Icon::Redo, "Encaminhar…")
-                            {
-                                outcome = Outcome::Forward(Box::new(message.clone()));
-                                ui.close();
-                            }
-                        });
-                    }
+                    menu::context(&click, &palette, menu::NARROW, |ui| {
+                        if pixels.is_some() && menu::item(ui, &palette, Icon::Copy, "Copiar imagem") {
+                            copy = true;
+                            ui.close();
+                        }
+                        if let Some(message) = &forwardable
+                            && menu::item(ui, &palette, Icon::Redo, "Encaminhar…")
+                        {
+                            outcome = Outcome::Forward(Box::new(message.clone()));
+                            ui.close();
+                        }
+                        if pixels.is_some() || forwardable.is_some() {
+                            menu::rule(ui, &palette);
+                        }
+                        if menu::item(ui, &palette, Icon::Download, Want::Save.verb()) {
+                            outcome = Outcome::Save;
+                            ui.close();
+                        }
+                        if menu::item(ui, &palette, Icon::Folder, Want::SaveAs.verb()) {
+                            outcome = Outcome::SaveAs;
+                            ui.close();
+                        }
+                    });
                     if is_film {
                         film_click = click.on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
                         if let Some(progress) = film_progress {
@@ -336,7 +347,11 @@ pub fn show(ctx: &Context, model: &mut Model, state: &mut State) -> Option<Messa
                 if ui.button("Fechar").clicked() {
                     outcome = Outcome::Close;
                 }
-                if ui.add_enabled(!failed || is_film, egui::Button::new("Salvar em Downloads")).clicked() {
+                // Read from the left: Downloads first, as in the menus.
+                if ui.add_enabled(!failed || is_film, egui::Button::new(Want::SaveAs.verb())).clicked() {
+                    outcome = Outcome::SaveAs;
+                }
+                if ui.add_enabled(!failed || is_film, egui::Button::new(Want::Save.verb())).clicked() {
                     outcome = Outcome::Save;
                 }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -433,6 +448,7 @@ pub fn show(ctx: &Context, model: &mut Model, state: &mut State) -> Option<Messa
             state.film = None;
         }
         Outcome::Save => model.save_viewed(),
+        Outcome::SaveAs => model.save_viewed_as(),
         Outcome::Forward(message) => {
             model.opened.viewer = None;
             model.opened.stepped = None;
