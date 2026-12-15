@@ -1,7 +1,7 @@
 //! The workspace: every account the user has, side by side.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
@@ -154,6 +154,11 @@ impl Workspace {
         Ok(Self { inner })
     }
 
+    /// The folder everything of the workspace is kept in.
+    pub fn root(&self) -> &Path {
+        &self.inner.config.root
+    }
+
     /// The sticker library: one for the whole workspace, whatever the account a
     /// sticker is sent from. Encrypted like the archives, under a key of its own.
     /// It is opened on first use; the calls on it touch the disk, so make them
@@ -230,8 +235,14 @@ impl Workspace {
         if self.inner.backends.of(channel).is_none() {
             return Err(CoreError::NoSuchChannel);
         }
-        let record =
-            AccountRecord { id: AccountId::new(), label: label.trim().to_owned(), color, channel, sound: None };
+        let record = AccountRecord {
+            id: AccountId::new(),
+            label: label.trim().to_owned(),
+            color,
+            channel,
+            sound: None,
+            transcribe: false,
+        };
         lock(&self.inner.state).registry.add(record.clone())?;
 
         let (handle, actor) = match self.inner.build(&record, pair_phone, credential) {
@@ -317,6 +328,17 @@ impl Workspace {
         let handle = self.account(id).ok_or(CoreError::NoSuchAccount)?;
         lock(&self.inner.state).registry.set_sound(id, sound)?;
         let profile = handle.shared.change_profile(|profile| profile.sound = sound.map(str::to_owned));
+        self.inner.emit(Event::ProfileChanged(profile));
+        Ok(())
+    }
+
+    /// Has what is said in the voice notes and audios that arrive for an account written
+    /// down by itself, or not any more. It is kept with the label and the colour; the
+    /// writing down is the window's (see [`Event::SoundArrived`]).
+    pub fn set_transcribe(&self, id: AccountId, on: bool) -> Result<(), CoreError> {
+        let handle = self.account(id).ok_or(CoreError::NoSuchAccount)?;
+        lock(&self.inner.state).registry.set_transcribe(id, on)?;
+        let profile = handle.shared.change_profile(|profile| profile.transcribe = on);
         self.inner.emit(Event::ProfileChanged(profile));
         Ok(())
     }
@@ -458,6 +480,7 @@ fn load_profile(record: &AccountRecord, archive: &Archive) -> AccountProfile {
         push_name: meta("profile.push_name"),
         business: meta("profile.business").as_deref() == Some("1"),
         sound: record.sound.clone(),
+        transcribe: record.transcribe,
         address: meta("profile.address").map(zapspace_model::Jid::from),
     }
 }

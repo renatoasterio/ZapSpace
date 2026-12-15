@@ -22,6 +22,8 @@ use zapspace_wa::Sponsored;
 
 use super::extras;
 use super::icons::{self, Icon};
+use super::linkcard;
+use super::markbox;
 use super::media::{self, Movers, Previews, Thumbs};
 use super::menu;
 use super::paint;
@@ -64,6 +66,8 @@ const VIEWS_MARK: f32 = 26.0;
 /// What the conversation remembers between frames.
 #[derive(Default)]
 pub struct View {
+    /// The signs that dress the words of the text box: what was read of them, and what is selected.
+    signs: markbox::Signs,
     key: Option<(AccountId, Jid)>,
     /// The bubble width the row heights were measured for.
     wrap: f32,
@@ -109,6 +113,19 @@ pub struct View {
     command_chosen: usize,
     /// The user closed the list of commands: it stays closed while this "/" is written.
     command_closed: bool,
+    /// The page of the address in the box, as it is drawn over it.
+    page: Option<PageStrip>,
+}
+
+/// What is shown of the page that goes with the message being written: copied once from
+/// what was brought, with its picture as a texture, until another page takes its place.
+struct PageStrip {
+    /// The asking that brought it: another page has another number.
+    serial: u64,
+    title: String,
+    line: Option<String>,
+    address: String,
+    picture: Option<egui::TextureHandle>,
 }
 
 /// A message pulled to the right is answered: with the mouse held down on it, or with two
@@ -977,6 +994,24 @@ fn composer(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, 
     let online = who.link.is_online();
     let mut send = false;
     let mut action = None;
+    // The page of the address in the words: looked after here, drawn over the box below.
+    if let Some(wait) = model.tend_draft_link() {
+        ui.ctx().request_repaint_after(wait);
+    }
+    match model.draft_page() {
+        Some((serial, _)) if view.page.as_ref().is_some_and(|page| page.serial == serial) => {}
+        Some((serial, preview)) => {
+            view.page = Some(PageStrip {
+                serial,
+                title: preview.title.clone(),
+                line: preview.description.clone(),
+                address: preview.url.clone(),
+                picture: linkcard::texture(ui.ctx(), "draft-page", preview),
+            });
+        }
+        None => view.page = None,
+    }
+    let mut drop_page = false;
     // What is being made ready for this chat: it is read before the box takes hold of the model.
     let preparing: Vec<(u64, String)> = model
         .attach_target()
@@ -1068,9 +1103,18 @@ fn composer(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, 
                     let edge = Rect::from_min_size(block.min, vec2(3.5, QUOTE_HEIGHT));
                     painter.rect_filled(edge, egui::CornerRadius { nw: 7, sw: 7, ne: 0, se: 0 }, who.color);
                     let inner = room - QUOTE_INSET - 8.0;
-                    let wrote = format!("Respondendo a {}", replying.who);
+                    // One of a group, answered here in private, says which group.
+                    let wrote = match &replying.place {
+                        Some(place) => format!("Respondendo a {} · {place}", replying.who),
+                        None => format!("Respondendo a {}", replying.who),
+                    };
                     let wrote = painter.layout_job(one_line(wrote, fonts::semibold(12.5), who.color, inner));
-                    let said = one_line(quote_words(&replying.quote), fonts::regular(13.0), palette.weak, inner);
+                    let said = one_line(
+                        quote_words(&replying.quote, replying.plain.as_deref()),
+                        fonts::regular(13.0),
+                        palette.weak,
+                        inner,
+                    );
                     let said = painter.layout_job(said);
                     painter.galley(block.min + vec2(QUOTE_INSET, 5.0), wrote, palette.text);
                     painter.galley(block.min + vec2(QUOTE_INSET, 23.0), said, palette.weak);
@@ -1093,6 +1137,18 @@ fn composer(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, 
             // The attach and sticker buttons sit at the left of the box, the send button at its right.
             let at_left = if who.caps.stickers { 2.0 } else { 1.0 };
             let field_width = (ui.available_width() - (at_left + 1.0) * (button + gap)).max(120.0);
+            if let Some(page) = view.page.as_ref().filter(|_| !editing) {
+                // Over the box and as wide as it: what will go with the words.
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.add_space(at_left * (button + gap));
+                    let words =
+                        linkcard::Words { title: &page.title, line: page.line.as_deref(), address: &page.address };
+                    let picture = page.picture.as_ref();
+                    drop_page = linkcard::strip(ui, field_width, &words, picture, palette, "Enviar sem a prévia");
+                });
+                ui.add_space(6.0);
+            }
             // The pill is as tall as the send button when it holds one line, and grows with the text.
             let font = fonts::regular(15.0);
             let line = ui.painter().layout_no_wrap("Ag".to_owned(), font.clone(), palette.text).size().y;
@@ -1167,6 +1223,14 @@ fn composer(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, 
                                         view.command_closed = true;
                                     }
                                 }
+                                // The keys that dress what is selected, and the one that goes on
+                                // with a list, are taken before the box sees them too.
+                                let mut signs = std::mem::take(&mut view.signs);
+                                wrote |= signs.keys(ui, draft, most, Modifiers::SHIFT);
+                                let size = font.size;
+                                let mut dressed = |ui: &Ui, text: &dyn egui::TextBuffer, wrap: f32| {
+                                    signs.layout(ui, text.as_str(), wrap, size, palette)
+                                };
                                 let mut edit = TextEdit::multiline(&mut *draft)
                                     .id_salt("composer_text")
                                     .font(font)
@@ -1174,6 +1238,7 @@ fn composer(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, 
                                     .desired_rows(1)
                                     .desired_width(f32::INFINITY)
                                     .frame(egui::Frame::NONE)
+                                    .layouter(&mut dressed)
                                     .return_key(Some(KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter)));
                                 if let Some(most) = most {
                                     edit = edit.char_limit(most);
@@ -1181,6 +1246,9 @@ fn composer(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, 
                                 let output = edit.show(ui);
                                 let response = output.response.response;
                                 wrote |= response.changed();
+                                // The right click on the box: the same, from a menu.
+                                wrote |= signs.menu(ui, &response, draft, most, palette);
+                                view.signs = signs;
                                 if let Some(index) = view.point_cursor.take() {
                                     let cursor = egui::text::CCursor::new(index);
                                     let mut state = output.state;
@@ -1407,6 +1475,11 @@ fn composer(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, 
     }
     if cancel_reply {
         model.replying = None;
+        view.focus_composer = true;
+    }
+    if drop_page {
+        model.drop_draft_page();
+        view.page = None;
         view.focus_composer = true;
     }
     for person in pointed {
@@ -1661,6 +1734,8 @@ struct Bubble<'a> {
     media: Option<media::Plan<'a>>,
     /// What takes the place of the text of a shared contact: its card.
     contact: Option<ContactCard>,
+    /// The page of the address in the words, over them.
+    page: Option<linkcard::Card>,
     /// The message is a picture and nothing else, so its time is written on the picture.
     stamped: bool,
     /// The message is a sound and nothing else, so its time shares the line that says how long it is.
@@ -1707,19 +1782,53 @@ impl<'a> Bubble<'a> {
             let who = row.quote_who.clone().unwrap_or_default();
             (
                 painter.layout_job(one_line(who, fonts::semibold(12.5), palette.link(), room)),
-                painter.layout_job(one_line(quote_words(quote), fonts::regular(13.0), palette.weak, room)),
+                painter.layout_job(one_line(
+                    quote_words(quote, row.quote_plain.as_deref()),
+                    fonts::regular(13.0),
+                    palette.weak,
+                    room,
+                )),
             )
         });
         let quote_room = if quote.is_some() { QUOTE_HEIGHT + QUOTE_GAP } else { 0.0 };
         let quote_width =
             quote.as_ref().map_or(0.0, |(who, said)| who.size().x.max(said.size().x).max(110.0) + QUOTE_INSET + 8.0);
-        // The words of a contact card are its name and number: the card says them.
-        let words = message.text.as_deref().filter(|text| !text.is_empty() && contact.is_none());
+        // The page of the address in the words, when the message went or came with one.
+        let link = extra
+            .and_then(|extra| extra.link.as_deref())
+            .filter(|_| message.kind == MessageKind::Text && media.is_none());
+        let page = link.map(|link| linkcard::Card::build(painter, link, inner, palette));
+        // The words of a contact card are its name and number: the card says them. Words
+        // that are an address and nothing else are said by the card of its page.
+        let words = message
+            .text
+            .as_deref()
+            .filter(|text| !text.is_empty() && contact.is_none())
+            .filter(|text| link.is_none_or(|link| text.trim() != link.url));
         // Words the service dressed say themselves what is an address; in the others it is looked for.
         let spans = extra.map(|extra| extra.spans.as_slice()).filter(|spans| !spans.is_empty());
-        let links = if spans.is_some() { Vec::new() } else { words.map(format::links).unwrap_or_default() };
+        // Words with signs typed to dress them were read when the message came: what is
+        // laid out is the words without the signs, with their addresses already marked.
+        let typed = row.typed.as_ref().filter(|_| spans.is_none());
+        let links = match (spans, typed) {
+            (None, None) => words.map(format::links).unwrap_or_default(),
+            _ => Vec::new(),
+        };
         let (mut taps, mut quotes) = (Vec::new(), Vec::new());
         let body = words.map(|text| {
+            if let Some(typed) = typed {
+                // People pointed at are found where they are among the words without signs.
+                let people: Vec<_> = row
+                    .mentions
+                    .iter()
+                    .filter(|span| text.get((*span).clone()).is_some())
+                    .map(|span| typed.place(span.start)..typed.place(span.end))
+                    .collect();
+                let dressed = extras::dressed_pointing(&typed.text, &typed.spans, &people, false, BODY, inner, palette);
+                taps = dressed.taps;
+                quotes = dressed.quotes;
+                return painter.layout_job(dressed.job);
+            }
             if let Some(spans) = spans {
                 let dressed = extras::dressed(text, spans, row.revealed, BODY, inner, palette);
                 taps = dressed.taps;
@@ -1762,6 +1871,11 @@ impl<'a> Bubble<'a> {
             }
             job.append(&text[at..], 0.0, plain);
             painter.layout_job(job)
+        });
+        // What is said in a sound, written down here, goes where its words would be.
+        let body = body.or_else(|| {
+            let sound = media.as_ref().is_some_and(media::Plan::is_sound);
+            said_words(painter, row, inner, palette).filter(|_| sound)
         });
         // Who signed a post of a channel, and how many saw it, go with its time.
         let signature = extra.and_then(|extra| extra.signature.as_deref()).filter(|name| !name.trim().is_empty());
@@ -1814,6 +1928,7 @@ impl<'a> Bubble<'a> {
                     .fold(0.0, f32::max);
                 let widest = media.as_ref().map_or(widest, |plan| widest.max(plan.size.x)).max(quote_width.min(inner));
                 let widest = contact.as_ref().map_or(widest, |card| widest.max(card.width));
+                let widest = page.as_ref().map_or(widest, |card| widest.max(card.size.x));
                 let widest = forwarded.as_ref().map_or(widest, |galley| widest.max(FORWARDED_MARK + galley.size().x));
                 let content = match (inline, last_line) {
                     (true, Some(end)) => widest.max(end + 10.0 + foot),
@@ -1838,6 +1953,9 @@ impl<'a> Bubble<'a> {
                 if let Some(card) = &contact {
                     height += CARD_HEAD + if card.phone.is_some() { CARD_BUTTON } else { 0.0 };
                 }
+                if let Some(card) = &page {
+                    height += card.size.y + linkcard::GAP;
+                }
                 if !inline && !tucked {
                     height += time.size().y + 1.0;
                 }
@@ -1861,6 +1979,7 @@ impl<'a> Bubble<'a> {
             inline,
             media,
             contact,
+            page,
             stamped,
             tucked,
             size,
@@ -1875,6 +1994,26 @@ impl<'a> Bubble<'a> {
             + if row.reactions.is_empty() { 0.0 } else { REACTIONS_ROOM }
             + self.buttons_room
     }
+}
+
+/// What is said in the sound of `row`, as it was written down here, under a word that says
+/// nobody typed it; or that it is being written down right now. `None` for a row that has
+/// neither.
+fn said_words(painter: &Painter, row: &Row, inner: f32, palette: &Palette) -> Option<Arc<Galley>> {
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = inner;
+    match &row.transcript {
+        Some(words) => {
+            let heading = if row.transcribing { "Transcrevendo de novo…\n" } else { "Transcrição\n" };
+            job.append(heading, 0.0, egui::TextFormat::simple(fonts::medium(11.0), palette.weak));
+            job.append(words, 0.0, egui::TextFormat::simple(fonts::regular(BODY), palette.text));
+        }
+        None if row.transcribing => {
+            job.append("Transcrevendo…", 0.0, egui::TextFormat::simple(fonts::regular(BODY - 1.0), palette.weak));
+        }
+        None => return None,
+    }
+    Some(painter.layout_job(job))
 }
 
 /// The card of a shared contact: a face, the name and the number, and under them a line
@@ -1986,8 +2125,8 @@ pub(super) fn one_line(text: String, font: egui::FontId, color: Color32, room: f
 }
 
 /// What a quote says on its one line: the words, or what kind of thing it was.
-fn quote_words(quote: &zapspace_model::Quote) -> String {
-    let words = quote.text.split_whitespace().collect::<Vec<_>>().join(" ");
+fn quote_words(quote: &zapspace_model::Quote, plain: Option<&str>) -> String {
+    let words = plain.unwrap_or(&quote.text).split_whitespace().collect::<Vec<_>>().join(" ");
     let kind = format::kind_label(quote.kind);
     match (words.is_empty(), kind.is_empty()) {
         (false, true) => words,
@@ -2010,6 +2149,8 @@ struct Around<'a> {
     promo: Option<&'a Sponsored>,
     /// The button of a program that waits for its answer: its message and its bytes.
     waits: Option<(MessageId, Vec<u8>)>,
+    /// What is said in a sound can be written down here (see [`crate::scribe`]).
+    scribe: bool,
 }
 
 fn messages(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, who: &Who) {
@@ -2059,7 +2200,11 @@ fn messages(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, 
             .as_ref()
             .filter(|pressing| view.key.as_ref() == Some(&pressing.place))
             .map(|pressing| (pressing.message.clone(), pressing.data.clone())),
+        scribe: model.scribe.can(),
     };
+    // The sounds of this chat that are being written down: their rows say so.
+    let listening =
+        model.thread.as_ref().map(|thread| model.scribe.busy_in(thread.account, &thread.chat)).unwrap_or_default();
     let tail = around
         .promo
         .map_or(0.0, |post| extras::PROMO_GAP + extras::Promo::build(ui.painter(), post, max_width, palette).size.y);
@@ -2082,6 +2227,7 @@ fn messages(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, 
     {
         let painter = ui.painter().clone();
         for (index, row) in thread.rows_mut().iter_mut().enumerate() {
+            row.transcribing = !listening.is_empty() && listening.contains(&row.message.id);
             let key = row.layout_key();
             if row.height <= 0.0 || row.measured_key != key {
                 let before = row.height;
@@ -2223,6 +2369,7 @@ fn messages(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, 
             RowAct::Open(message, part, want) => model.open_media(&message, part, want),
             RowAct::Seek(message, part, to) => model.seek_media(&message, part, to),
             RowAct::Speed => model.opened.next_speed(),
+            RowAct::Transcribe(message) => model.transcribe_media(&message),
             RowAct::Retry(id) => {
                 model.retry_send(&id);
                 view.stick = true;
@@ -2235,12 +2382,14 @@ fn messages(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, 
             }
             RowAct::Revoke(id) => model.ask_revoke(vec![id]),
             RowAct::Preview(id) => model.preview_sticker(&id),
+            RowAct::PagePicture(id) => model.want_link_picture(&id),
             RowAct::React(id, emoji) => model.react(&id, emoji),
             RowAct::Ask(asked) => view.asked = Some(asked),
             RowAct::Reply(id) => {
                 model.begin_reply(&id);
                 view.focus_composer = true;
             }
+            RowAct::ReplyPrivately(id) => view.focus_composer |= model.reply_privately(&id),
             RowAct::Jump(id) => model.show_message(&id),
             RowAct::Pick(id) => model.toggle_pick(&id),
             RowAct::ChatWith(phone) => model.chat_with_card(&phone),
@@ -2427,6 +2576,8 @@ enum RowAct {
     Seek(Box<Message>, MediaPart, f32),
     /// Play the sound that plays, and the ones after it, faster.
     Speed,
+    /// Write down what is said in the sound of this message.
+    Transcribe(Box<Message>),
     /// Send again one that failed.
     Retry(MessageId),
     /// Throw away one that failed.
@@ -2439,12 +2590,16 @@ enum RowAct {
     Revoke(MessageId),
     /// Bring the file of a sticker or a photo that has no picture, to show it.
     Preview(MessageId),
+    /// Bring the picture of the page that came with its words.
+    PagePicture(MessageId),
     /// Answer one with an emoji, or take the answer back.
     React(MessageId, Option<&'static str>),
     /// Something the window opens a sheet for.
     Ask(Asked),
     /// Make the next text an answer to this one.
     Reply(MessageId),
+    /// Answer it in the chat with whoever wrote it, not in the group it is in.
+    ReplyPrivately(MessageId),
     /// Go to the message this one answers.
     Jump(MessageId),
     /// Pick it to be sent on with others, or let go of it.
@@ -2654,6 +2809,7 @@ fn draw_rows(
             inline,
             mut media,
             contact,
+            page,
             stamped,
             tucked,
             ..
@@ -2706,6 +2862,12 @@ fn draw_rows(
             Some((_, part)) => opened.busy_at(thread.account, &thread.chat, &message.id, part),
             None => Busy::Idle,
         };
+        // A sound that came with no words of its own can be written down, where that is done.
+        let sound = media.as_ref().is_some_and(media::Plan::is_sound);
+        let wordless = message.text.as_deref().is_none_or(str::is_empty);
+        let can_scribe = around.scribe && sound && wordless && by_default.is_some() && !row.transcribing;
+        let said = row.transcript.as_deref().filter(|_| sound && wordless);
+        let mut scribe_rect = None;
         let mut media_rect = None;
         if let Some(plan) = &media {
             let side = if picture { media::FRAME_PAD } else { PAD_X };
@@ -2747,6 +2909,14 @@ fn draw_rows(
                 if matches!(busy, Busy::Playing(_)) {
                     plan.paint_speed(&painter, palette, block, who.color, opened.speed());
                 }
+                // Until it is written down, the button that does it is on the card.
+                scribe_rect = plan
+                    .scribe_button(block)
+                    .filter(|button| can_scribe && said.is_none() && button.right() + 4.0 <= block.right() - reserve);
+                if let Some(button) = scribe_rect {
+                    let over = ui.input(|input| input.pointer.hover_pos()).is_some_and(|at| button.contains(at));
+                    plan.paint_scribe(&painter, palette, button, over);
+                }
                 card_bottom = block.bottom();
                 cursor += plan.size.y + media::CARD_GAP;
             }
@@ -2756,6 +2926,13 @@ fn draw_rows(
             let face = card.jid.as_ref().and_then(|jid| card_face(ui.ctx(), jid));
             card.paint_head(&painter, pos2(text_left, cursor), face);
             cursor += CARD_HEAD;
+        }
+        // The page of the address goes over the words; it is drawn further down, with its click.
+        let mut page_rect = None;
+        if let Some(card) = &page {
+            page_rect =
+                Some(Rect::from_min_size(pos2(text_left, cursor), vec2(rect.width() - 2.0 * PAD_X, card.size.y)));
+            cursor += card.size.y + linkcard::GAP;
         }
         let body_text = message.text.clone().filter(|text| !text.is_empty());
         let mut body_bottom = cursor;
@@ -2805,7 +2982,7 @@ fn draw_rows(
             let text = match &body_text {
                 Some(caption) if message.kind != MessageKind::Text => format!("{kind}: {caption}"),
                 Some(text) => text.clone(),
-                None => kind.to_owned(),
+                None => said.map_or_else(|| kind.to_owned(), |said| format!("{kind}, transcrição: {said}")),
             };
             let status =
                 if message.from_me { format!(". {}", format::status_text(message.status)) } else { String::new() };
@@ -2841,6 +3018,13 @@ fn draw_rows(
                     acts.push(RowAct::Reply(message.id.clone()));
                     ui.close();
                 }
+                // What somebody wrote in a group can be answered to them alone.
+                if zapspace_model::Quote::can_go_private(message)
+                    && menu::item(ui, palette, Icon::Person, "Responder no particular")
+                {
+                    acts.push(RowAct::ReplyPrivately(message.id.clone()));
+                    ui.close();
+                }
                 // What reached the server can be sent on to other chats.
                 if menu::item(ui, palette, Icon::Redo, "Encaminhar…") {
                     acts.push(RowAct::Ask(Asked::Forward(vec![message.clone()])));
@@ -2851,6 +3035,12 @@ fn draw_rows(
                 && menu::item(ui, palette, Icon::Copy, "Copiar texto")
             {
                 ui.ctx().copy_text(text.clone());
+                ui.close();
+            }
+            if let Some(said) = said
+                && menu::item(ui, palette, Icon::Copy, "Copiar transcrição")
+            {
+                ui.ctx().copy_text(said.to_owned());
                 ui.close();
             }
             if message.kind == MessageKind::Contact
@@ -2875,6 +3065,17 @@ fn draw_rows(
                     acts.push(RowAct::Open(Box::new(message.clone()), part, want));
                     ui.close();
                 }
+                if can_scribe
+                    && menu::item(
+                        ui,
+                        palette,
+                        Icon::Transcript,
+                        if said.is_some() { "Transcrever de novo" } else { "Transcrever áudio" },
+                    )
+                {
+                    acts.push(RowAct::Transcribe(Box::new(message.clone())));
+                    ui.close();
+                }
                 if part == MediaPart::StickerSound && menu::item(ui, palette, Icon::Photo, "Ver a figurinha") {
                     acts.push(RowAct::Open(Box::new(message.clone()), MediaPart::Main, Want::View));
                     ui.close();
@@ -2883,9 +3084,11 @@ fn draw_rows(
                     acts.push(RowAct::Open(Box::new(message.clone()), MediaPart::Main, Want::Keep));
                     ui.close();
                 }
-                if menu::item(ui, palette, Icon::ChevronDown, "Salvar em Downloads") {
-                    acts.push(RowAct::Open(Box::new(message.clone()), MediaPart::Main, Want::Save));
-                    ui.close();
+                for (icon, save) in [(Icon::Download, Want::Save), (Icon::Folder, Want::SaveAs)] {
+                    if menu::item(ui, palette, icon, save.verb()) {
+                        acts.push(RowAct::Open(Box::new(message.clone()), MediaPart::Main, save));
+                        ui.close();
+                    }
                 }
             }
             if message.from_me && message.status == DeliveryStatus::Pending {
@@ -2970,6 +3173,33 @@ fn draw_rows(
             let block = Rect::from_min_max(pos2(rect.left(), rect.bottom() - CARD_BUTTON), rect.max);
             card.paint_button(&painter, block, false, palette);
         }
+        // The page of the address is a button: it opens the address in the browser.
+        if let (Some(card), Some(block), Some(link)) =
+            (&page, page_rect, message.extra.as_ref().and_then(|extra| extra.link.as_deref()))
+        {
+            let picture = match &link.thumbnail {
+                Some(bytes) => previews.of_page(ui.ctx(), row.seq, bytes),
+                None => {
+                    // The service keeps the picture apart from the message: it is asked for it.
+                    if link.size.is_some() {
+                        later.push(RowAct::PagePicture(message.id.clone()));
+                    }
+                    None
+                }
+            };
+            let button = ui.interact(block, ui.make_persistent_id(("page", row.seq)), Sense::click());
+            let pointed = picked.is_none() && button.hovered();
+            card.paint(&painter, block, picture, pointed, palette);
+            menu::context(&button, palette, menu::WIDE, &mut menu);
+            if picked.is_none() {
+                let address = crate::state::to_open(&link.url);
+                button.widget_info(|| WidgetInfo::labeled(Role::Link, true, format!("Abrir {}", link.title)));
+                let button = button.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(address.as_str());
+                if button.clicked() {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(address));
+                }
+            }
+        }
         // The words are a target of their own: dragging over them selects text (Cmd+C copies
         // it), and a web address in them opens in the browser.
         if let Some((at, body)) = words {
@@ -3027,7 +3257,15 @@ fn draw_rows(
             let_go |= button.drag_stopped();
             button.widget_info(|| WidgetInfo::labeled(Role::Button, true, want.verb()));
             menu::context(&button, palette, menu::WIDE, &mut menu);
-            if button.clicked() {
+            // The button that has the sound written down is a place on its card.
+            let on_scribe = |at: Option<egui::Pos2>| {
+                at.is_some_and(|at| scribe_rect.is_some_and(|spot| spot.expand(3.0).contains(at)))
+            };
+            let button =
+                if on_scribe(button.hover_pos()) { button.on_hover_text("Transcrever áudio") } else { button };
+            if button.clicked() && on_scribe(button.interact_pointer_pos()) {
+                acts.push(RowAct::Transcribe(Box::new(message.clone())));
+            } else if button.clicked() {
                 // A click in the bars of a sound takes it there; anywhere else plays or stops it.
                 let at = button.interact_pointer_pos();
                 let place = at.and_then(|at| media.as_ref().and_then(|plan| plan.sound_place(block, at)));

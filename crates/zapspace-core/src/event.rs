@@ -43,6 +43,15 @@ pub enum Event {
         chat: Jid,
         message: MessageId,
     },
+    /// A voice note or an audio from someone else arrived, with no words of its own, on an
+    /// account set to have them written down ([`crate::Workspace::set_transcribe`]). It is
+    /// told of whatever the chat is: muted, archived or on screen. What the phone handed
+    /// over as history is not.
+    SoundArrived {
+        account: AccountId,
+        chat: Jid,
+        message: MessageId,
+    },
     /// How far the first history sync is, 0 to 100.
     HistoryProgress {
         account: AccountId,
@@ -217,6 +226,14 @@ pub enum Event {
         chat: Jid,
         message: MessageId,
         answer: Result<zapspace_wa::ButtonAnswer, ()>,
+    },
+    /// What the service makes of the address in a text being written
+    /// ([`crate::AccountHandle::ask_link_page`]); `None` when it makes nothing of it, or
+    /// could not be asked.
+    LinkPage {
+        account: AccountId,
+        serial: u64,
+        page: Option<zapspace_model::LinkPreview>,
     },
     /// The commands a program takes; `None` when it could not be asked.
     BotCommands {

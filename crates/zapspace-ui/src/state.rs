@@ -12,7 +12,7 @@
 //! of a hundred events costs one read.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use zapspace_core::{AccountHandle, Event, Focus, FolderChange, Problem, StatusReach, Workspace};
@@ -29,10 +29,13 @@ use crate::attach::{self, Attach, Dispatch, FromLibrary, MAX_ITEMS, Shelf, Sourc
 use crate::desk::{Alert, Counts};
 use crate::faces::Faces;
 use crate::format::{self, Clock};
-use crate::open::{MediaKey, Next, Opened, Want};
+use crate::open::{MediaKey, Next, Opened, SaveAsk, Want};
 use crate::record::Recording;
 use crate::service::{self, Older, Place, Pressing, Service};
 use crate::thread::{Change, Thread};
+
+mod draft_link;
+pub use draft_link::to_open;
 
 /// Chats read per account. The archive caps it at 5,000; a list that long is
 /// searched, not scrolled.
@@ -111,12 +114,17 @@ pub enum Msg {
         item: u64,
         path: Option<PathBuf>,
     },
+    /// The system's window for saving a file closed: where the copy is, `None` when the
+    /// user gave up, or what to tell them when it could not be made.
+    SavedAs(Result<Option<PathBuf>, String>),
     /// The page of an address in the status being written, or `None` when it has none
     /// that could be shown.
     LinkPreview {
         serial: u64,
         preview: Option<LinkPreview>,
     },
+    /// The bringing of the speech model ended (see [`crate::speech`]).
+    Speech(Result<(), crate::speech::Stopped>),
 }
 
 /// Whose chats the list shows.
@@ -190,6 +198,8 @@ pub struct AccountTab {
     /// What the user typed and did not send, per chat, so that nothing is lost
     /// by changing chat or account.
     pub drafts: HashMap<Jid, String>,
+    /// The pages of the web addresses in them, and in the messages on screen.
+    links: draft_link::Links,
     /// Who is in the groups the user wrote "@" in, as the server told it.
     members: HashMap<Jid, Vec<Person>>,
     /// When each of those groups was last asked about.
@@ -279,6 +289,7 @@ impl AccountTab {
             loaded_at: None,
             selected: None,
             drafts: HashMap::new(),
+            links: draft_link::Links::default(),
             members: HashMap::new(),
             members_asked: HashMap::new(),
             hushed: std::collections::HashSet::new(),
@@ -305,6 +316,12 @@ impl AccountTab {
                     format::name_mentions(text, |digits| mentioned(&archive, own.as_deref(), digits)).text
                 }) {
                     chat.last_text = Some(named);
+                }
+                // And leaves out the signs that dress the words, where they travel in them.
+                if !chat.jid.is_telegram()
+                    && let Some(plain) = chat.last_text.as_deref().and_then(format::without_signs)
+                {
+                    chat.last_text = Some(plain);
                 }
                 ChatRow::new(chat, clock, now)
             })
@@ -574,6 +591,21 @@ pub struct Replying {
     pub quote: Quote,
     /// Who wrote it, as the view names them.
     pub who: String,
+    /// The group the message is in, by its name, when the answer goes to the chat with
+    /// whoever wrote it and not to the group.
+    pub place: Option<String>,
+    /// Its words as the line over the text box shows them: without the signs typed to
+    /// dress them. `None` when they are shown as they are.
+    pub plain: Option<String>,
+}
+
+impl Replying {
+    /// An answer to `message`, of the chat it goes to or of the group named by `place`.
+    fn to(message: &Message, quote: Quote, who: String, place: Option<String>) -> Self {
+        // Only where the signs travel in the words are there any to leave out.
+        let plain = (!message.chat.is_telegram()).then(|| format::without_signs(&quote.text)).flatten();
+        Self { quote, who, place, plain }
+    }
 }
 
 /// A sent message whose words are in the box, being rewritten.
@@ -641,6 +673,16 @@ pub struct Model {
     pub shelf: Shelf,
     /// What was opened from the conversation: the picture on show, the sound that plays.
     pub opened: Opened,
+    /// The sounds being written down.
+    pub scribe: crate::scribe::Scribe,
+    /// Where the bringing of the model the recognizer reads is (see [`crate::speech`]).
+    pub speech: crate::speech::Stage,
+    /// The window about that model is to be on screen.
+    pub speech_shown: bool,
+    /// Sounds the user asked to have written down that wait for the model.
+    speech_waiting: Vec<MediaKey>,
+    /// Bringings of the model, until the window hands them over.
+    speech_orders: Vec<crate::speech::Order>,
     /// How much of each attachment being sent has gone up, 0 to 100.
     pub sending: HashMap<(AccountId, MessageId), u8>,
     /// The sent message whose words are being rewritten in the box, if any.
@@ -698,6 +740,13 @@ pub struct Model {
     pub status_draft: Option<StatusDraft>,
     /// Pages to bring for it, until the window hands them over.
     link_asks: Vec<LinkAsk>,
+    /// Files to be saved where the user says, until the window opens the system's window
+    /// for each.
+    save_asks: Vec<SaveAsk>,
+    /// The system's window for saving is open.
+    saving_as: bool,
+    /// The folder it opens in: Downloads, then wherever the last file went.
+    save_folder: Option<PathBuf>,
     /// Work for the background worker that the window has not handed over yet.
     tasks: Vec<Task>,
     /// What only some services have: who is writing, the history asked from the service,
@@ -727,6 +776,7 @@ impl Model {
             [one] => Some(format!("A conta \"{}\" não abriu. Ela está na barra, marcada: clique nela.", one.label)),
             many => Some(format!("{} contas não abriram. Elas estão na barra, marcadas: clique nelas.", many.len())),
         };
+        let scribe = crate::scribe::Scribe::new(workspace.root());
         let mut model = Self {
             workspace,
             clock,
@@ -757,6 +807,11 @@ impl Model {
             attach: Attach::default(),
             shelf: Shelf::default(),
             opened: Opened::default(),
+            scribe,
+            speech: crate::speech::Stage::Quiet,
+            speech_shown: false,
+            speech_waiting: Vec::new(),
+            speech_orders: Vec::new(),
             sending: HashMap::new(),
             editing: None,
             alerts: Vec::new(),
@@ -785,6 +840,9 @@ impl Model {
             status_reach: HashMap::new(),
             status_draft: None,
             link_asks: Vec::new(),
+            save_asks: Vec::new(),
+            saving_as: false,
+            save_folder: None,
             tasks: Vec::new(),
             service: Service::default(),
             renamed: Vec::new(),
@@ -917,6 +975,7 @@ impl Model {
             Msg::Event(event) => self.on_event(event),
             Msg::Resync => self.resync(),
             Msg::Notice(text) => self.notice = Some(text),
+            Msg::SavedAs(outcome) => self.saved_as(outcome),
             Msg::Picked { target, paths, stickers } => {
                 self.attach.picking = false;
                 self.attach.stickers_next = stickers && !paths.is_empty();
@@ -943,6 +1002,33 @@ impl Model {
                     attach::Done::Thumbed { account, seq } => {
                         self.thumbed.extend(seq.map(|seq| (account, seq)));
                         None
+                    }
+                    attach::Done::Transcribed { key, outcome } => {
+                        let unread = outcome == Err(crate::scribe::Trouble::NeedsModel);
+                        // Nothing is said of a sound that was written down by itself.
+                        let mut trouble = self.scribe.done(&key, outcome);
+                        if unread {
+                            // The model has to be brought: the user who asked is offered it,
+                            // and the sound waits. Of one that came by itself a line is said.
+                            let asked = trouble.take().is_some();
+                            if asked {
+                                self.want_speech(Some(key.clone()));
+                            } else if matches!(self.speech, crate::speech::Stage::Quiet) {
+                                self.notice = Some(
+                                    "Para transcrever os áudios que chegam, falta baixar o modelo de fala: \
+                                     clique no botão de transcrever de um áudio."
+                                        .to_owned(),
+                                );
+                            }
+                        }
+                        // The words are in the archive: the conversation on screen reads them.
+                        let on_screen = self
+                            .thread
+                            .as_ref()
+                            .is_some_and(|thread| thread.account == key.account && thread.chat == key.chat);
+                        self.thread_stale |= on_screen;
+                        self.write_down_arrived();
+                        trouble.map(|trouble| trouble.text().to_owned())
                     }
                     attach::Done::Kept(outcome) => {
                         // An open panel shows the newcomer.
@@ -972,7 +1058,9 @@ impl Model {
                 }
             }
             Msg::LinkPreview { serial, preview } => {
-                if let Some(draft) = self.status_draft.as_mut().filter(|draft| draft.serial == serial)
+                if draft_link::is_of_a_message(serial) {
+                    self.draft_page_came(serial, preview);
+                } else if let Some(draft) = self.status_draft.as_mut().filter(|draft| draft.serial == serial)
                     && let Page::Fetching { shown } = &draft.page
                 {
                     draft.page = match preview {
@@ -981,6 +1069,7 @@ impl Model {
                     };
                 }
             }
+            Msg::Speech(outcome) => self.speech_ended(outcome),
             Msg::PickedSound { item, path } => {
                 self.attach.picking = false;
                 if let (Some(path), Some(sheet)) = (path, self.attach.sheet.as_mut())
@@ -1014,6 +1103,7 @@ impl Model {
                 }
             }
             Event::AccountRemoved(id) => {
+                self.scribe.forget(id);
                 self.broken.retain(|account| account.id != id);
                 if let Some(index) = self.tabs.iter().position(|tab| tab.handle.id() == id) {
                     self.remove_tab(index);
@@ -1037,6 +1127,9 @@ impl Model {
             }
             Event::StatusReach { account, reach } => {
                 self.status_reach.insert(account, reach);
+            }
+            Event::LinkPage { serial, page, .. } => {
+                self.draft_page_came(serial, page);
             }
             Event::GroupMembers { account, chat, members } => {
                 let Some(tab) = self.tab_mut(account) else {
@@ -1356,11 +1449,27 @@ impl Model {
                         path: path.clone(),
                     });
                 }
+                // A sound that is to be written down goes to the helper.
+                match self.scribe.arrived(&key, &outcome) {
+                    Some(Ok((readers, path))) => match self.tabs.iter().find(|tab| tab.handle.id() == account) {
+                        Some(tab) => self.tasks.push(Task::Transcribe {
+                            key: key.clone(),
+                            archive: tab.handle.archive().clone(),
+                            readers,
+                            path,
+                        }),
+                        None => self.scribe.forget(account),
+                    },
+                    Some(Err(trouble)) => self.notice = Some(trouble.text().to_owned()),
+                    None => {}
+                }
+                self.write_down_arrived();
                 match self.opened.arrived(key, outcome) {
                     Next::Nothing => {}
                     Next::LoadPicture { key, path } => self.tasks.push(Task::Picture { key, path }),
                     Next::PrepareSound { key, path } => self.tasks.push(Task::Sound { key, path }),
                     Next::Save { from, name } => self.tasks.push(Task::Save { from, name }),
+                    Next::SaveAs { from, name } => self.ask_save_as(from, &name),
                     Next::Keep { path } => {
                         self.tasks.push(Task::KeepSticker { workspace: self.workspace.clone(), path });
                     }
@@ -1430,6 +1539,13 @@ impl Model {
             }
             Event::BotCommands { account, chat, commands } => self.service.commands_came((account, chat), commands),
             Event::Sponsored { account, chat, posts } => self.service.sponsored_came((account, chat), posts),
+            Event::SoundArrived { account, chat, message } => {
+                // Asked of the account again: the choice may have changed on the way here.
+                if self.tabs.iter().any(|tab| tab.handle.id() == account && tab.profile.transcribe) {
+                    self.scribe.arrives(MediaKey { account, chat, id: message, part: MediaPart::Main });
+                    self.write_down_arrived();
+                }
+            }
             Event::Notify { account, chat, .. } => {
                 if let Some(tab) = self.tabs.iter().find(|tab| tab.handle.id() == account) {
                     // Read here, not from the list: the list is not kept fresh while the window is hidden.
@@ -1918,10 +2034,8 @@ impl Model {
             return false;
         }
         let text = point_by_address(text, tab.pointing.remove(&jid).unwrap_or_default());
-        match self.replying.take() {
-            Some(replying) => tab.handle.send_reply(&jid, text, replying.quote),
-            None => tab.handle.send_text(&jid, text),
-        };
+        let quote = self.replying.take().map(|replying| replying.quote);
+        tab.links.send(&tab.handle, &jid, text, quote);
         tab.drafts.remove(&jid);
         self.service.sent();
         true
@@ -2006,10 +2120,16 @@ impl Model {
         let Some((index, jid)) = self.current_chat().map(|(index, jid)| (index, jid.clone())) else {
             return;
         };
+        // Words the service dressed in its own way come to the box with the signs that
+        // say the same, so that rewriting them does not undress them.
+        let spans = self.thread.as_ref().and_then(|thread| {
+            let message = thread.rows().iter().map(|row| &row.message).find(|message| message.id == *id)?;
+            Some(message.extra.as_ref()?.spans.clone()).filter(|spans| !spans.is_empty())
+        });
+        let text = spans.map_or_else(|| text.to_owned(), |spans| zapspace_model::markup::write(text, &spans));
         let tab = &mut self.tabs[index];
-        let kept = tab.drafts.insert(jid.clone(), text.to_owned()).unwrap_or_default();
-        self.editing =
-            Some(Editing { account: tab.handle.id(), chat: jid, id: id.clone(), was: text.to_owned(), kept });
+        let kept = tab.drafts.insert(jid.clone(), text.clone()).unwrap_or_default();
+        self.editing = Some(Editing { account: tab.handle.id(), chat: jid, id: id.clone(), was: text, kept });
     }
 
     /// Leaves the message as it is and gives the box back what was being typed.
@@ -2104,12 +2224,73 @@ impl Model {
             let named = message.sender_name.clone().filter(|name| !name.trim().is_empty());
             named.or_else(|| format::phone_text(&message.sender)).unwrap_or_else(|| message.sender.user().to_owned())
         };
-        self.replying = Some(Replying { quote: Quote::of(message), who });
+        self.replying = Some(Replying::to(message, Quote::of(message), who, None));
+    }
+
+    /// Answers a message somebody wrote in the group on screen in the chat with that
+    /// person alone: the chat opens (it is made, when there was none) with the message
+    /// quoted over the text box, and what is sent from there says which group it is of.
+    /// Giving up the answer leaves the chat open. Returns whether the chat opened.
+    pub fn reply_privately(&mut self, id: &MessageId) -> bool {
+        self.cancel_edit();
+        let Some(thread) = self.thread.as_ref() else {
+            return false;
+        };
+        let Some(message) = thread.rows().iter().map(|row| &row.message).find(|message| message.id == *id) else {
+            return false;
+        };
+        if !Quote::can_go_private(message) {
+            return false;
+        }
+        let Some(index) = self.tabs.iter().position(|tab| tab.handle.id() == thread.account) else {
+            return false;
+        };
+        let tab = &self.tabs[index];
+        let (account, archive) = (tab.handle.id(), tab.handle.archive().clone());
+        let named = message.sender_name.clone().filter(|name| !name.trim().is_empty());
+        let who = named
+            .or_else(|| mentioned(&archive, tab.profile.phone.as_deref(), message.sender.user()))
+            .or_else(|| format::phone_text(&message.sender))
+            .unwrap_or_else(|| message.sender.user().to_owned());
+        let place = place_name(tab, &message.chat);
+        let replying = Replying::to(message, Quote::from_elsewhere(message), who.clone(), place);
+        let chat = chat_with(&archive, &message.sender);
+        if let Err(error) = archive.ensure_chat(&chat, Timestamp::now()) {
+            self.notice = Some(format!("Não foi possível abrir a conversa com {who}: {error}"));
+            return false;
+        }
+        // The list is read again first: the chat may have just been made.
+        self.tabs[index].chats_stale = true;
+        self.tabs[index].loaded_at = None;
+        self.refresh();
+        self.show_chat(account, &chat);
+        if !self.is_open(index, &chat) {
+            return false;
+        }
+        self.replying = Some(replying);
+        true
     }
 
     /// Brings into sight the message of the chat on screen that an answer was given to,
     /// reading the history back to it if need be.
     pub fn show_message(&mut self, id: &MessageId) {
+        // One answered from another chat (a message of a group, answered in private) is
+        // shown where it is: that chat opens.
+        let quote = self.thread.as_ref().and_then(|thread| {
+            let answers = thread.rows().iter().filter_map(|row| row.message.quote.as_ref());
+            Some((thread.account, answers.filter(|quote| quote.id == *id).find_map(|quote| quote.origin.clone())?))
+        });
+        if let Some((account, origin)) = quote {
+            let known = self.tabs.iter().find(|tab| tab.handle.id() == account).is_some_and(|tab| {
+                matches!(tab.handle.archive().message(&origin, id), Ok(Some(_)))
+                    && tab.chats.iter().any(|row| row.chat.jid == origin)
+            });
+            if !known {
+                self.notice = Some("A mensagem respondida não está guardada neste Mac.".to_owned());
+                return;
+            }
+            self.show_chat(account, &origin);
+        }
         let Some((tab, chat)) = self.current_chat() else {
             return;
         };
@@ -2402,6 +2583,170 @@ impl Model {
         }
     }
 
+    /// The user asked to have what is said in a sound of the chat on screen written down.
+    /// Its file is brought as it is to be played; the words come with the conversation
+    /// once they are kept (see [`crate::scribe`]).
+    pub fn transcribe_media(&mut self, message: &Message) {
+        let Some(target) = self.attach_target() else {
+            return;
+        };
+        let Some(tab) = self.tabs.iter().find(|tab| tab.handle.id() == target.account) else {
+            return;
+        };
+        let key = MediaKey {
+            account: target.account,
+            chat: target.chat.clone(),
+            id: message.id.clone(),
+            part: MediaPart::Main,
+        };
+        // The recognizer here reads a model that has not been brought: the user is asked,
+        // and the sound waits for it.
+        if self.scribe.needs_model() {
+            self.want_speech(Some(key));
+            return;
+        }
+        if self.scribe.ask(key) {
+            tab.handle.fetch_media(&target.chat, &message.id, MediaPart::Main);
+        }
+    }
+
+    /// The model the recognizer reads is needed: the window that offers to bring it is
+    /// shown, and `key`, a sound the user asked for, waits for it.
+    fn want_speech(&mut self, key: Option<MediaKey>) {
+        if self.scribe.model_file().is_none() {
+            return;
+        }
+        if let Some(key) = key
+            && !self.speech_waiting.contains(&key)
+        {
+            self.speech_waiting.push(key);
+        }
+        if matches!(self.speech, crate::speech::Stage::Quiet) {
+            self.speech = crate::speech::Stage::Asked;
+        }
+        self.speech_shown = true;
+    }
+
+    /// An account was set to have its sounds written down by themselves: where that needs
+    /// the model and it is not there, the user is offered it.
+    pub fn speech_for_arrivals(&mut self) {
+        if self.scribe.needs_model() {
+            self.want_speech(None);
+        }
+    }
+
+    /// "Download": the user wants the model brought (or wants it tried again).
+    pub fn bring_speech(&mut self) {
+        let Some(file) = self.scribe.model_file().map(std::path::Path::to_owned) else {
+            return;
+        };
+        if matches!(self.speech, crate::speech::Stage::Bringing(_)) {
+            return;
+        }
+        let bringing = crate::speech::Bringing::default();
+        // The demonstration talks to nobody, unless the file was named for it to be tried.
+        let pretend = self.pretend_sound && !crate::speech::named();
+        self.speech_orders.push(crate::speech::Order { file, bringing: bringing.clone(), pretend });
+        self.speech = crate::speech::Stage::Bringing(bringing);
+    }
+
+    /// The user gave the bringing up. It ends when the background says so.
+    pub fn cancel_speech(&mut self) {
+        if let crate::speech::Stage::Bringing(bringing) = &self.speech {
+            bringing.cancel();
+        }
+    }
+
+    /// The window about the model is closed. A bringing under way goes on, and is told of
+    /// when it ends; a question left unanswered is a no.
+    pub fn hide_speech(&mut self) {
+        self.speech_shown = false;
+        if !matches!(self.speech, crate::speech::Stage::Bringing(_)) {
+            self.speech = crate::speech::Stage::Quiet;
+            self.speech_waiting.clear();
+        }
+    }
+
+    /// The bringings of the model the background is to do.
+    pub fn take_speech_orders(&mut self) -> Vec<crate::speech::Order> {
+        std::mem::take(&mut self.speech_orders)
+    }
+
+    /// The bringing of the model ended: with it here, the sounds that waited go.
+    fn speech_ended(&mut self, outcome: Result<(), crate::speech::Stopped>) {
+        use crate::speech::{Stage, Stopped};
+
+        if !matches!(self.speech, Stage::Bringing(_)) {
+            return;
+        }
+        match outcome {
+            Ok(()) => {
+                self.speech = Stage::Quiet;
+                self.speech_shown = false;
+                self.scribe.model_arrived();
+                self.notice = Some("O modelo de fala está pronto: os áudios já podem ser transcritos.".to_owned());
+                for key in std::mem::take(&mut self.speech_waiting) {
+                    let tab = self.tabs.iter().find(|tab| tab.handle.id() == key.account);
+                    if let Some(tab) = tab
+                        && self.scribe.ask(key.clone())
+                    {
+                        tab.handle.fetch_media(&key.chat, &key.id, MediaPart::Main);
+                    }
+                }
+                self.write_down_arrived();
+            }
+            Err(Stopped::By(trouble)) => {
+                // With its window closed, a line says it; the window says it when it is open.
+                if !self.speech_shown {
+                    self.notice = Some(trouble.text().to_owned());
+                }
+                self.speech = Stage::Failed(trouble);
+            }
+            Err(stopped) => {
+                self.speech = Stage::Quiet;
+                self.speech_shown = false;
+                self.speech_waiting.clear();
+                if stopped == Stopped::Pretended {
+                    self.notice = Some("A demonstração não baixa nada: o modelo de fala continua faltando.".to_owned());
+                }
+            }
+        }
+    }
+
+    /// Asks for the files of the sounds that arrived and are to be written down by
+    /// themselves, as many as there is room for (see [`crate::scribe`]). The rest wait for
+    /// one of these to be done.
+    fn write_down_arrived(&mut self) {
+        while let Some(key) = self.scribe.next() {
+            match self.tabs.iter().find(|tab| tab.handle.id() == key.account) {
+                // Nobody asked to open it: a file the servers let go of is not asked of the phone.
+                Some(tab) => tab.handle.fetch_media_unasked(&key.chat, &key.id, MediaPart::Main),
+                None => self.scribe.forget(key.account),
+            }
+        }
+    }
+
+    /// Has the voice notes and audios that arrive for an account written down by
+    /// themselves, or not any more. It is kept with the account's name and colour.
+    pub fn set_transcribe(&mut self, tab: usize, on: bool) {
+        let Some(tab) = self.tabs.get(tab) else {
+            return;
+        };
+        let id = tab.handle.id();
+        if tab.profile.transcribe == on {
+            return;
+        }
+        if let Err(error) = self.workspace.set_transcribe(id, on) {
+            self.notice = Some(format!("Não foi possível salvar a transcrição automática: {error}"));
+            return;
+        }
+        if on {
+            self.speech_for_arrivals();
+        } else {
+            self.scribe.leave(id);
+        }
+    }
+
     /// The user clicked a place in the bars of a sound of the chat on screen, `to` of the
     /// way through it (0 to 1): it goes on from there, or starts there.
     pub fn seek_media(&mut self, message: &Message, part: MediaPart, to: f32) {
@@ -2684,6 +3029,43 @@ impl Model {
         std::mem::take(&mut self.link_asks)
     }
 
+    /// The files to be saved where the user says, that have piled up since the last call.
+    pub fn take_save_asks(&mut self) -> Vec<SaveAsk> {
+        std::mem::take(&mut self.save_asks)
+    }
+
+    /// The file at `from` is to be saved where the user says: the system's window for
+    /// that is asked for, starting from `name`. One at a time.
+    fn ask_save_as(&mut self, from: PathBuf, name: &str) {
+        if std::mem::replace(&mut self.saving_as, true) {
+            self.notice = Some("A janela de salvar já está aberta: termine ou cancele nela primeiro.".to_owned());
+            return;
+        }
+        let folder = self.save_folder.clone().or_else(crate::open::downloads);
+        self.save_asks.push(SaveAsk { name: crate::open::suggested_name(&from, name), from, folder });
+    }
+
+    /// The system's window for saving closed.
+    fn saved_as(&mut self, outcome: Result<Option<PathBuf>, String>) {
+        self.saving_as = false;
+        match outcome {
+            // The user gave up: nothing happened, and nothing is said.
+            Ok(None) => {}
+            Ok(Some(path)) => {
+                let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+                let folder = path.parent().filter(|folder| !folder.as_os_str().is_empty());
+                let place = folder.and_then(|folder| folder.file_name()).map(|folder| folder.to_string_lossy());
+                self.notice = Some(match place {
+                    Some(place) => format!("Salvo como \"{name}\" na pasta \"{place}\"."),
+                    None => format!("Salvo como \"{name}\"."),
+                });
+                // The next one starts where this one went.
+                self.save_folder = folder.map(Path::to_owned);
+            }
+            Err(text) => self.notice = Some(text),
+        }
+    }
+
     /// Takes a status of `account` back: one that went out, for everybody who got it;
     /// one still on its way or that failed is simply dropped.
     pub fn remove_status(&mut self, account: AccountId, message: &Message) {
@@ -2771,15 +3153,7 @@ impl Model {
         if text.is_empty() || post.from_me {
             return false;
         }
-        // The chat with the person: the one there already is, under either of their addresses.
-        let archive = tab.handle.archive();
-        let known = |jid: &Jid| matches!(archive.chat(jid), Ok(Some(_)));
-        let by_phone = || {
-            let phone = archive.contact(&post.sender).ok().flatten()?.phone?;
-            Some(Jid::new(format!("{phone}@s.whatsapp.net")))
-        };
-        let chat =
-            if known(&post.sender) { post.sender.clone() } else { by_phone().unwrap_or_else(|| post.sender.clone()) };
+        let chat = chat_with(tab.handle.archive(), &post.sender);
         tab.handle.send_reply(&chat, text, Quote::of(post));
         true
     }
@@ -3429,6 +3803,14 @@ impl Model {
         }
     }
 
+    /// Copies the picture or the film on show to where the user says.
+    pub fn save_viewed_as(&mut self) {
+        if let Some((from, name)) = self.opened.viewer.as_ref().map(|viewer| (viewer.path.clone(), viewer.name.clone()))
+        {
+            self.ask_save_as(from, &name);
+        }
+    }
+
     /// Sends what the microphone recorded to the chat on screen, as a voice note.
     pub fn send_voice(&mut self, recording: Recording) {
         let Some(target) = self.attach_target() else {
@@ -3672,6 +4054,24 @@ fn mentioned(archive: &zapspace_store::Archive, own_phone: Option<&str>, digits:
 /// Who wrote the messages that messages of a page answer, by the answer's place in the
 /// archive: as the answered message itself says when it is kept here, and by the
 /// address the answer names otherwise.
+/// What the chat at `jid` is called in the list of its account: the name of a group, for
+/// a quote that says where the message it shows is. A topic is called by its group.
+fn place_name(tab: &AccountTab, jid: &Jid) -> Option<String> {
+    let group = jid.forum().unwrap_or_else(|| jid.clone());
+    let title = tab.chats.iter().find(|row| row.chat.jid == group).map(|row| row.title.trim().to_owned());
+    title.filter(|title| !title.is_empty())
+}
+
+/// The chat with one person, for something that goes to them alone: the one there
+/// already is, under either of their addresses, and otherwise the address they wrote from.
+fn chat_with(archive: &zapspace_store::Archive, person: &Jid) -> Jid {
+    if matches!(archive.chat(person), Ok(Some(_))) || person.is_telegram() {
+        return person.clone();
+    }
+    let by_phone = archive.contact(person).ok().flatten().and_then(|contact| contact.phone);
+    by_phone.map_or_else(|| person.clone(), |phone| Jid::new(format!("{phone}@s.whatsapp.net")))
+}
+
 fn name_quotes(page: &zapspace_model::MessagePage, tab: &AccountTab, chat: &Jid) -> Vec<(i64, String)> {
     let (archive, own) = (tab.handle.archive(), tab.profile.phone.as_deref());
     let mut names = Vec::new();
@@ -3679,7 +4079,8 @@ fn name_quotes(page: &zapspace_model::MessagePage, tab: &AccountTab, chat: &Jid)
         let Some(quote) = &stored.message.quote else {
             continue;
         };
-        let who = match archive.message(chat, &quote.id) {
+        // One of another chat (a message of a group answered in private) is looked for there.
+        let who = match archive.message(quote.origin.as_ref().unwrap_or(chat), &quote.id) {
             Ok(Some(answered)) if answered.message.from_me => Some("Você".to_owned()),
             Ok(Some(answered)) => answered.message.sender_name.filter(|name| !name.trim().is_empty()),
             _ => None,
@@ -3688,6 +4089,11 @@ fn name_quotes(page: &zapspace_model::MessagePage, tab: &AccountTab, chat: &Jid)
             .or_else(|| mentioned(archive, own, quote.sender.user()))
             .or_else(|| format::phone_text(&quote.sender))
             .unwrap_or_else(|| quote.sender.user().to_owned());
+        // And it is named with the group it is in.
+        let who = match quote.origin.as_ref().and_then(|origin| place_name(tab, origin)) {
+            Some(place) => format!("{who} · {place}"),
+            None => who,
+        };
         names.push((stored.seq, who));
     }
     names
@@ -4138,6 +4544,7 @@ fn pretend_page(shown: &str) -> LinkPreview {
         title: "Página de demonstração".to_owned(),
         description: Some("Na demonstração nada é buscado na internet: esta prévia é de mentira.".to_owned()),
         thumbnail,
+        size: None,
     }
 }
 
@@ -4262,6 +4669,388 @@ mod tests {
     }
 
     #[test]
+    fn a_sound_that_arrives_is_brought_and_written_down_by_itself_where_the_account_says_so() {
+        use zapspace_wa::mock::fake_incoming;
+
+        let mut fixture = Fixture::new();
+        fixture.settle();
+        fixture.model.scribe = crate::scribe::Scribe::with_helper("/bin/zapspace-transcribe");
+        let voice = |raw: &[u8]| {
+            let mut message = fake_incoming(&jid(ANA), "Ana Souza", Duration::ZERO);
+            message.kind = zapspace_model::MessageKind::Voice;
+            message.text = None;
+            message.raw = Some(raw.to_vec());
+            message
+        };
+        let written = |tasks: Vec<Task>| -> Vec<MediaKey> {
+            let keys = tasks.into_iter().filter_map(|task| match task {
+                Task::Transcribe { key, .. } => Some(key),
+                _ => None,
+            });
+            keys.collect()
+        };
+        for (server, raw) in [(EMPRESA, &b"one"[..]), (EMPRESA, b"two"), (PESSOAL, b"three")] {
+            fixture.servers[server].host_file(raw, MediaPart::Main, vec![7; 64]);
+        }
+
+        // An account starts without it: the voice note is a message as any other.
+        assert!(!fixture.model.tabs[EMPRESA].profile.transcribe);
+        fixture.servers[EMPRESA].deliver(vec![voice(b"one")]);
+        fixture.settle();
+        fixture.settle();
+        assert!(fixture.servers[EMPRESA].fetched().is_empty(), "nothing is brought that nobody asked for");
+        assert!(written(fixture.model.take_tasks()).is_empty());
+
+        // Set to it, the next one is brought and handed to be written down, with no click.
+        fixture.model.set_transcribe(EMPRESA, true);
+        fixture.settle();
+        assert!(fixture.model.tabs[EMPRESA].profile.transcribe);
+        assert!(!fixture.model.tabs[PESSOAL].profile.transcribe, "the choice is of one account");
+        let second = voice(b"two");
+        let id = second.id.clone();
+        fixture.servers[EMPRESA].deliver(vec![second]);
+        fixture.servers[PESSOAL].deliver(vec![voice(b"three")]);
+        fixture.settle();
+        fixture.settle();
+        assert_eq!(fixture.servers[EMPRESA].fetched(), [(b"two".to_vec(), MediaPart::Main)]);
+        assert!(fixture.servers[PESSOAL].fetched().is_empty());
+        let keys = written(fixture.model.take_tasks());
+        let account = fixture.model.tabs[EMPRESA].handle.id();
+        let key = MediaKey { account, chat: jid(ANA), id, part: MediaPart::Main };
+        assert_eq!(keys, std::slice::from_ref(&key));
+        assert_eq!(fixture.model.scribe.busy_in(account, &jid(ANA)), std::slice::from_ref(&key.id));
+
+        // Nobody asked: a sound in which nobody speaks is not worth a word.
+        fixture.model.notice = None;
+        let outcome = Err(crate::scribe::Trouble::Silent);
+        fixture.model.apply(Msg::Attach(attach::Done::Transcribed { key, outcome }));
+        assert_eq!(fixture.model.notice, None);
+        assert!(fixture.model.scribe.busy_in(account, &jid(ANA)).is_empty());
+
+        // The choice is kept with the account, and can be taken back.
+        let kept = fixture.workspace.accounts()[EMPRESA].profile().transcribe;
+        assert!(kept);
+        fixture.model.set_transcribe(EMPRESA, false);
+        fixture.settle();
+        assert!(!fixture.model.tabs[EMPRESA].profile.transcribe);
+    }
+
+    #[test]
+    fn where_the_recognizer_reads_a_model_it_is_offered_first_and_the_sounds_wait_for_it() {
+        use zapspace_wa::mock::fake_incoming;
+
+        use crate::scribe::{Reader, Scribe, Trouble};
+        use crate::speech::{Stage, Stopped, Trouble as Lost};
+
+        let mut fixture = Fixture::new();
+        fixture.settle();
+        let model = PathBuf::from("/dados/fala/modelo.bin");
+        let own = Reader { helper: PathBuf::from("/bin/zapspace-whisper"), model: Some(model.clone()) };
+        fixture.model.scribe = Scribe::with_readers(vec![own], false);
+        // Nothing is asked of the network here.
+        fixture.model.pretend_sound = true;
+        let voice = |raw: &[u8]| {
+            let mut message = fake_incoming(&jid(ANA), "Ana Souza", Duration::ZERO);
+            message.kind = zapspace_model::MessageKind::Voice;
+            message.text = None;
+            message.raw = Some(raw.to_vec());
+            message
+        };
+        let written = |tasks: Vec<Task>| -> Vec<MediaKey> {
+            let keys = tasks.into_iter().filter_map(|task| match task {
+                Task::Transcribe { key, .. } => Some(key),
+                _ => None,
+            });
+            keys.collect()
+        };
+        for raw in [&b"one"[..], b"two"] {
+            fixture.servers[EMPRESA].host_file(raw, MediaPart::Main, vec![7; 64]);
+        }
+        let account = fixture.model.tabs[EMPRESA].handle.id();
+        let key = |id: &MessageId| MediaKey { account, chat: jid(ANA), id: id.clone(), part: MediaPart::Main };
+
+        // Setting an account to have its sounds written down offers the model. "Not now"
+        // takes the question away, and the choice of the account stays.
+        fixture.model.set_transcribe(EMPRESA, true);
+        fixture.settle();
+        assert!(matches!(fixture.model.speech, Stage::Asked) && fixture.model.speech_shown);
+        fixture.model.hide_speech();
+        assert!(matches!(fixture.model.speech, Stage::Quiet) && !fixture.model.speech_shown);
+        assert!(fixture.model.tabs[EMPRESA].profile.transcribe);
+
+        // A sound that arrives waits for the model: nothing is brought for nothing.
+        let first = voice(b"one");
+        let first_id = first.id.clone();
+        fixture.servers[EMPRESA].deliver(vec![first]);
+        fixture.settle();
+        fixture.settle();
+        assert!(fixture.servers[EMPRESA].fetched().is_empty());
+
+        // One the user asks for has the model offered, and waits too.
+        let second = voice(b"two");
+        let second_id = second.id.clone();
+        fixture.servers[EMPRESA].deliver(vec![second.clone()]);
+        fixture.settle();
+        fixture.model.open_chat(EMPRESA, &jid(ANA));
+        fixture.model.refresh();
+        fixture.model.transcribe_media(&second);
+        fixture.settle();
+        assert!(matches!(fixture.model.speech, Stage::Asked) && fixture.model.speech_shown);
+        assert!(fixture.servers[EMPRESA].fetched().is_empty());
+        assert!(fixture.model.scribe.busy_in(account, &jid(ANA)).is_empty());
+
+        // "Download": one bringing for the background, to where the helper reads it from.
+        fixture.model.bring_speech();
+        fixture.model.bring_speech();
+        let orders = fixture.model.take_speech_orders();
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].file, model);
+        assert!(orders[0].pretend, "the demonstration brings nothing");
+        assert!(matches!(fixture.model.speech, Stage::Bringing(_)));
+        // Its window closed, it goes on; given up, the background is told.
+        fixture.model.hide_speech();
+        assert!(matches!(fixture.model.speech, Stage::Bringing(_)) && !fixture.model.speech_shown);
+        fixture.model.cancel_speech();
+        assert_eq!(crate::speech::bring(&orders[0]), Err(Stopped::ByTheUser));
+
+        // It fails with nobody looking: a line says so, and it can be tried again.
+        fixture.model.notice = None;
+        fixture.model.apply(Msg::Speech(Err(Stopped::By(Lost::Network))));
+        assert!(matches!(fixture.model.speech, Stage::Failed(Lost::Network)));
+        assert_eq!(fixture.model.notice.as_deref(), Some(Lost::Network.text()));
+        assert!(fixture.model.scribe.needs_model());
+        fixture.model.bring_speech();
+        assert_eq!(fixture.model.take_speech_orders().len(), 1);
+
+        // It arrives: the sound the user asked for and the one that came by itself go.
+        fixture.model.apply(Msg::Speech(Ok(())));
+        assert!(matches!(fixture.model.speech, Stage::Quiet) && !fixture.model.speech_shown);
+        assert!(!fixture.model.scribe.needs_model());
+        fixture.settle();
+        fixture.settle();
+        let mut fetched = fixture.servers[EMPRESA].fetched();
+        fetched.sort();
+        assert_eq!(fetched, [(b"one".to_vec(), MediaPart::Main), (b"two".to_vec(), MediaPart::Main)]);
+        let mut keys = written(fixture.model.take_tasks());
+        keys.sort_by(|a, b| a.id.as_str().cmp(b.id.as_str()));
+        let mut wanted = vec![key(&first_id), key(&second_id)];
+        wanted.sort_by(|a, b| a.id.as_str().cmp(b.id.as_str()));
+        assert_eq!(keys, wanted);
+
+        // The file is gone when the helper looks for it: the one who asked is offered the
+        // model again, with no line about a failure, and the sound waits once more.
+        fixture.model.notice = None;
+        let outcome = Err(Trouble::NeedsModel);
+        fixture.model.apply(Msg::Attach(attach::Done::Transcribed { key: key(&second_id), outcome }));
+        assert_eq!(fixture.model.notice, None);
+        assert!(matches!(fixture.model.speech, Stage::Asked) && fixture.model.speech_shown);
+        assert!(fixture.model.scribe.needs_model());
+        // Of the one nobody asked for, nothing more is said while the question is up.
+        let outcome = Err(Trouble::NeedsModel);
+        fixture.model.apply(Msg::Attach(attach::Done::Transcribed { key: key(&first_id), outcome }));
+        assert_eq!(fixture.model.notice, None);
+        // Where a bringing only pretends, nothing is there at its end, and that is said.
+        fixture.model.bring_speech();
+        fixture.model.apply(Msg::Speech(Err(Stopped::Pretended)));
+        assert!(matches!(fixture.model.speech, Stage::Quiet) && !fixture.model.speech_shown);
+        assert!(fixture.model.notice.as_deref().is_some_and(|notice| notice.contains("demonstração")));
+        assert!(fixture.model.scribe.needs_model());
+    }
+
+    #[test]
+    fn saving_where_the_user_says_asks_for_one_window_at_a_time_and_remembers_the_folder() {
+        use zapspace_model::{MediaInfo, MessageKind};
+
+        use crate::open::Viewer;
+
+        let mut fixture = Fixture::new();
+        fixture.settle();
+        let model = &mut fixture.model;
+        let account = model.tabs[EMPRESA].handle.id();
+        let key = MediaKey { account, chat: jid(ANA), id: MessageId::new("3EB0AAAA"), part: MediaPart::Main };
+        let photo = PathBuf::from("/tmp/viewing/0123abcd-a.jpg");
+        model.opened.viewer = Some(Viewer {
+            key: key.clone(),
+            path: photo.clone(),
+            name: "Foto do ZapSpace".into(),
+            image: None,
+            failed: false,
+            film: false,
+        });
+
+        // From the viewer: the file is here, the window is asked for at once, in Downloads.
+        model.save_viewed_as();
+        let asked = model.take_save_asks();
+        let downloads = crate::open::downloads();
+        assert_eq!(asked, [SaveAsk { from: photo.clone(), name: "Foto do ZapSpace.jpg".into(), folder: downloads }]);
+        assert!(model.take_tasks().is_empty(), "nothing is copied until the user says where");
+        // While it is open, another is not asked for, and a line says why.
+        model.save_viewed_as();
+        assert!(model.take_save_asks().is_empty());
+        assert!(model.notice.take().is_some_and(|text| text.contains("já está aberta")));
+
+        // The user gave up: nothing is said, and the next one opens.
+        model.apply(Msg::SavedAs(Ok(None)));
+        assert_eq!(model.notice, None);
+        model.save_viewed_as();
+        assert_eq!(model.take_save_asks().len(), 1);
+
+        // Saved: a line says under what name and where, and the next window starts there.
+        let fotos = std::env::temp_dir().join("Fotos da praia");
+        model.apply(Msg::SavedAs(Ok(Some(fotos.join("Praia.jpg")))));
+        assert_eq!(model.notice.take().as_deref(), Some("Salvo como \"Praia.jpg\" na pasta \"Fotos da praia\"."));
+
+        // From the menu of a message: the file is brought first, then the window is asked for.
+        let voice = Message {
+            id: key.id.clone(),
+            chat: jid(ANA),
+            sender: jid(ANA),
+            sender_name: None,
+            from_me: false,
+            timestamp: Timestamp::now(),
+            kind: MessageKind::Voice,
+            text: None,
+            status: DeliveryStatus::Delivered,
+            edited: false,
+            forwarded: false,
+            media: Some(MediaInfo { duration_ms: 4000, ..MediaInfo::default() }),
+            raw: None,
+            quote: None,
+            extra: None,
+        };
+        assert!(model.opened.ask(key.clone(), Want::SaveAs, &voice));
+        assert!(model.take_save_asks().is_empty(), "not before the file is here");
+        let sound = PathBuf::from("/tmp/viewing/9f-a.ogg");
+        model.apply(Msg::Event(Event::MediaFetched {
+            account,
+            chat: jid(ANA),
+            message: key.id.clone(),
+            part: MediaPart::Main,
+            outcome: Ok(sound.clone()),
+        }));
+        assert_eq!(
+            model.take_save_asks(),
+            [SaveAsk { from: sound, name: "Nota de voz do ZapSpace.ogg".into(), folder: Some(fotos) }]
+        );
+
+        // A copy that could not be made is told as it came, and the way is free again.
+        model.apply(Msg::SavedAs(Err("Não foi possível salvar: não consegui gravar na pasta \"Fotos\".".into())));
+        assert!(model.notice.take().is_some_and(|text| text.contains("não consegui gravar")));
+        model.save_viewed_as();
+        assert_eq!(model.take_save_asks().len(), 1);
+    }
+
+    #[test]
+    fn a_message_goes_with_the_page_of_its_address_unless_the_user_takes_it_away() {
+        let mut fixture = Fixture::new();
+        fixture.settle();
+        fixture.model.open_chat(EMPRESA, &jid(ANA));
+        let write = |model: &mut Model, text: &str| *model.draft_mut().unwrap() = text.to_owned();
+        let page = |title: &str| LinkPreview {
+            url: "https://www.exemplo.com.br/pao".into(),
+            title: title.into(),
+            description: Some("Receita de pão".into()),
+            thumbnail: Some(vec![0xff, 0xd8, 0xff]),
+            size: None,
+        };
+        let came = |model: &mut Model, serial: u64, preview: Option<LinkPreview>| {
+            model.apply(Msg::LinkPreview { serial, preview });
+        };
+        // What the service was handed with the last message: its words, its page, "without a page".
+        let last = |fixture: &mut Fixture| {
+            fixture.settle();
+            let sent = fixture.servers[EMPRESA].sent().pop().expect("a message went");
+            (sent.text, sent.link, sent.bare_link)
+        };
+
+        // Words with no address have no page, and nothing to wait for.
+        write(&mut fixture.model, "oi, tudo bem?");
+        assert!(fixture.model.tend_draft_link().is_none());
+        assert!(fixture.model.draft_page().is_none());
+
+        // An address is typed: its page is asked for once the typing rests, not before.
+        write(&mut fixture.model, "veja www.exemplo.com.br/pao agora");
+        assert!(fixture.model.tend_draft_link().is_some(), "it waits for the typing to rest");
+        assert!(fixture.model.take_link_asks().is_empty());
+        fixture.model.rest_draft_link();
+        assert!(fixture.model.tend_draft_link().is_none());
+        let asks = fixture.model.take_link_asks();
+        assert_eq!(asks.len(), 1);
+        assert_eq!(asks[0].address, "https://www.exemplo.com.br/pao");
+        // Only the first address counts: another one further on asks for nothing.
+        write(&mut fixture.model, "veja www.exemplo.com.br/pao agora, e https://exemplo.org/outra");
+        assert!(fixture.model.tend_draft_link().is_none());
+        assert!(fixture.model.take_link_asks().is_empty());
+
+        // The answer to another asking is let go; the one to this is shown, with the
+        // address as it is written.
+        came(&mut fixture.model, asks[0].serial + 7, Some(page("Outra")));
+        assert!(fixture.model.draft_page().is_none());
+        came(&mut fixture.model, asks[0].serial, Some(page("Pão caseiro")));
+        let shown = LinkPreview { url: "www.exemplo.com.br/pao".into(), ..page("Pão caseiro") };
+        assert_eq!(fixture.model.draft_page().map(|(_, page)| page), Some(&shown));
+        // The status being written is another matter: it never saw this one.
+        assert!(fixture.model.status_draft.is_none());
+
+        // Sent: the page goes with the words, and the box is left with nothing.
+        assert!(fixture.model.send_draft());
+        let words = "veja www.exemplo.com.br/pao agora, e https://exemplo.org/outra".to_owned();
+        assert_eq!(last(&mut fixture), (words, Some(shown), false));
+        assert!(fixture.model.draft_page().is_none());
+        assert!(fixture.model.tend_draft_link().is_none());
+
+        // Taken away: it does not come back for that address while this message is written,
+        // and the message says it goes without one.
+        let bring = |fixture: &mut Fixture, words: &str| {
+            write(&mut fixture.model, words);
+            fixture.model.tend_draft_link();
+            fixture.model.rest_draft_link();
+            fixture.model.tend_draft_link();
+            fixture.model.take_link_asks()
+        };
+        let asks = bring(&mut fixture, "https://exemplo.com.br/a");
+        came(&mut fixture.model, asks[0].serial, Some(page("A")));
+        assert!(fixture.model.draft_page().is_some());
+        fixture.model.drop_draft_page();
+        assert!(fixture.model.draft_page().is_none());
+        assert!(bring(&mut fixture, "https://exemplo.com.br/a é este").is_empty(), "it is not asked again");
+        assert!(fixture.model.send_draft());
+        assert_eq!(last(&mut fixture), ("https://exemplo.com.br/a é este".to_owned(), None, true));
+
+        // The next message starts with nothing set aside: the same address has its page again.
+        let first = bring(&mut fixture, "https://exemplo.com.br/a");
+        assert_eq!(first.len(), 1);
+        // Another address in its place: what was being asked is stopped, and its answer let go.
+        let second = bring(&mut fixture, "https://exemplo.com.br/b");
+        assert!(first[0].cancel.is_cancelled() && !second[0].cancel.is_cancelled());
+        came(&mut fixture.model, first[0].serial, Some(page("A")));
+        assert!(fixture.model.draft_page().is_none());
+        // A site with nothing to show: no page, no complaint, and the message goes alone.
+        came(&mut fixture.model, second[0].serial, None);
+        assert!(fixture.model.draft_page().is_none());
+        assert!(fixture.model.notice.is_none());
+        assert!(fixture.model.send_draft());
+        assert_eq!(last(&mut fixture), ("https://exemplo.com.br/b".to_owned(), None, false));
+
+        // Sent before the page came: it goes without it, and the late answer finds nobody.
+        let late = bring(&mut fixture, "https://exemplo.com.br/c");
+        assert!(fixture.model.send_draft());
+        assert!(late[0].cancel.is_cancelled());
+        came(&mut fixture.model, late[0].serial, Some(page("C")));
+        assert!(fixture.model.draft_page().is_none());
+        assert_eq!(last(&mut fixture), ("https://exemplo.com.br/c".to_owned(), None, false));
+
+        // Where nothing is asked of the network (a demonstration), the page is a pretend one.
+        fixture.model.pretend_sound = true;
+        assert!(bring(&mut fixture, "https://exemplo.org/demo").is_empty());
+        assert_eq!(fixture.model.draft_page().map(|(_, page)| page.url.as_str()), Some("https://exemplo.org/demo"));
+        // The words are erased: the page goes with them.
+        write(&mut fixture.model, "");
+        assert!(fixture.model.tend_draft_link().is_none());
+        assert!(fixture.model.draft_page().is_none());
+    }
+
+    #[test]
     fn a_status_of_words_goes_out_with_the_page_of_its_address_and_is_taken_back() {
         use zapspace_model::ContactInfo;
 
@@ -4299,6 +5088,7 @@ mod tests {
             title: title.into(),
             description: None,
             thumbnail: None,
+            size: None,
         };
         // An answer to an older asking is let go; the one awaited is shown under the
         // address as it was written.
@@ -5213,6 +6003,70 @@ mod tests {
         fixture.model.toggle_pick(&answer);
         fixture.model.toggle_pick(&asked);
         assert!(fixture.model.picked.is_none(), "letting go of the last one ends the picking");
+    }
+
+    #[test]
+    fn a_message_of_a_group_is_answered_in_the_chat_with_whoever_wrote_it() {
+        let mut fixture = Fixture::new();
+        fixture.settle();
+        let group = jid("120363111111111111@g.us");
+        let carla = jid("5511933330001@s.whatsapp.net");
+        let mut asked = zapspace_wa::mock::fake_incoming(&group, "Carla Obras", Duration::from_secs(60));
+        asked.sender = carla.clone();
+        asked.text = Some("quem leva o bolo?".to_owned());
+        let mut mine = zapspace_wa::mock::fake_incoming(&group, "Eu", Duration::from_secs(30));
+        mine.from_me = true;
+        let (asked_id, mine_id) = (asked.id.clone(), mine.id.clone());
+        fixture.servers[EMPRESA].deliver(vec![asked, mine]);
+        fixture.settle();
+        fixture.model.open_chat(EMPRESA, &group);
+        fixture.model.refresh();
+        let place = fixture.model.tabs[EMPRESA].chats.iter().find(|row| row.chat.jid == group).unwrap().title.clone();
+        assert!(fixture.model.tabs[EMPRESA].chats.iter().all(|row| row.chat.jid != carla), "no chat with her yet");
+
+        // Not what this account wrote, and not a message that is not there.
+        assert!(!fixture.model.reply_privately(&mine_id));
+        assert!(!fixture.model.reply_privately(&MessageId::new("NOPE")));
+        assert!(fixture.model.is_open(EMPRESA, &group) && fixture.model.replying.is_none());
+
+        // The chat with her is made and opens, with the message of the group quoted.
+        assert!(fixture.model.reply_privately(&asked_id));
+        assert!(fixture.model.is_open(EMPRESA, &carla));
+        assert!(fixture.model.tabs[EMPRESA].chats.iter().any(|row| row.chat.jid == carla));
+        let replying = fixture.model.replying.clone().unwrap();
+        assert_eq!((replying.quote.id.clone(), replying.quote.origin.clone()), (asked_id.clone(), Some(group.clone())));
+        assert_eq!((replying.who.as_str(), replying.place.as_deref()), ("Carla Obras", Some(place.as_str())));
+        assert_eq!(replying.quote.text, "quem leva o bolo?");
+
+        // What is sent goes to her alone and says which group the message is of.
+        *fixture.model.draft_mut().unwrap() = "eu levo".into();
+        assert!(fixture.model.send_draft());
+        assert!(fixture.model.replying.is_none());
+        fixture.settle();
+        let sent = fixture.servers[EMPRESA].sent();
+        let last = sent.last().unwrap();
+        assert_eq!((last.chat.clone(), last.text.as_str()), (carla.clone(), "eu levo"));
+        assert_eq!((last.answers.clone(), last.answers_in.clone()), (Some(asked_id.clone()), Some(group.clone())));
+        // The bubble shows the quote though the message is not in this chat, with the group named.
+        fixture.model.refresh();
+        let row = fixture.model.thread.as_ref().unwrap().rows().last().unwrap().clone();
+        assert_eq!(row.message.quote.as_ref().and_then(|quote| quote.origin.clone()), Some(group.clone()));
+        assert_eq!(row.message.quote.as_ref().map(|quote| quote.text.as_str()), Some("quem leva o bolo?"));
+        assert_eq!(row.quote_who, Some(format!("Carla Obras · {place}")));
+        // A click on the quote goes to the message, where it is.
+        fixture.model.show_message(&asked_id);
+        assert!(fixture.model.is_open(EMPRESA, &group));
+        assert!(fixture.model.find_goal.is_some());
+
+        // Giving the answer up leaves the chat with her open, with nothing quoted.
+        assert!(fixture.model.reply_privately(&asked_id));
+        fixture.model.replying = None;
+        assert!(fixture.model.is_open(EMPRESA, &carla));
+        *fixture.model.draft_mut().unwrap() = "até lá".into();
+        assert!(fixture.model.send_draft());
+        fixture.settle();
+        let sent = fixture.servers[EMPRESA].sent();
+        assert_eq!((sent.last().unwrap().answers.clone(), sent.last().unwrap().answers_in.clone()), (None, None));
     }
 
     #[test]

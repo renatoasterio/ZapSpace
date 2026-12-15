@@ -1,0 +1,19 @@
+[package]
+name = "zapspace-whisper"
+description = "Writes down what is said in a sound, on this machine, for systems without the Mac's recognizer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "zapspace-whisper"
+path = "src/main.rs"
+
+[dependencies]
+# whisper.cpp, compiled from its source with CMake: the recognizer, on the processor.
+whisper-rs = { version = "0.16", default-features = false }
+# What an audio message travels as when it is not a voice note (an MP3, an `.m4a`), read in
+# Rust. Voice notes (Opus in Ogg) reach this program already turned into a WAV.
+symphonia = { version = "0.5", default-features = false, features = ["mp3", "aac", "isomp4", "wav", "pcm", "ogg", "vorbis", "flac"] }

@@ -17,7 +17,7 @@ use crate::fonts;
 use crate::format;
 use crate::open::{Busy, Want};
 use crate::state::{AccountTab, ContactCard, Model, Scope, SettingsState};
-use crate::theme::{Palette, account_color, on_color};
+use crate::theme::{Palette, account_color, mix, on_color};
 
 /// Width of the contents of the small windows, in points.
 const WIDTH: f32 = 400.0;
@@ -57,6 +57,9 @@ enum Open {
     Settings(usize),
     /// A new name for a folder, or the question before one is deleted: what [`Dialogs::folder`] says.
     Folder,
+    /// The model the recognizer reads: the question before it is brought, and how far it
+    /// is (see [`crate::speech`]).
+    Speech,
 }
 
 /// What is being done to a folder of the account at a position in the model's tabs.
@@ -112,6 +115,9 @@ pub struct Dialogs {
     color: Rgb,
     /// The sound of arriving messages being chosen for the account edited.
     chime: Chime,
+    /// Whether the sounds that arrive for the account added or edited are written down by
+    /// themselves.
+    transcribe: bool,
     /// Also take this device off the phone's linked devices when removing.
     unlink: bool,
     /// The user ticked that an account that did not open is to be removed all the same.
@@ -178,6 +184,10 @@ enum Outcome {
     Folder(usize, zapspace_core::FolderChange),
     /// Let calls ring when they arrive, or make them arrive silently.
     SilentCalls(bool),
+    /// Bring the model the recognizer reads.
+    BringSpeech,
+    /// Give its bringing up.
+    CancelSpeech,
 }
 
 /// For how long a chat is to keep quiet.
@@ -203,6 +213,7 @@ impl Default for Dialogs {
             phone: String::new(),
             color: ACCOUNT_COLORS[0],
             chime: Chime::default(),
+            transcribe: false,
             unlink: false,
             sure: false,
             focus_name: false,
@@ -257,6 +268,7 @@ impl Dialogs {
         self.label = format!("Conta {}", existing + 1);
         self.phone.clear();
         self.color = ACCOUNT_COLORS[existing % ACCOUNT_COLORS.len()];
+        self.transcribe = false;
         self.wheel.close();
         self.focus_name = true;
     }
@@ -270,6 +282,7 @@ impl Dialogs {
         self.color = account.profile.color;
         self.wheel.close();
         self.chime = Chime::from_word(account.profile.sound.as_deref());
+        self.transcribe = account.profile.transcribe;
         self.focus_name = true;
     }
 
@@ -394,6 +407,13 @@ impl Dialogs {
     }
 
     pub fn show(&mut self, ctx: &Context, control: &Control, model: &mut Model) {
+        // The window about the speech model is the model's to ask for and to take away: it
+        // waits for whatever else is open, and goes when the bringing is over.
+        match self.open {
+            Open::Nothing if model.speech_shown => self.open = Open::Speech,
+            Open::Speech if !model.speech_shown => self.open = Open::Nothing,
+            _ => {}
+        }
         if !self.is_open() {
             return;
         }
@@ -415,8 +435,8 @@ impl Dialogs {
             ui.set_width(width);
             ui.spacing_mut().item_spacing.y = 6.0;
             outcome = match self.open {
-                Open::Add => self.add_form(ui, model, &palette),
-                Open::Edit(tab) => self.edit_form(ui, model, tab, &palette),
+                Open::Add => fitted(ui, |ui| self.add_form(ui, model, &palette)),
+                Open::Edit(tab) => fitted(ui, |ui| self.edit_form(ui, model, tab, &palette)),
                 Open::Remove(tab) => self.remove_form(ui, model, tab, &palette),
                 Open::Broken(index) => self.broken_form(ui, model, index, &palette),
                 Open::Manage => manage_list(ui, model, &palette, &mut self.update_asked),
@@ -424,6 +444,7 @@ impl Dialogs {
                 Open::Contact => self.contact_form(ui, model, &palette),
                 Open::Settings(tab) => self.settings_form(ui, model, tab, &palette),
                 Open::Folder => self.folder_form(ui, model, &palette),
+                Open::Speech => speech_form(ui, model, &palette),
                 Open::Nothing => Outcome::Close,
             };
         });
@@ -434,9 +455,14 @@ impl Dialogs {
         match outcome {
             Outcome::Stay => {}
             Outcome::Close => {
+                if self.open == Open::Speech {
+                    model.hide_speech();
+                }
                 self.forget_typed();
                 self.open = Open::Nothing;
             }
+            Outcome::BringSpeech => model.bring_speech(),
+            Outcome::CancelSpeech => model.cancel_speech(),
             Outcome::AddTelegram => {
                 // With the values of another account, none are sent: the engine has them.
                 let credential = if self.app_built_in || (self.app_shared && telegram_account(model).is_some()) {
@@ -445,7 +471,10 @@ impl Dialogs {
                     format::telegram_app(&self.app_id, &self.app_hash).ok().map(|app| Secret::new(app.as_str()))
                 };
                 model.follow_next_account();
-                control.add_telegram_account(self.label.trim().to_owned(), self.color, credential);
+                control.add_telegram_account(self.label.trim().to_owned(), self.color, credential, self.transcribe);
+                if self.transcribe {
+                    model.speech_for_arrivals();
+                }
                 self.forget_typed();
                 self.open = Open::Nothing;
             }
@@ -482,7 +511,10 @@ impl Dialogs {
             }
             Outcome::Add => {
                 model.follow_next_account();
-                control.add_account(self.label.trim().to_owned(), self.color, self.phone_digits());
+                control.add_account(self.label.trim().to_owned(), self.color, self.phone_digits(), self.transcribe);
+                if self.transcribe {
+                    model.speech_for_arrivals();
+                }
                 self.open = Open::Nothing;
             }
             Outcome::Folder(tab, change) => {
@@ -497,6 +529,10 @@ impl Dialogs {
             Outcome::Save(tab) => {
                 model.set_appearance(tab, self.label.trim(), self.color);
                 model.set_chime(tab, self.chime);
+                // Left as it is where it is not offered: the choice was not on screen.
+                if model.scribe.can() {
+                    model.set_transcribe(tab, self.transcribe);
+                }
                 self.open = Open::Nothing;
             }
             Outcome::Remove(tab) => {
@@ -541,7 +577,7 @@ impl Dialogs {
         account_preview(ui, palette, &self.label, self.color, self.channel, &about);
         ui.add_space(12.0);
         match self.channel {
-            Channel::WhatsApp => self.add_number(ui, palette),
+            Channel::WhatsApp => self.add_number(ui, model, palette),
             Channel::Telegram => self.add_telegram(ui, model, palette),
         }
     }
@@ -552,6 +588,7 @@ impl Dialogs {
     fn add_telegram(&mut self, ui: &mut Ui, model: &Model, palette: &Palette) -> Outcome {
         let name = self.name_field(ui, palette);
         self.color_field(ui, palette);
+        self.transcribe_field(ui, model, palette);
         let accent = account_color(self.color);
 
         let other = telegram_account(model).filter(|_| !self.app_built_in);
@@ -647,9 +684,10 @@ impl Dialogs {
         outcome
     }
 
-    fn add_number(&mut self, ui: &mut Ui, palette: &Palette) -> Outcome {
+    fn add_number(&mut self, ui: &mut Ui, model: &Model, palette: &Palette) -> Outcome {
         let name = self.name_field(ui, palette);
         self.color_field(ui, palette);
+        self.transcribe_field(ui, model, palette);
 
         field_label(ui, palette, "Número do celular (opcional)");
         let accent = account_color(self.color);
@@ -1587,14 +1625,15 @@ impl Dialogs {
         }
         heading(ui, palette, "Editar conta");
         if model.tabs[tab].profile.channel == Channel::Telegram {
-            hint(ui, palette, "O nome, a cor e o som só existem aqui, no ZapSpace. O Telegram não é avisado.");
+            hint(ui, palette, "O que se escolhe aqui só existe no ZapSpace. O Telegram não é avisado.");
         } else {
-            hint(ui, palette, "O nome, a cor e o som só existem aqui, no ZapSpace. O WhatsApp não é avisado.");
+            hint(ui, palette, "O que se escolhe aqui só existe no ZapSpace. O WhatsApp não é avisado.");
         }
         ui.add_space(10.0);
         let name = self.name_field(ui, palette);
         self.color_field(ui, palette);
         let heard = self.chime_field(ui, palette);
+        self.transcribe_field(ui, model, palette);
         ui.add_space(8.0);
         let ready = !self.label.trim().is_empty();
         let enter = ui.input(|input| input.key_pressed(Key::Enter)) && name.lost_focus();
@@ -1745,6 +1784,30 @@ impl Dialogs {
 }
 
 impl Dialogs {
+    /// Whether the voice notes and audios that arrive for the account are written down by
+    /// themselves. Nothing is shown where sounds cannot be written down at all.
+    fn transcribe_field(&mut self, ui: &mut Ui, model: &Model, palette: &Palette) {
+        if !model.scribe.can() {
+            return;
+        }
+        field_label(ui, palette, "Transcrição de áudio");
+        let accent = account_color(self.color);
+        egui::Frame::new().fill(palette.raised).corner_radius(14).inner_margin(egui::Margin::symmetric(14, 4)).show(
+            ui,
+            |ui| {
+                switch_line(
+                    ui,
+                    palette,
+                    accent,
+                    "Transcrever áudios ao chegar",
+                    "Notas de voz e áudios viram texto, neste computador.",
+                    &mut self.transcribe,
+                );
+            },
+        );
+        ui.add_space(6.0);
+    }
+
     /// The sound of arriving messages: one choice for each, two rows of them. A click
     /// chooses it and plays it. Returns the sound to play, when one was clicked.
     fn chime_field(&mut self, ui: &mut Ui, palette: &Palette) -> Option<Chime> {
@@ -2094,6 +2157,92 @@ fn callout(ui: &mut Ui, palette: &Palette, icon: Icon, text: &str) {
         });
 }
 
+/// The window about the model the recognizer reads: the question before it is brought,
+/// how far the bringing is, and what went wrong with it.
+fn speech_form(ui: &mut Ui, model: &Model, palette: &Palette) -> Outcome {
+    use crate::speech::{self, Stage};
+
+    let size = crate::update::megabytes(speech::SIZE);
+    let words = |ui: &mut Ui, text: &str| {
+        ui.add(egui::Label::new(RichText::new(text).font(fonts::regular(13.5)).color(palette.text)).wrap());
+    };
+    let mut outcome = Outcome::Stay;
+    match &model.speech {
+        Stage::Quiet => return Outcome::Close,
+        Stage::Asked => {
+            heading(ui, palette, "Baixar o modelo de fala?");
+            ui.add_space(4.0);
+            words(
+                ui,
+                "Neste computador, quem transcreve os áudios é o próprio ZapSpace, com um modelo de \
+                 reconhecimento de fala que é baixado uma única vez.",
+            );
+            ui.add_space(8.0);
+            callout(
+                ui,
+                palette,
+                Icon::Download,
+                &format!("{size}, de {} (modelo Whisper, de código aberto).", speech::HOST),
+            );
+            ui.add_space(6.0);
+            callout(
+                ui,
+                palette,
+                Icon::Lock,
+                "Depois disso a transcrição acontece toda aqui: nenhum áudio e nenhum texto saem do computador.",
+            );
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                if primary(ui, "Baixar", palette.accent, true).clicked() {
+                    outcome = Outcome::BringSpeech;
+                }
+                if secondary(ui, "Agora não").clicked() {
+                    outcome = Outcome::Close;
+                }
+            });
+        }
+        Stage::Bringing(bringing) => {
+            heading(ui, palette, "Baixando o modelo de fala");
+            ui.add_space(4.0);
+            words(ui, "Os áudios que você pediu são transcritos assim que ele chegar.");
+            ui.add_space(12.0);
+            let (track, _) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::hover());
+            ui.painter().rect_filled(track, 3.0, mix(palette.raised, palette.weak, 0.35));
+            let mut arrived = track;
+            arrived.set_width((track.width() * bringing.fraction()).max(6.0));
+            ui.painter().rect_filled(arrived, 3.0, palette.accent);
+            ui.add_space(6.0);
+            hint(ui, palette, &format!("{} de {size}", crate::update::megabytes(bringing.done())));
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                if secondary(ui, "Continuar em segundo plano").clicked() {
+                    outcome = Outcome::Close;
+                }
+                if secondary(ui, "Cancelar").clicked() {
+                    outcome = Outcome::CancelSpeech;
+                }
+            });
+            // The line moves while the window is looked at.
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(120));
+        }
+        Stage::Failed(trouble) => {
+            heading(ui, palette, "O modelo de fala não foi baixado");
+            ui.add_space(4.0);
+            words(ui, trouble.text());
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                if primary(ui, "Tentar de novo", palette.accent, true).clicked() {
+                    outcome = Outcome::BringSpeech;
+                }
+                if secondary(ui, "Fechar").clicked() {
+                    outcome = Outcome::Close;
+                }
+            });
+        }
+    }
+    outcome
+}
+
 /// How the account will look: its tile, its name and its service, in a card of its colour.
 fn account_preview(ui: &mut Ui, palette: &Palette, label: &str, color: Rgb, channel: Channel, about: &str) {
     let fill = account_color(color);
@@ -2138,6 +2287,19 @@ fn quiet_button(ui: &mut Ui, palette: &Palette, icon: Icon, label: &str) -> egui
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+/// Shows a form that may be taller than the window is: it scrolls where it does not fit,
+/// and is as it would be without this where it does.
+fn fitted<R>(ui: &mut Ui, form: impl FnOnce(&mut Ui) -> R) -> R {
+    // The window's own margins, and some air above and below it.
+    let room = (ui.ctx().content_rect().height() - 100.0).max(200.0);
+    egui::ScrollArea::vertical()
+        .max_height(room)
+        .min_scrolled_height(room)
+        .auto_shrink([false, true])
+        .show(ui, form)
+        .inner
+}
+
 /// A switch that slides on and off, with what it is about at its left.
 fn switch_line(ui: &mut Ui, palette: &Palette, accent: Color32, title: &str, about: &str, on: &mut bool) {
     let width = ui.available_width();
@@ -2150,7 +2312,9 @@ fn switch_line(ui: &mut Ui, palette: &Palette, accent: Color32, title: &str, abo
     let painter = ui.painter();
     let track = Rect::from_center_size(pos2(rect.right() - 24.0, rect.center().y), vec2(40.0, 22.0));
     let t = ui.ctx().animate_bool(response.id, *on);
-    let fill = crate::theme::mix(palette.line, accent, t);
+    // Off, the track is a grey that shows on the card it lies on, in every theme.
+    let off = crate::theme::mix(palette.raised, palette.weak, 0.35);
+    let fill = crate::theme::mix(off, accent, t);
     painter.rect_filled(track, 11.0, fill);
     let knob = pos2(track.left() + 11.0 + t * 18.0, track.center().y);
     painter.circle_filled(knob, 8.5, if t > 0.5 { on_color(accent) } else { palette.panel });

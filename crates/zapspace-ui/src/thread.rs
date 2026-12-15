@@ -7,6 +7,7 @@
 //! older pages, and it labels each row (first of its day, whose name to show in
 //! a group) so that drawing needs no look at the neighbours.
 
+use zapspace_model::markup::{self, Lists, Marked};
 use zapspace_model::{AccountId, Cursor, Jid, Message, MessagePage, Reaction, StoredMessage, Timestamp};
 
 use crate::format::Clock;
@@ -19,6 +20,10 @@ pub struct Row {
     pub message: Message,
     /// The emojis it was answered with.
     pub reactions: Vec<Reaction>,
+    /// What is said in its sound, once that was written down here.
+    pub transcript: Option<String>,
+    /// Its sound is being written down right now. Owned by the view.
+    pub transcribing: bool,
     /// The calendar day as `yyyymmdd`.
     pub day: i32,
     /// `14:05`, worked out once instead of on every frame.
@@ -32,6 +37,12 @@ pub struct Row {
     pub starts_run: bool,
     /// Where the text points at somebody ("@Ana"), in bytes of the text.
     pub mentions: Vec<std::ops::Range<usize>>,
+    /// The words without the signs typed to dress them ("*bold*"), and how they are
+    /// dressed: read once, when the message comes or changes, and not on every frame.
+    /// `None` for words with no such sign, which are shown as they are.
+    pub typed: Option<Marked>,
+    /// The words of the message this one answers without such signs, when it has them.
+    pub quote_plain: Option<String>,
     /// Who wrote the message this one answers, as the view names them.
     pub quote_who: Option<String>,
     /// The topic of the group it was written in is named above it: the first of a run in that topic.
@@ -54,6 +65,7 @@ impl Row {
             | u8::from(!self.reactions.is_empty()) << 3
             | u8::from(self.show_topic) << 4
             | u8::from(self.revealed) << 5
+            | u8::from(self.transcribing) << 6
     }
 
     /// The topic of the group the message was written in, where the group has them.
@@ -91,6 +103,54 @@ impl Change {
             (Change::Nothing, Change::Nothing) => Change::Nothing,
         }
     }
+}
+
+/// The words of the message `message` answers without the signs typed to dress them, for
+/// the line that quotes it. `None` when they are shown as they are.
+fn quote_without_signs(message: &Message) -> Option<String> {
+    let quote = message.quote.as_ref().filter(|_| !message.chat.is_telegram())?;
+    crate::format::without_signs(&quote.text)
+}
+
+/// The words of a message without the signs typed to dress them, with how they are
+/// dressed and the web addresses among them marked to be clicked. `None` when the words
+/// are shown as they are: no sign counts in them, or the service dressed them itself.
+///
+/// On WhatsApp the signs travel in the words, so every message is read. On Telegram the
+/// service is told how the words are dressed and gives them back without signs: only what
+/// is still on its way out, or did not go, has them.
+pub fn typed_signs(message: &Message) -> Option<Marked> {
+    use zapspace_model::{DeliveryStatus, MessageKind, Span, SpanStyle};
+    if matches!(message.kind, MessageKind::Contact | MessageKind::System | MessageKind::Revoked)
+        || message.extra.as_ref().is_some_and(|extra| !extra.spans.is_empty())
+    {
+        return None;
+    }
+    let lists = if message.chat.is_telegram() {
+        let waiting = matches!(message.status, DeliveryStatus::Pending | DeliveryStatus::Failed);
+        if !(message.from_me && waiting) {
+            return None;
+        }
+        Lists::Kept
+    } else {
+        Lists::Dots
+    };
+    let mut marked = markup::read(message.text.as_deref()?, lists)?;
+    // An address inside a piece of code is code.
+    let code: Vec<std::ops::Range<usize>> = marked
+        .spans
+        .iter()
+        .filter(|span| matches!(span.style, SpanStyle::Code | SpanStyle::Pre))
+        .map(|span| span.start as usize..(span.start + span.len) as usize)
+        .collect();
+    for link in crate::format::links(&marked.text) {
+        if code.iter().all(|code| link.bytes.end <= code.start || code.end <= link.bytes.start) {
+            let (start, len) = (link.bytes.start, link.bytes.len());
+            marked.spans.push(Span { start: start as u32, len: len as u32, style: SpanStyle::Url });
+        }
+    }
+    marked.spans.sort_by_key(|span| span.start);
+    Some(marked)
 }
 
 pub struct Thread {
@@ -150,9 +210,13 @@ impl Thread {
     fn make_row(&self, stored: StoredMessage) -> Row {
         let timestamp = stored.message.timestamp;
         Row {
+            typed: typed_signs(&stored.message),
+            quote_plain: quote_without_signs(&stored.message),
             seq: stored.seq,
             message: stored.message,
             reactions: stored.reactions,
+            transcript: stored.transcript,
+            transcribing: false,
             day: self.clock.day_key(timestamp),
             time: self.clock.hour_minute(timestamp),
             starts_day: false,
@@ -246,6 +310,11 @@ impl Thread {
                         row.reactions = stored.reactions;
                         updated = true;
                     }
+                    if row.transcript != stored.transcript {
+                        row.transcript = stored.transcript;
+                        row.height = 0.0;
+                        updated = true;
+                    }
                     if row.message != stored.message {
                         if row.message.text != stored.message.text
                             || row.message.kind != stored.message.kind
@@ -256,6 +325,9 @@ impl Thread {
                             // Whoever it pointed at is told again with the new words.
                             row.mentions.clear();
                         }
+                        // The signs are read again: the words, or who dresses them, may be other.
+                        row.typed = typed_signs(&stored.message);
+                        row.quote_plain = quote_without_signs(&stored.message);
                         row.message = stored.message;
                         updated = true;
                     }
@@ -320,6 +392,7 @@ mod tests {
     fn stored(chat: &str, seq: i64, at: i64, from_me: bool, sender: &str) -> StoredMessage {
         StoredMessage {
             reactions: Vec::new(),
+            transcript: None,
             seq,
             message: Message {
                 id: MessageId::new(format!("M{seq}")),
@@ -339,6 +412,85 @@ mod tests {
                 extra: None,
             },
         }
+    }
+
+    fn said(chat: &str, words: &str) -> Message {
+        let mut message = stored(chat, 1, 0, false, chat).message;
+        message.text = Some(words.to_owned());
+        message
+    }
+
+    #[test]
+    fn the_signs_typed_in_a_message_are_read_when_it_comes_and_its_addresses_marked() {
+        use zapspace_model::{Extra, Span, SpanStyle};
+        let typed = typed_signs(&said(CHAT, "*veja* https://exemplo.com.br/a_b_c e `www.exemplo.com`")).unwrap();
+        assert_eq!(typed.text, "veja https://exemplo.com.br/a_b_c e www.exemplo.com");
+        let styles: Vec<(&str, &SpanStyle)> = typed
+            .spans
+            .iter()
+            .map(|span| (&typed.text[span.start as usize..(span.start + span.len) as usize], &span.style))
+            .collect();
+        // The address among the words is one to click; the one inside the code is code.
+        assert_eq!(
+            styles,
+            [
+                ("veja", &SpanStyle::Bold),
+                ("https://exemplo.com.br/a_b_c", &SpanStyle::Url),
+                ("www.exemplo.com", &SpanStyle::Code)
+            ]
+        );
+        // Words with no sign are shown as they are, and so are the ones that are not words of somebody.
+        assert!(typed_signs(&said(CHAT, "bom dia, 2*3*4")).is_none());
+        let mut notice = said(GROUP, "*Ana* entrou");
+        notice.kind = MessageKind::System;
+        assert!(typed_signs(&notice).is_none());
+        let mut card = said(CHAT, "_Ana_\n+5511999990000");
+        card.kind = MessageKind::Contact;
+        assert!(typed_signs(&card).is_none());
+        // A caption is read like any other words.
+        let mut photo = said(CHAT, "~antes~ depois");
+        photo.kind = MessageKind::Image;
+        assert_eq!(typed_signs(&photo).unwrap().text, "antes depois");
+
+        // What the service dressed itself is left to it.
+        let mut dressed = said(CHAT, "*já* vestido");
+        dressed.extra =
+            Some(Extra { spans: vec![Span { start: 0, len: 4, style: SpanStyle::Italic }], ..Extra::default() });
+        assert!(typed_signs(&dressed).is_none());
+    }
+
+    #[test]
+    fn on_telegram_only_what_is_still_going_out_has_signs() {
+        const ANA: &str = "5@user.tg";
+        // What came, and what the service already took, has its words as they are.
+        assert!(typed_signs(&said(ANA, "*não* é sinal")).is_none());
+        let mut mine = said(ANA, "- um\n- *dois*");
+        mine.from_me = true;
+        assert!(typed_signs(&mine).is_none());
+        // On its way, or not gone: read as it will be sent, with the list as it was typed.
+        for status in [DeliveryStatus::Pending, DeliveryStatus::Failed] {
+            mine.status = status;
+            assert_eq!(typed_signs(&mine).unwrap().text, "- um\n- dois");
+        }
+    }
+
+    #[test]
+    fn a_row_keeps_what_was_read_and_reads_again_when_the_words_change() {
+        let mut thread = Thread::new(AccountId::from_u128(1), Jid::new(CHAT), Clock::utc());
+        let mut first = stored(CHAT, 1, 0, false, CHAT);
+        first.message.text = Some("um *bom* dia".to_owned());
+        let mut answer = stored(CHAT, 2, MINUTE, true, CHAT);
+        answer.message.quote = Some(zapspace_model::Quote::of(&first.message));
+        thread.merge_newest(MessagePage { messages: vec![answer.clone(), first.clone()], older: None });
+        assert_eq!(thread.rows()[0].typed.as_ref().map(|typed| typed.text.as_str()), Some("um bom dia"));
+        assert_eq!(thread.rows()[0].message.text.as_deref(), Some("um *bom* dia"), "the words are kept as typed");
+        assert_eq!(thread.rows()[1].typed, None);
+        assert_eq!(thread.rows()[1].quote_plain.as_deref(), Some("um bom dia"));
+        // Its author rewrote it without signs.
+        first.message.text = Some("um dia".to_owned());
+        first.message.edited = true;
+        thread.merge_newest(MessagePage { messages: vec![answer, first], older: None });
+        assert_eq!(thread.rows()[0].typed, None);
     }
 
     fn msg(seq: i64, minutes: i64) -> StoredMessage {
@@ -564,6 +716,27 @@ mod tests {
         assert_eq!(Appended(1).then(Appended(2)), Appended(3));
         assert_eq!(Appended(1).then(Reset), Reset);
         assert_eq!(Reset.then(Updated), Reset);
+    }
+
+    #[test]
+    fn a_sound_that_was_written_down_is_measured_again_with_its_words() {
+        let mut thread = thread();
+        thread.merge_newest(page(vec![msg(1, 1), msg(2, 2)], None));
+        for row in thread.rows_mut() {
+            row.height = 40.0;
+        }
+        let mut heard = msg(2, 2);
+        heard.transcript = Some("a reunião ficou para sexta".to_owned());
+        assert_eq!(thread.merge_newest(page(vec![msg(1, 1), heard.clone()], None)), Change::Updated);
+        assert_eq!(thread.rows()[0].height, 40.0);
+        assert_eq!(thread.rows()[1].height, 0.0, "the words need room");
+        assert_eq!(thread.rows()[1].transcript.as_deref(), Some("a reunião ficou para sexta"));
+        // Nothing new: nothing to do.
+        assert_eq!(thread.merge_newest(page(vec![msg(1, 1), heard], None)), Change::Nothing);
+        // While it is being written down the row says so, which takes a line.
+        let before = thread.rows()[0].layout_key();
+        thread.rows_mut()[0].transcribing = true;
+        assert_ne!(thread.rows()[0].layout_key(), before);
     }
 
     fn in_topic(seq: i64, minutes: i64, topic: &str) -> StoredMessage {

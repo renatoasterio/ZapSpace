@@ -41,7 +41,9 @@ jobs:
       # What the build links against: D-Bus (keyring, notifications), ALSA (sound) and,
       # for the window, the X11 and Wayland headers winit asks pkg-config for. libopus is
       # compiled with CMake, which the runner already has; OpenH264 (video calls) with
-      # nasm for its fast paths. The test session gets a D-Bus
+      # nasm for its fast paths. whisper.cpp (the transcription of audio) is compiled with
+      # CMake too, and its bindings are written by bindgen, which reads the headers with
+      # libclang. The test session gets a D-Bus
       # and a keyring of its own, so the Secret Service is really used.
       - name: Packages
         run: |
@@ -49,7 +51,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             pkg-config libdbus-1-dev libasound2-dev libxkbcommon-dev libwayland-dev \
             libx11-dev libxcursor-dev libxrandr-dev libxi-dev \
-            dbus-x11 gnome-keyring nasm
+            dbus-x11 gnome-keyring nasm libclang-dev
           cmake --version
 
       - name: Build
@@ -77,12 +79,13 @@ jobs:
         env:
           ZAPSPACE_TELEGRAM_API_ID: ${{ secrets.ZAPSPACE_TELEGRAM_API_ID }}
           ZAPSPACE_TELEGRAM_API_HASH: ${{ secrets.ZAPSPACE_TELEGRAM_API_HASH }}
-        run: cargo build --release --locked -p zapspace-ui -p zapspace-cli -p zapspace-webcam
+        run: cargo build --release --locked -p zapspace-ui -p zapspace-cli -p zapspace-webcam -p zapspace-whisper
 
       - name: What the window links against
         run: |
           ldd target/release/zapspace-ui
           ldd target/release/zapspace-webcam
+          ldd target/release/zapspace-whisper
 
       - uses: actions/upload-artifact@v4
         with:
@@ -90,6 +93,7 @@ jobs:
           path: |
             target/release/zapspace-ui
             target/release/zapspace-webcam
+            target/release/zapspace-whisper
             target/release/zapspace
           if-no-files-found: error
           retention-days: 14
@@ -108,7 +112,19 @@ jobs:
           sudo apt-get install -y ./target/installer/*.deb
           test -x /usr/bin/zapspace
           test -x /usr/bin/zapspace-webcam
+          test -x /usr/bin/zapspace-whisper
           scripts/check-webcam.py /usr/bin/zapspace-webcam --pretend
+
+      # The transcription of audio, from end to end with the installed helper: the speech
+      # model is brought from where the window brings it from (and kept between runs), and
+      # a recording of speech has to come out written down, in the language it is spoken in.
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/speech
+          key: speech-model-${{ hashFiles('crates/zapspace-ui/src/speech.rs') }}
+
+      - name: Transcription
+        run: scripts/check-whisper.py /usr/bin/zapspace-whisper --cache "$RUNNER_TEMP/speech"
 
       - uses: actions/upload-artifact@v4
         with:

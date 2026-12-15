@@ -82,6 +82,17 @@ pub fn item(ui: &mut Ui, palette: &Palette, icon: Icon, label: &str) -> bool {
     line(ui, palette, Some(icon), label, false, true)
 }
 
+/// The same, with the keys that do it without the menu written pale at the end of the line.
+pub fn item_with_key(ui: &mut Ui, palette: &Palette, icon: Icon, label: &str, key: Option<&str>) -> bool {
+    let right = ui.max_rect().right();
+    let middle = ui.cursor().top() + LINE / 2.0;
+    let clicked = line(ui, palette, Some(icon), label, false, true);
+    if let Some(key) = key {
+        ui.painter().text(pos2(right - 12.0, middle), Align2::RIGHT_CENTER, key, fonts::regular(12.0), palette.weak);
+    }
+    clicked
+}
+
 /// One thing the menu does that cannot be undone: the same line, in the colour of an alert.
 pub fn danger(ui: &mut Ui, palette: &Palette, icon: Icon, label: &str) -> bool {
     line(ui, palette, Some(icon), label, true, true)

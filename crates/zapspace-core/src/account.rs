@@ -229,6 +229,9 @@ pub(crate) enum Cmd {
         quote: Option<Quote>,
         /// The text is a contact card (see `zapspace_model::card_text`).
         card: bool,
+        /// The page of the address in the text, and whether it goes without one.
+        link: Option<zapspace_model::LinkPreview>,
+        bare_link: bool,
     },
     SendMedia {
         chat: Jid,
@@ -359,6 +362,16 @@ pub(crate) enum Ask {
     BotCommands {
         chat: Jid,
     },
+    /// What the service makes of the address in a text that is being written.
+    LinkPage {
+        text: String,
+        serial: u64,
+    },
+    /// The picture of the page of a message's address, which the service keeps apart.
+    LinkPicture {
+        chat: Jid,
+        id: MessageId,
+    },
     Sponsored {
         chat: Jid,
     },
@@ -426,6 +439,8 @@ impl AccountHandle {
             text: text.into(),
             quote: None,
             card: false,
+            link: None,
+            bare_link: false,
         });
         id
     }
@@ -440,6 +455,8 @@ impl AccountHandle {
             text: zapspace_model::card_text(name, phone),
             quote: None,
             card: true,
+            link: None,
+            bare_link: false,
         });
         id
     }
@@ -454,6 +471,36 @@ impl AccountHandle {
             text: text.into(),
             quote: Some(quote),
             card: false,
+            link: None,
+            bare_link: false,
+        });
+        id
+    }
+
+    /// As [`Self::send_text`] and [`Self::send_reply`], saying what goes with the first
+    /// web address of the text: with `link`, its page, shown as a card under the words
+    /// here and wherever the message is read; with `bare_link`, nothing, even where the
+    /// service would make a page of it by itself. The page is kept with the message, so
+    /// a text that only goes out later goes with it all the same.
+    pub fn send_text_linked(
+        &self,
+        chat: &Jid,
+        text: impl Into<String>,
+        quote: Option<Quote>,
+        link: Option<zapspace_model::LinkPreview>,
+        bare_link: bool,
+    ) -> MessageId {
+        let id = MessageId::generate();
+        let link = link.and_then(zapspace_model::LinkPreview::kept);
+        let bare_link = bare_link && link.is_none();
+        let _ = self.commands.send(Cmd::SendText {
+            chat: chat.clone(),
+            id: id.clone(),
+            text: text.into(),
+            quote,
+            card: false,
+            link,
+            bare_link,
         });
         id
     }
@@ -512,6 +559,8 @@ impl AccountHandle {
             text: text.into(),
             quote: None,
             card: false,
+            link: None,
+            bare_link: false,
         });
         id
     }
@@ -780,6 +829,21 @@ impl AccountHandle {
         let _ = self.commands.send(Cmd::Ask(Ask::BotCommands { chat: chat.clone() }));
     }
 
+    /// Asks the service what it makes of the first web address in a text that is being
+    /// written, where the service is the one that makes the page
+    /// ([`zapspace_model::Capabilities::link_pages`]): it visits the site, this computer
+    /// does not. [`Event::LinkPage`] brings the answer, with the `serial` given here.
+    pub fn ask_link_page(&self, text: impl Into<String>, serial: u64) {
+        let _ = self.commands.send(Cmd::Ask(Ask::LinkPage { text: text.into(), serial }));
+    }
+
+    /// Asks the service for the picture of the page of a message's address, where it is
+    /// kept apart from the message. When it comes it is kept with the message, and
+    /// [`Event::MessagesChanged`] says so; when it does not, nothing is said.
+    pub fn want_link_picture(&self, chat: &Jid, id: &MessageId) {
+        let _ = self.commands.send(Cmd::Ask(Ask::LinkPicture { chat: chat.clone(), id: id.clone() }));
+    }
+
     /// Asks for the sponsored messages of a channel; [`Event::Sponsored`] brings them.
     pub fn ask_sponsored(&self, chat: &Jid) {
         let _ = self.commands.send(Cmd::Ask(Ask::Sponsored { chat: chat.clone() }));
@@ -948,8 +1012,8 @@ impl Actor {
                     let _ = done.send(());
                     return true;
                 }
-                Some(Cmd::SendText { chat, id, text, quote, card }) => {
-                    self.store_pending(chat, id, text, quote, card).await;
+                Some(Cmd::SendText { chat, id, text, quote, card, link, bare_link }) => {
+                    self.store_pending(chat, id, text, quote, card, link, bare_link).await;
                 }
                 Some(Cmd::SendMedia { chat, id, media }) => {
                     self.store_pending_media(chat, id, media).await;
@@ -1010,8 +1074,8 @@ impl Actor {
                         let _ = done.send(());
                         return Waited::Exit;
                     }
-                    Some(Cmd::SendText { chat, id, text, quote, card }) => {
-                        self.store_pending(chat, id, text, quote, card).await;
+                    Some(Cmd::SendText { chat, id, text, quote, card, link, bare_link }) => {
+                        self.store_pending(chat, id, text, quote, card, link, bare_link).await;
                     }
                     Some(Cmd::SendMedia { chat, id, media }) => {
                         self.store_pending_media(chat, id, media).await;
@@ -1164,9 +1228,12 @@ impl Actor {
 
     async fn on_command(&mut self, live: &mut Live, command: Cmd) -> Option<Ending> {
         match command {
-            Cmd::SendText { chat, id, text, quote, card } => {
-                if self.store_pending(chat.clone(), id.clone(), text.clone(), quote.clone(), card).await {
-                    self.dispatch(live, chat, id, text, quote, card).await;
+            Cmd::SendText { chat, id, text, quote, card, link, bare_link } => {
+                let stored = self
+                    .store_pending(chat.clone(), id.clone(), text.clone(), quote.clone(), card, link.clone(), bare_link)
+                    .await;
+                if stored {
+                    self.dispatch(live, chat, id, text, quote, card, link, bare_link).await;
                 }
                 None
             }
@@ -1445,7 +1512,12 @@ impl Actor {
                 media,
                 raw: original.raw.clone(),
                 quote: None,
-                extra: None,
+                // The page of its address goes on with it.
+                extra: original
+                    .extra
+                    .as_ref()
+                    .and_then(|extra| extra.link.clone())
+                    .and_then(|link| zapspace_model::Extra { link: Some(link), ..Default::default() }.or_none()),
             };
             let result = self.blocking(move |archive| archive.ingest(Origin::Live, &[copy])).await;
             let Some(outcome) = self.checked(result) else {
@@ -1471,6 +1543,7 @@ impl Actor {
 
     /// Stores a text as pending. It is the outbox: if it cannot be sent now it
     /// is sent when the account is next online.
+    #[allow(clippy::too_many_arguments)]
     async fn store_pending(
         &mut self,
         chat: Jid,
@@ -1478,6 +1551,8 @@ impl Actor {
         text: String,
         quote: Option<Quote>,
         card: bool,
+        link: Option<zapspace_model::LinkPreview>,
+        bare_link: bool,
     ) -> bool {
         let sender = self.shared.profile().own_address().unwrap_or_else(|| chat.clone());
         let message = Message {
@@ -1495,7 +1570,8 @@ impl Actor {
             media: None,
             raw: None,
             quote,
-            extra: None,
+            // What goes with the address in the words waits with them, and is what is shown.
+            extra: zapspace_model::Extra { link: link.map(Box::new), bare_link, ..Default::default() }.or_none(),
         };
         let result = self.blocking(move |archive| archive.ingest(Origin::Live, &[message])).await;
         let Some(outcome) = self.checked(result) else {
@@ -1507,6 +1583,7 @@ impl Actor {
     }
 
     /// Hands a stored text to the backend if the account is online.
+    #[allow(clippy::too_many_arguments)]
     async fn dispatch(
         &mut self,
         live: &mut Live,
@@ -1515,6 +1592,8 @@ impl Actor {
         text: String,
         quote: Option<Quote>,
         card: bool,
+        link: Option<zapspace_model::LinkPreview>,
+        bare_link: bool,
     ) {
         if !live.online || live.in_flight.contains(&id) {
             return;
@@ -1550,7 +1629,8 @@ impl Actor {
         // picture too. Not finding it is no reason not to answer.
         let reply = match quote {
             Some(quote) => {
-                let (of, answered) = (chat.clone(), quote.id.clone());
+                // A message of a group answered in private is kept with the group.
+                let (of, answered) = (quote.origin.clone().unwrap_or_else(|| chat.clone()), quote.id.clone());
                 // An answer to a status goes to its author's chat, but the status is kept
                 // with the statuses.
                 let found = self
@@ -1568,7 +1648,7 @@ impl Actor {
             }
             None => None,
         };
-        let command = Command::SendText { chat, id: id.clone(), text, reply };
+        let command = Command::SendText { chat, id: id.clone(), text, reply, link, bare_link };
         let sent =
             timeout(self.timing.stop_grace, live.commands.send(command)).await.is_ok_and(|result| result.is_ok());
         if !sent {
@@ -1706,7 +1786,10 @@ impl Actor {
                 continue;
             }
             match job {
-                Pending::Text(text) => self.dispatch(live, text.chat, text.id, text.text, text.quote, text.card).await,
+                Pending::Text(text) => {
+                    let (link, bare) = (text.link, text.bare_link);
+                    self.dispatch(live, text.chat, text.id, text.text, text.quote, text.card, link, bare).await;
+                }
                 Pending::Media(media) => self.dispatch_media(live, media.chat, media.id, media.media).await,
             }
         }
@@ -2235,6 +2318,49 @@ impl Actor {
                     shared.emit(Event::BotCommands { account, chat, commands: found });
                 });
             }
+            Ask::LinkPage { text, serial } => {
+                let Some(commands) = commands else {
+                    return shared.emit(Event::LinkPage { account, serial, page: None });
+                };
+                tokio::spawn(async move {
+                    let (reply, answer) = oneshot::channel();
+                    let page = match commands.send(Command::LinkPage { text, reply }).await {
+                        Ok(()) => answer.await.ok().flatten().and_then(zapspace_model::LinkPreview::kept),
+                        Err(_) => None,
+                    };
+                    shared.emit(Event::LinkPage { account, serial, page });
+                });
+            }
+            Ask::LinkPicture { chat, id } => {
+                let Some(commands) = commands else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let (archive, of) = (shared.archive.clone(), (chat.clone(), id.clone()));
+                    let kept = tokio::task::spawn_blocking(move || archive.message(&of.0, &of.1)).await;
+                    let Some(message) = kept.ok().and_then(Result::ok).flatten().map(|stored| stored.message) else {
+                        return;
+                    };
+                    // Only a page that came without its picture has one to bring.
+                    let lacks = message.extra.and_then(|extra| extra.link).is_some_and(|link| link.thumbnail.is_none());
+                    let Some(raw) = message.raw.filter(|_| lacks) else {
+                        return;
+                    };
+                    let (reply, answer) = oneshot::channel();
+                    if commands.send(Command::LinkPicture { raw, reply }).await.is_err() {
+                        return;
+                    }
+                    let Some(picture) = answer.await.ok().flatten() else {
+                        return;
+                    };
+                    let (archive, of) = (shared.archive.clone(), (chat.clone(), id));
+                    let stored =
+                        tokio::task::spawn_blocking(move || archive.set_link_picture(&of.0, &of.1, &picture)).await;
+                    if matches!(stored, Ok(Ok(true))) {
+                        shared.emit(Event::MessagesChanged { account, chat });
+                    }
+                });
+            }
             Ask::Sponsored { chat } => {
                 let Some(commands) = commands else {
                     return shared.emit(Event::Sponsored { account, chat, posts: Vec::new() });
@@ -2683,6 +2809,9 @@ impl Actor {
         let mut seen: HashSet<&Jid> = HashSet::new();
         let mut viewing: Vec<(Jid, Vec<ReadTarget>)> = Vec::new();
         let mut alerts: Vec<(Jid, MessageId)> = Vec::new();
+        // The sounds to write down, where the user asked for that of this account.
+        let listens = self.shared.profile().transcribe;
+        let mut sounds: Vec<(Jid, MessageId)> = Vec::new();
         for &index in &outcome.new_indices {
             let message = &messages[index];
             if seen.insert(&message.chat) {
@@ -2691,6 +2820,13 @@ impl Actor {
             // What people post for a day rings no bell and is not read by being on screen.
             if message.from_me || origin == Origin::History || message.chat.is_status() {
                 continue;
+            }
+            // Written down even when it rings no bell: it is read later all the same.
+            if listens
+                && matches!(message.kind, MessageKind::Voice | MessageKind::Audio)
+                && message.text.as_deref().is_none_or(str::is_empty)
+            {
+                sounds.push((message.chat.clone(), message.id.clone()));
             }
             // Read on the phone before it got here: nothing to read again or to ring for.
             if outcome.read_elsewhere.contains(&index) {
@@ -2732,6 +2868,9 @@ impl Actor {
         }
         for (chat, message) in alerts {
             self.shared.emit(Event::Notify { account, chat, message });
+        }
+        for (chat, message) in sounds {
+            self.shared.emit(Event::SoundArrived { account, chat, message });
         }
         self.refresh_unread().await;
     }

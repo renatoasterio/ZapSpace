@@ -20,8 +20,8 @@ Este documento diz o que funciona, o que fica de fora, como conectar a conta e o
 ## O que funciona
 
 - **Entrar** lendo um QR code com o celular, ou com o número de telefone, o código que o Telegram manda e, se a conta tiver, a senha da verificação em duas etapas.
-- **Conversas privadas, grupos e supergrupos**: texto, foto, vídeo, áudio, nota de voz, documento e contato; responder citando, encaminhar, editar, apagar para todos, reagir; lidas, "digitando…" e não lidas contadas pelo próprio Telegram.
-- **Formatação para leitura**: negrito, itálico, código, links de texto, menções e spoiler aparecem como foram escritos.
+- **Conversas privadas, grupos e supergrupos**: texto, foto, vídeo, áudio, nota de voz, documento e contato; responder citando (inclusive **no particular**, a uma mensagem de grupo), encaminhar, editar, apagar para todos, reagir; lidas, "digitando…" e não lidas contadas pelo próprio Telegram.
+- **Formatação**: negrito, itálico, código, links de texto, menções e spoiler aparecem como foram escritos. Ao escrever, os sinais do WhatsApp (`*negrito*`, `_itálico_`, `~riscado~`, `` `código` ``, bloco entre três crases e `> ` de citação) e os atalhos **⌘B**, **⌘I** e **⌘⇧X** viram a formatação do Telegram na hora de enviar e de editar. As listas vão como texto comum: o Telegram não tem listas. Sublinhado, spoiler e link com texto ainda não podem ser escritos.
 - **Histórico sob demanda**: ao conectar, cada conversa traz a sua última mensagem; subir a conversa busca o que é mais antigo, direto do Telegram.
 - **Grupos com tópicos** (as comunidades do Telegram) aparecem na lista como uma linha só, com o sinal # e a soma do que não foi lido nos tópicos. Um clique mostra os tópicos do grupo, cada um com a sua conversa; a seta volta para a lista. Silenciar e marcar como lido valem por tópico. Fixar e arquivar um tópico ainda não estão disponíveis, e sair de um tópico não existe: sai-se do grupo.
 - **Pastas**: as pastas da conta aparecem como filtros da lista, inclusive as que juntam tipos inteiros de conversa (todos os canais, os contatos, os não lidos…). Criar, renomear e apagar uma pasta, e pôr ou tirar uma conversa dela, muda a pasta também no Telegram. As regras de uma pasta (os tipos que ela junta) só se mudam pelo Telegram.
@@ -49,7 +49,7 @@ Este documento diz o que funciona, o que fica de fora, como conectar a conta e o
 - **Chats secretos** e **ligações em grupo** (os "chats de voz" de grupos e canais).
 - Uma ligação só conecta quando os dois aparelhos conseguem se alcançar pela internet: os servidores de retransmissão do Telegram (TURN e refletores) ainda não são usados. Em redes muito fechadas, como algumas corporativas, a ligação pode não completar.
 - No Linux e no Windows a imagem vai só em H.264. Alguns celulares só recebem VP8, e com eles a ligação fica só de voz; no Mac o ZapSpace manda VP8 quando é o que o outro lado aceita.
-- Escrever com formatação, links de convite (`t.me/+…`), mini-aplicativos, jogos e botões de pagamento (aparecem desabilitados).
+- Links de convite (`t.me/+…`), mini-aplicativos, jogos e botões de pagamento (aparecem desabilitados).
 - Figurinhas animadas: aparecem como o emoji que representam.
 - **Conversas arquivadas** no Telegram ficam fora da lista, como as arquivadas do WhatsApp: a janela ainda não tem a vista de arquivadas. O que chega nelas é guardado e aparece quando a conversa sai do arquivo.
 - Bloquear usuário, criar grupo ou canal, administrar membros e as configurações de privacidade da conta: isso continua no aplicativo do Telegram.

@@ -7,8 +7,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, Row, TransactionBehavior, named_params, params};
 use zapspace_model::{
     Change, Chat, ChatFilter, ChatFlags, ChatMeta, ContactInfo, Cursor, DeliveryStatus, Extra, Folder, FolderRules,
-    Jid, MediaInfo, Message, MessageChange, MessageId, MessageKind, MessagePage, Origin, OutgoingMedia, Quote,
-    Reaction, ReadTarget, SearchHit, SecretKey, StoredMessage, Timestamp, Unread,
+    Jid, LinkPreview, MediaInfo, Message, MessageChange, MessageId, MessageKind, MessagePage, Origin, OutgoingMedia,
+    Quote, Reaction, ReadTarget, SearchHit, SecretKey, StoredMessage, Timestamp, Unread,
 };
 use zeroize::Zeroizing;
 
@@ -224,9 +224,10 @@ const PAGE: &str = "
            d.mime, d.file_name, d.size, d.width, d.height, d.duration, d.animated, d.waveform, m.edited, m.quote, COALESCE(m.forwarded, 0),
            (SELECT group_concat(r.emoji || char(31) || (r.sender = '') || char(31) || r.count, char(30))
             FROM reaction AS r WHERE r.seq = m.seq),
-           m.extra
+           m.extra, t.body
     FROM message AS m
         LEFT JOIN media AS d ON d.seq = m.seq
+        LEFT JOIN transcript AS t ON t.seq = m.seq
         LEFT JOIN contact AS k ON k.jid = m.sender AND m.from_me = 0
         LEFT JOIN contact AS p ON p.jid = k.phone || '@s.whatsapp.net'
     WHERE m.chat = :chat AND (m.ts, m.seq) < (:ts, :seq)
@@ -238,7 +239,7 @@ const STORIES: &str = "
     SELECT m.seq, m.id, m.sender, COALESCE(k.name, p.name, m.sender_name, k.push_name, p.push_name),
            m.from_me, m.ts, m.kind, m.status, m.body,
            d.mime, d.file_name, d.size, d.width, d.height, d.duration, d.animated, d.waveform, m.edited, m.quote, COALESCE(m.forwarded, 0),
-           NULL, m.extra
+           NULL, m.extra, NULL
     FROM message AS m
         LEFT JOIN media AS d ON d.seq = m.seq
         LEFT JOIN contact AS k ON k.jid = m.sender AND m.from_me = 0
@@ -259,9 +260,10 @@ const GET_MESSAGE: &str = "
            d.mime, d.file_name, d.size, d.width, d.height, d.duration, d.animated, d.waveform, m.edited, m.quote, COALESCE(m.forwarded, 0),
            (SELECT group_concat(e.emoji || char(31) || (e.sender = '') || char(31) || e.count, char(30))
             FROM reaction AS e WHERE e.seq = m.seq),
-           m.extra, r.data
+           m.extra, t.body, r.data
     FROM message AS m
         LEFT JOIN media AS d ON d.seq = m.seq
+        LEFT JOIN transcript AS t ON t.seq = m.seq
         LEFT JOIN message_raw AS r ON r.seq = m.seq
         LEFT JOIN contact AS k ON k.jid = m.sender AND m.from_me = 0
         LEFT JOIN contact AS p ON p.jid = k.phone || '@s.whatsapp.net'
@@ -278,7 +280,8 @@ const PENDING_MEDIA: &str = "
     ORDER BY m.ts, m.seq
     LIMIT :limit";
 
-/// What was written, and the names of the files. A message found by both is shown once, by its text.
+/// What was written, the names of the files, and what is said in the sounds that were
+/// transcribed. A message found by more than one is shown once, by its text.
 const SEARCH: &str = "
     SELECT seq, chat, ts, from_me, excerpt FROM (
         SELECT m.seq AS seq, m.chat AS chat, m.ts AS ts, m.from_me AS from_me,
@@ -291,6 +294,12 @@ const SEARCH: &str = "
         FROM file_fts
         JOIN message AS m ON m.seq = file_fts.rowid
         WHERE file_fts MATCH :query AND (:chat IS NULL OR m.chat = :chat)
+          AND m.seq NOT IN (SELECT rowid FROM message_fts WHERE message_fts MATCH :query)
+        UNION ALL
+        SELECT m.seq, m.chat, m.ts, m.from_me, snippet(transcript_fts, 0, '[', ']', '…', 12)
+        FROM transcript_fts
+        JOIN message AS m ON m.seq = transcript_fts.rowid
+        WHERE transcript_fts MATCH :query AND (:chat IS NULL OR m.chat = :chat) AND m.chat != 'status@broadcast'
           AND m.seq NOT IN (SELECT rowid FROM message_fts WHERE message_fts MATCH :query)
     )
     ORDER BY ts DESC, seq DESC
@@ -309,7 +318,7 @@ const UNREAD: &str = "
       AND jid != 'status@broadcast'";
 
 const PENDING: &str = "
-    SELECT chat, id, body, ts, seq, quote, kind FROM message
+    SELECT chat, id, body, ts, seq, quote, kind, extra FROM message
     WHERE from_me = 1 AND status = 0 AND kind IN (0, 8) AND body IS NOT NULL
     ORDER BY ts, seq
     LIMIT :limit";
@@ -352,6 +361,10 @@ pub struct PendingText {
     pub quote: Option<Quote>,
     /// Whether it is a contact card (see `zapspace_model::card_text`), not words.
     pub card: bool,
+    /// The page of the address in its words, that goes with them.
+    pub link: Option<LinkPreview>,
+    /// It goes without the page of its address (see `zapspace_model::Extra::bare_link`).
+    pub bare_link: bool,
 }
 
 /// Somebody a message sent from here reached, and when.
@@ -790,6 +803,7 @@ impl Archive {
         let conn = self.read();
         let mut stmt = conn.prepare_cached(PENDING)?;
         let rows = stmt.query_map(named_params! { ":limit": limit.clamp(1, MAX_PAGE) as i64 }, |row| {
+            let extra = row.get::<_, Option<String>>(7)?.as_deref().and_then(extra_from).unwrap_or_default();
             Ok(PendingText {
                 chat: Jid::from(row.get::<_, String>(0)?),
                 id: MessageId::from(row.get::<_, String>(1)?),
@@ -798,6 +812,8 @@ impl Archive {
                 seq: row.get(4)?,
                 quote: row.get::<_, Option<String>>(5)?.as_deref().and_then(quote_from),
                 card: row.get::<_, i64>(6)? == i64::from(MessageKind::Contact.code()),
+                link: extra.link.map(|link| *link),
+                bare_link: extra.bare_link,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -959,6 +975,65 @@ impl Archive {
         Ok((changed > 0).then_some(seq))
     }
 
+    /// Keeps what is said in the sound of a message, as it was written down on this machine
+    /// in `language` (`pt-BR`, `en-US`). Words kept before give way to these. Only a sound
+    /// that is still here has a transcript: for a message that is not one, that was taken
+    /// back or that this archive does not have, nothing is kept. Returns the message's `seq`
+    /// when the words were stored.
+    pub fn set_transcript(
+        &self,
+        chat: &Jid,
+        id: &MessageId,
+        language: &str,
+        words: &str,
+    ) -> Result<Option<i64>, StoreError> {
+        let words = words.trim();
+        if words.is_empty() {
+            return Ok(None);
+        }
+        let conn = self.write();
+        let seq: Option<i64> = conn
+            .prepare_cached("SELECT seq FROM message WHERE chat = ?1 AND id = ?2 AND kind IN (?3, ?4)")?
+            .query_row(
+                params![chat.as_str(), id.as_str(), MessageKind::Audio.code(), MessageKind::Voice.code()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(seq) = seq else {
+            return Ok(None);
+        };
+        conn.prepare_cached(
+            "INSERT INTO transcript (seq, lang, body) VALUES (?1, ?2, ?3)
+             ON CONFLICT (seq) DO UPDATE SET lang = excluded.lang, body = excluded.body",
+        )?
+        .execute(params![seq, language, words])?;
+        Ok(Some(seq))
+    }
+
+    /// Gives the page of a message's address the picture it came without: a service that
+    /// keeps the picture apart sends it when asked. A page that already has one keeps it,
+    /// and a picture too big to keep is refused. Returns whether it was stored.
+    pub fn set_link_picture(&self, chat: &Jid, id: &MessageId, picture: &[u8]) -> Result<bool, StoreError> {
+        if picture.is_empty() || picture.len() > LinkPreview::PICTURE_BYTES {
+            return Ok(false);
+        }
+        let conn = self.write();
+        let found: Option<(i64, Option<String>)> = conn
+            .prepare_cached("SELECT seq, extra FROM message WHERE chat = ?1 AND id = ?2")?
+            .query_row([chat.as_str(), id.as_str()], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?;
+        let Some((seq, Some(mut extra))) = found.map(|(seq, extra)| (seq, extra.as_deref().and_then(extra_from)))
+        else {
+            return Ok(false);
+        };
+        match extra.link.as_mut() {
+            Some(link) if link.thumbnail.is_none() => link.thumbnail = Some(picture.to_vec()),
+            _ => return Ok(false),
+        }
+        conn.prepare_cached("UPDATE message SET extra = ?2 WHERE seq = ?1")?.execute((seq, extra_column(&extra)))?;
+        Ok(true)
+    }
+
     /// Applies what the author of a message did to it afterwards: a new text,
     /// or taking it back. Returns whether anything changed.
     ///
@@ -1046,12 +1121,31 @@ impl Archive {
                 if wordless || body.as_deref() == Some(text.as_str()) {
                     return Ok(false);
                 }
+                // The page of an address goes when the address is no longer in the words.
+                let mut kept = extra.as_deref().and_then(extra_from).unwrap_or_default();
+                if kept.link.as_ref().is_some_and(|link| !text.contains(link.url.as_str())) {
+                    kept.link = None;
+                    tx.prepare_cached("UPDATE message SET extra = ?2 WHERE seq = ?1")?
+                        .execute((seq, extra_column(&kept)))?;
+                }
                 let text = Some(text.as_str()).filter(|text| !text.is_empty());
                 tx.prepare_cached("UPDATE message SET body = ?2, edited = 1 WHERE seq = ?1")?.execute((seq, text))?;
             }
             Change::Rewritten { text, extra: now, edited } => {
                 let text = text.as_deref().filter(|text| !text.is_empty());
-                let now = now.as_ref().and_then(extra_column);
+                // The service says the page again without its picture, which it keeps apart:
+                // the one brought for the same address stays.
+                let had = extra.as_deref().and_then(extra_from).and_then(|kept| kept.link);
+                let now = match (now.as_ref(), had) {
+                    (Some(now), Some(had)) if now.link.as_ref().is_some_and(|link| link.url == had.url) => {
+                        let mut now = now.clone();
+                        if let Some(link) = now.link.as_mut().filter(|link| link.thumbnail.is_none()) {
+                            link.thumbnail = had.thumbnail;
+                        }
+                        extra_column(&now)
+                    }
+                    (now, _) => now.and_then(extra_column),
+                };
                 let edited = was_edited || *edited;
                 if body.as_deref() == text && extra == now && edited == was_edited {
                     return Ok(false);
@@ -1821,7 +1915,7 @@ impl Archive {
             .prepare_cached(GET_MESSAGE)?
             .query_row(named_params! { ":chat": chat.as_str(), ":id": id.as_str() }, |row| {
                 let mut stored = message_from_row(row, chat)?;
-                stored.message.raw = row.get(22)?;
+                stored.message.raw = row.get(23)?;
                 Ok(stored)
             })
             .optional()?;
@@ -2019,19 +2113,34 @@ fn media_from_row(row: &Row<'_>) -> rusqlite::Result<Option<MediaInfo>> {
 }
 
 /// A quote in the one column it is kept in: id, author, kind and words, parted by a
-/// character no address or id has. The words come last, so they may hold anything.
+/// character no address or id has. The words come last, so they may hold anything. The
+/// conversation the answered message is in, when it is another, goes after the author,
+/// parted from it by a character of the same kind: a quote kept before that was
+/// possible reads as one of the conversation itself.
 fn quote_column(quote: &Quote) -> String {
-    format!("{}\u{1f}{}\u{1f}{}\u{1f}{}", quote.id.as_str(), quote.sender.as_str(), quote.kind.code(), quote.text)
+    let origin = quote.origin.as_ref().map(|origin| format!("\u{1e}{}", origin.as_str())).unwrap_or_default();
+    format!(
+        "{}\u{1f}{}{origin}\u{1f}{}\u{1f}{}",
+        quote.id.as_str(),
+        quote.sender.as_str(),
+        quote.kind.code(),
+        quote.text
+    )
 }
 
 fn quote_from(column: &str) -> Option<Quote> {
     let mut parts = column.splitn(4, '\u{1f}');
     let (id, sender, kind, text) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+    let (sender, origin) = match sender.split_once('\u{1e}') {
+        Some((sender, origin)) => (sender, (!origin.is_empty()).then(|| Jid::new(origin))),
+        None => (sender, None),
+    };
     Some(Quote {
         id: MessageId::new(id),
         sender: Jid::new(sender),
         kind: MessageKind::from_code(kind.parse().ok()?),
         text: text.to_owned(),
+        origin,
     })
 }
 
@@ -2056,6 +2165,7 @@ fn message_from_row(row: &Row<'_>, chat: &Jid) -> rusqlite::Result<StoredMessage
             extra: row.get::<_, Option<String>>(21)?.as_deref().and_then(extra_from),
         },
         reactions: reactions_from(row.get::<_, Option<String>>(20)?.as_deref()),
+        transcript: row.get(22)?,
     })
 }
 
@@ -2080,6 +2190,7 @@ fn erase(tx: &rusqlite::Transaction<'_>, seq: i64) -> Result<(), StoreError> {
         .execute((seq, MessageKind::Revoked.code()))?;
     tx.prepare_cached("DELETE FROM reaction WHERE seq = ?1")?.execute([seq])?;
     tx.prepare_cached("DELETE FROM media WHERE seq = ?1")?.execute([seq])?;
+    tx.prepare_cached("DELETE FROM transcript WHERE seq = ?1")?.execute([seq])?;
     tx.prepare_cached("DELETE FROM message_raw WHERE seq = ?1")?.execute([seq])?;
     Ok(())
 }
@@ -2190,6 +2301,27 @@ mod tests {
         let page = archive.page(&Jid::new(ALICE), None, 10).unwrap();
         assert_eq!(page.messages.iter().filter(|stored| stored.message.quote.is_some()).count(), 1);
         assert_eq!(archive.pending_outgoing(10).unwrap()[0].quote, Some(Quote::of(&asked)));
+    }
+
+    #[test]
+    fn an_answer_given_in_private_keeps_where_the_message_it_answers_is() {
+        let (_dir, archive) = open_temp();
+        let mut asked = text(GROUP, "G1", 10, false, "quem leva o bolo?");
+        asked.sender = Jid::new(ALICE);
+        let mut answer = text(ALICE, "A1", 11, true, "eu levo");
+        answer.quote = Some(Quote::from_elsewhere(&asked));
+        archive.ingest(Origin::Live, &[asked.clone(), answer]).unwrap();
+        // The message is not in the chat of the answer, and the answer still shows it.
+        assert!(archive.message(&Jid::new(ALICE), &MessageId::new("G1")).unwrap().is_none());
+        let kept = archive.message(&Jid::new(ALICE), &MessageId::new("A1")).unwrap().unwrap().message.quote.unwrap();
+        assert_eq!(kept, Quote::from_elsewhere(&asked));
+        assert_eq!(kept.origin, Some(Jid::new(GROUP)));
+        assert_eq!((kept.sender, kept.text.as_str()), (Jid::new(ALICE), "quem leva o bolo?"));
+        assert_eq!(archive.pending_outgoing(10).unwrap()[0].quote, Some(Quote::from_elsewhere(&asked)));
+        // What was kept before a quote could say where is read as it always was.
+        let old = "G1\u{1f}5511999990001@s.whatsapp.net\u{1f}0\u{1f}oi";
+        assert_eq!(quote_from(old).unwrap().origin, None);
+        assert_eq!(quote_from(&quote_column(&Quote::of(&asked))).unwrap(), Quote::of(&asked));
     }
 
     fn text(chat: &str, id: &str, secs: i64, from_me: bool, body: &str) -> Message {
@@ -3279,6 +3411,77 @@ mod tests {
     }
 
     #[test]
+    fn what_is_said_in_a_sound_is_kept_read_back_and_searched() {
+        let (_dir, archive) = open_temp();
+        let mut voice = text(ALICE, "V1", 10, false, "");
+        voice.kind = MessageKind::Voice;
+        voice.text = None;
+        voice.raw = Some(vec![7]);
+        voice.media =
+            Some(MediaInfo { mime: "audio/ogg; codecs=opus".to_owned(), duration_ms: 9_000, ..MediaInfo::default() });
+        archive.ingest(Origin::Live, &[voice, text(ALICE, "T1", 11, false, "oi")]).unwrap();
+        let (chat, id) = (Jid::new(ALICE), MessageId::new("V1"));
+
+        // Only a sound this archive has gets one, and no words are no transcript.
+        assert_eq!(archive.set_transcript(&chat, &MessageId::new("T1"), "pt-BR", "oi").unwrap(), None);
+        assert_eq!(archive.set_transcript(&chat, &MessageId::new("nope"), "pt-BR", "oi").unwrap(), None);
+        assert_eq!(archive.set_transcript(&chat, &id, "pt-BR", "  ").unwrap(), None);
+
+        let words = "A reunião ficou para sexta-feira.";
+        let seq = archive.set_transcript(&chat, &id, "pt-BR", &format!(" {words}\n")).unwrap();
+        assert!(seq.is_some());
+        let page = archive.page(&chat, None, 10).unwrap();
+        let said: Vec<_> = page.messages.iter().map(|stored| stored.transcript.as_deref()).collect();
+        assert_eq!(said, [None, Some(words)]);
+        let stored = archive.message(&chat, &id).unwrap().unwrap();
+        assert_eq!(stored.transcript.as_deref(), Some(words));
+        assert_eq!(stored.message.raw, Some(vec![7]), "the record is still read from its own column");
+        assert!(!format!("{stored:?}").contains("sexta"), "the words stay out of the logs");
+
+        // The words are found as the text of a message is, in the chat they were said in.
+        let hits = archive.search("reuniao", None, 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(Some(hits[0].seq), seq);
+        assert!(hits[0].snippet.contains("[reunião]"), "{}", hits[0].snippet);
+        assert!(archive.search("reuniao", Some(&Jid::new(BOB)), 10).unwrap().is_empty());
+
+        // Written down again, the new words take the place of the old ones, in the search too.
+        archive.set_transcript(&chat, &id, "en-US", "The meeting moved to Friday.").unwrap();
+        assert!(archive.search("reuniao", None, 10).unwrap().is_empty());
+        assert_eq!(archive.search("meeting", Some(&chat), 10).unwrap().len(), 1);
+
+        // Taken back by who sent it: nothing of what was said is left.
+        let taken = MessageChange {
+            chat: chat.clone(),
+            id: id.clone(),
+            by: chat.clone(),
+            by_me: false,
+            change: Change::Revoked,
+        };
+        assert!(archive.apply_change(&taken).unwrap());
+        assert!(archive.search("meeting", None, 10).unwrap().is_empty());
+        assert_eq!(archive.message(&chat, &id).unwrap().unwrap().transcript, None);
+        assert_eq!(archive.set_transcript(&chat, &id, "en-US", "again").unwrap(), None);
+    }
+
+    #[test]
+    fn the_words_of_a_sound_go_with_its_chat_when_it_is_deleted() {
+        let (_dir, archive) = open_temp();
+        let mut voice = text(ALICE, "V1", 10, false, "");
+        voice.kind = MessageKind::Voice;
+        voice.text = None;
+        voice.media = Some(MediaInfo { mime: "audio/ogg; codecs=opus".to_owned(), ..MediaInfo::default() });
+        archive.ingest(Origin::Live, &[voice]).unwrap();
+        let chat = Jid::new(ALICE);
+        archive.set_transcript(&chat, &MessageId::new("V1"), "pt-BR", "o contrato chegou").unwrap();
+        assert_eq!(archive.search("contrato", None, 10).unwrap().len(), 1);
+        archive.delete_chat(&chat).unwrap();
+        assert!(archive.search("contrato", None, 10).unwrap().is_empty());
+        let left: i64 = archive.read().query_row("SELECT count(*) FROM transcript", [], |row| row.get(0)).unwrap();
+        assert_eq!(left, 0);
+    }
+
+    #[test]
     fn messages_that_could_not_be_shown_are_read_again_once_they_can() {
         let (_dir, archive) = open_temp();
         let mut older = text(ALICE, "A", 10, false, "x");
@@ -3369,6 +3572,90 @@ mod tests {
         expired.muted_until = Some(Some(Timestamp::from_secs(1)));
         archive.upsert_chats(&[expired]).unwrap();
         assert_eq!(archive.unread(now).unwrap(), Unread { chats: 2, messages: 3 });
+    }
+
+    fn page(picture: Option<Vec<u8>>) -> LinkPreview {
+        LinkPreview {
+            url: "https://exemplo.com.br/pao".into(),
+            title: "Pão caseiro".into(),
+            description: Some("Receita de pão, passo a passo.".into()),
+            thumbnail: picture,
+            size: Some((320, 168)),
+        }
+    }
+
+    #[test]
+    fn the_page_of_an_address_is_kept_with_its_message_and_goes_out_with_it() {
+        let (_dir, archive) = open_temp();
+        let alice = Jid::new(ALICE);
+        let picture = vec![0xff, 0xd8, 0xff, 1, 2, 3];
+        let mut with = text(ALICE, "L1", 10, true, "veja https://exemplo.com.br/pao");
+        with.extra = Some(Extra { link: Some(Box::new(page(Some(picture.clone())))), ..Extra::default() });
+        let mut without = text(ALICE, "L2", 20, true, "https://exemplo.com.br/pao");
+        without.extra = Some(Extra { bare_link: true, ..Extra::default() });
+        let mut came = text(ALICE, "L3", 30, false, "https://exemplo.com.br/pao");
+        came.extra = Some(Extra { link: Some(Box::new(page(None))), ..Extra::default() });
+        archive.ingest(Origin::Live, &[with, without, came, text(ALICE, "L4", 40, true, "sem endereço")]).unwrap();
+
+        // In a page of history, and looked up alone.
+        let rows = archive.page(&alice, None, 10).unwrap().messages;
+        let link_of = |id: &str| {
+            let row = rows.iter().find(|row| row.message.id.as_str() == id).unwrap();
+            row.message.extra.clone().and_then(|extra| extra.link).map(|link| *link)
+        };
+        assert_eq!(link_of("L1"), Some(page(Some(picture.clone()))));
+        assert_eq!(link_of("L3"), Some(page(None)));
+        assert_eq!(link_of("L4"), None);
+        let alone = archive.message(&alice, &MessageId::new("L1")).unwrap().unwrap().message.extra.unwrap();
+        assert_eq!(alone.link.as_deref(), Some(&page(Some(picture.clone()))));
+
+        // In the outbox: what goes with each text.
+        let outbox = archive.pending_outgoing(10).unwrap();
+        let waiting: Vec<_> =
+            outbox.iter().map(|text| (text.id.as_str(), text.link.is_some(), text.bare_link)).collect();
+        assert_eq!(waiting, [("L1", true, false), ("L2", false, true), ("L4", false, false)]);
+        assert_eq!(outbox[0].link, Some(page(Some(picture.clone()))));
+
+        // The picture a service sends later fills a page that has none, once.
+        let id = MessageId::new("L3");
+        assert!(archive.set_link_picture(&alice, &id, &[9, 9]).unwrap());
+        assert!(!archive.set_link_picture(&alice, &id, &[7]).unwrap(), "the one it has stays");
+        let now = archive.message(&alice, &id).unwrap().unwrap().message.extra.unwrap().link.unwrap();
+        assert_eq!(*now, page(Some(vec![9, 9])));
+        assert!(!archive.set_link_picture(&alice, &MessageId::new("L4"), &[9]).unwrap(), "no page, no picture");
+        assert!(!archive.set_link_picture(&alice, &MessageId::new("NOPE"), &[9]).unwrap());
+        let huge = vec![1; LinkPreview::PICTURE_BYTES + 1];
+        assert!(!archive.set_link_picture(&alice, &MessageId::new("L2"), &huge).unwrap());
+    }
+
+    #[test]
+    fn the_page_follows_the_words_when_they_change() {
+        let (_dir, archive) = open_temp();
+        let alice = Jid::new(ALICE);
+        let id = MessageId::new("L1");
+        let mut sent = text(ALICE, "L1", 10, true, "veja https://exemplo.com.br/pao");
+        sent.status = DeliveryStatus::Sent;
+        sent.extra = Some(Extra { link: Some(Box::new(page(Some(vec![1, 2])))), ..Extra::default() });
+        archive.ingest(Origin::Live, &[sent]).unwrap();
+        let link = |archive: &Archive| {
+            archive.message(&alice, &id).unwrap().unwrap().message.extra.and_then(|extra| extra.link).map(|link| *link)
+        };
+
+        // The service tells the page again, without its picture: the one kept stays.
+        let again = Change::Rewritten {
+            text: Some("veja https://exemplo.com.br/pao".into()),
+            extra: Some(Extra { link: Some(Box::new(page(None))), ..Extra::default() }),
+            edited: false,
+        };
+        archive.apply_change(&change(ALICE, "L1", ALICE, true, again)).unwrap();
+        assert_eq!(link(&archive), Some(page(Some(vec![1, 2]))));
+
+        // Other words around the same address: the page stays. Without the address: it goes.
+        let edit = |words: &str| change(ALICE, "L1", ALICE, true, Change::Edited(words.to_owned()));
+        assert!(archive.apply_change(&edit("olhem https://exemplo.com.br/pao que bom")).unwrap());
+        assert_eq!(link(&archive), Some(page(Some(vec![1, 2]))));
+        assert!(archive.apply_change(&edit("deixa para lá")).unwrap());
+        assert_eq!(link(&archive), None);
     }
 
     #[test]

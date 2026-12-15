@@ -11,6 +11,7 @@ mod account;
 mod channel;
 mod chat;
 mod ids;
+pub mod markup;
 mod media;
 mod message;
 mod paths;
@@ -26,7 +27,7 @@ pub use chat::{
     SearchHit, StoredMessage,
 };
 pub use ids::{AccountId, Jid, MessageId, Timestamp};
-pub use media::{FetchError, MediaInfo, MediaPart, OutgoingMedia, sticker_sound_path};
+pub use media::{FetchError, MediaInfo, MediaPart, OutgoingMedia, picture_size, sticker_sound_path};
 pub use message::{
     Button, ButtonAction, Change, DeliveryStatus, Extra, Keyboard, Message, MessageChange, MessageKind, Quote,
     Reaction, ReadTarget, Span, SpanStyle, card_parts, card_text,

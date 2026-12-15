@@ -22,8 +22,8 @@ use whatsapp_rust::types::presence::ReceiptType;
 use whatsapp_rust::waproto::whatsapp as wa;
 use whatsapp_rust::waproto::whatsapp::web_message_info::Status as WaStatus;
 use zapspace_model::{
-    BlockReason, Change, ChatMeta, ContactInfo, DeliveryStatus, Jid, LinkState, MediaInfo, Message, MessageChange,
-    MessageId, MessageKind, Quote, Timestamp,
+    BlockReason, Change, ChatMeta, ContactInfo, DeliveryStatus, Extra, Jid, LinkPreview, LinkState, MediaInfo, Message,
+    MessageChange, MessageId, MessageKind, Quote, Timestamp,
 };
 
 /// Year 9999: what "muted forever" is stored as.
@@ -435,6 +435,33 @@ fn raw_to_keep(message: &wa::Message, kind: MessageKind) -> Option<Vec<u8>> {
     (!bare_text).then(|| whatsapp_rust::waproto::codec::message_to_vec(message))
 }
 
+/// The page of the web address in a text, as whoever sent it made it: the card that
+/// comes with the words. Nothing is asked of the site here, now or later: what is shown
+/// is what came. `None` when there is none, when it has no title, or when the address it
+/// is of is not in the words (a card for somewhere the words do not say).
+pub fn link_of(message: &wa::Message) -> Option<LinkPreview> {
+    let extended = message.get_base_message().extended_text_message.as_option()?;
+    let url = non_empty(extended.matched_text.as_deref())?;
+    if !extended.text.as_deref().is_some_and(|text| text.contains(url.as_str())) {
+        return None;
+    }
+    let description = non_empty(extended.description.as_deref());
+    let page = LinkPreview {
+        // A page that says only what it is about is called by that.
+        title: non_empty(extended.title.as_deref()).or_else(|| description.clone())?,
+        description: description.filter(|_| non_empty(extended.title.as_deref()).is_some()),
+        thumbnail: extended.jpeg_thumbnail.clone().filter(|picture| !picture.is_empty()),
+        size: None,
+        url,
+    };
+    page.kept()
+}
+
+/// What is kept of a message beyond its words: the page of its address.
+fn extra_of(message: &wa::Message) -> Option<Extra> {
+    Extra { link: link_of(message).map(Box::new), ..Extra::default() }.or_none()
+}
+
 // -- live messages -------------------------------------------------------------
 
 /// The message this one answers, from what it carries of it. `chat` stands for the
@@ -459,11 +486,15 @@ pub fn quote_of(message: &wa::Message, chat: &Jid) -> Option<Quote> {
     )?;
     let id = non_empty(context.stanza_id.as_deref())?;
     let (kind, text) = context.quoted_message.as_option().and_then(describe).unwrap_or((MessageKind::Text, None));
+    // An answer given in private to a message of a group says which group it is in.
+    let origin =
+        non_empty(context.remote_jid.as_deref()).map(Jid::new).filter(|origin| origin.is_group() && origin != chat);
     Some(Quote {
         id: MessageId::new(id),
         sender: non_empty(context.participant.as_deref()).map(Jid::from).unwrap_or_else(|| chat.clone()),
         kind,
         text: text.unwrap_or_default().chars().take(Quote::LONGEST).collect(),
+        origin,
     })
 }
 
@@ -534,7 +565,7 @@ pub fn live_message(inbound: &InboundMessage) -> Option<Message> {
         media: media_info(&inbound.message),
         raw: raw_to_keep(&inbound.message, kind),
         quote: quote_of(&inbound.message, &jid(&source.chat)),
-        extra: None,
+        extra: extra_of(&inbound.message),
     })
 }
 
@@ -636,7 +667,7 @@ pub fn history_messages(conversation: &wa::Conversation, me: Option<&Jid>) -> Ve
             media: media_info(inner),
             raw: raw_to_keep(inner, kind),
             quote: quote_of(inner, &chat),
-            extra: None,
+            extra: extra_of(inner),
         });
     }
     out
@@ -1263,6 +1294,42 @@ mod tests {
         assert_eq!(message.text.as_deref(), Some("bom dia"));
         assert_eq!(message.status, DeliveryStatus::Delivered);
         assert_eq!(message.raw, None, "a bare text is not stored twice");
+    }
+
+    fn linked(words: &str, address: &str, title: Option<&str>, about: Option<&str>) -> wa::Message {
+        let mut extended = wa::message::ExtendedTextMessage::default();
+        extended.text = Some(words.to_owned());
+        extended.matched_text = Some(address.to_owned());
+        extended.title = title.map(str::to_owned);
+        extended.description = about.map(str::to_owned);
+        extended.jpeg_thumbnail = Some(vec![0xff, 0xd8, 0xff, 9]);
+        let mut message = wa::Message::default();
+        message.extended_text_message = MessageField::some(extended);
+        message
+    }
+
+    #[test]
+    fn a_text_that_comes_with_the_page_of_its_address_keeps_it() {
+        let words = "olha: https://exemplo.com.br/pao";
+        let message = linked(words, "https://exemplo.com.br/pao", Some("Pão caseiro"), Some("Passo a passo."));
+        let stored = live_message(&inbound(message, dm_from(ALICE), "3EB0LINK", 1_700_000_000)).unwrap();
+        assert_eq!((stored.kind, stored.text.as_deref()), (MessageKind::Text, Some(words)));
+        let link = stored.extra.and_then(|extra| extra.link).expect("the page that came with it");
+        assert_eq!((link.url.as_str(), link.title.as_str()), ("https://exemplo.com.br/pao", "Pão caseiro"));
+        assert_eq!(link.description.as_deref(), Some("Passo a passo."));
+        assert_eq!(link.thumbnail.as_deref(), Some(&[0xff, 0xd8, 0xff, 9][..]));
+
+        // Only a line about the page: it is what the card is called.
+        let untitled = linked(words, "https://exemplo.com.br/pao", None, Some("Passo a passo."));
+        let link = link_of(&untitled).unwrap();
+        assert_eq!((link.title.as_str(), link.description), ("Passo a passo.", None));
+        // A card for an address the words do not say, or with nothing to say, is not shown.
+        assert_eq!(link_of(&linked("clique aqui", "https://outro.example/", Some("Banco"), None)), None);
+        assert_eq!(link_of(&linked(words, "https://exemplo.com.br/pao", None, None)), None);
+        assert_eq!(link_of(&linked(words, "  ", Some("Pão"), None)), None);
+        // Words and nothing else have no page, and are kept as lightly as before.
+        let plain = live_message(&inbound(text("https://exemplo.com.br/pao"), dm_from(ALICE), "3EB0P", 1)).unwrap();
+        assert_eq!(plain.extra, None);
     }
 
     #[test]

@@ -169,6 +169,10 @@ fn answered(reply: &Reply) -> wa::ContextInfo {
     if reply.from_status {
         // Where the answered message lives: among the statuses, not in this chat.
         context.remote_jid = Some(Jid::STATUS.to_owned());
+    } else if let Some(origin) = &reply.quote.origin {
+        // A message of a group, answered in the chat with whoever wrote it: the other
+        // side shows the quote with the name of the group.
+        context.remote_jid = Some(origin.as_str().to_owned());
     }
     context.quoted_message = MessageField::some(quoted);
     context
@@ -1042,6 +1046,8 @@ enum Outgoing {
         id: MessageId,
         text: String,
         reply: Option<Reply>,
+        /// The page of the address in the text, that goes with it.
+        link: Option<LinkPreview>,
     },
     /// Somebody's contact card.
     Contact {
@@ -1168,8 +1174,9 @@ async fn session(context: AccountContext, mut commands: mpsc::Receiver<Command>,
             command = commands.recv() => match command {
                 None | Some(Command::Shutdown) => break Exit::Shutdown,
                 Some(Command::Logout) => break Exit::Logout,
-                Some(Command::SendText { chat, id, text, reply }) => {
-                    queue(&texts, &bridge, Outgoing::Text { chat, id, text, reply }).await;
+                // WhatsApp makes no page of an address: without one, the text goes bare anyway.
+                Some(Command::SendText { chat, id, text, reply, link, bare_link: _ }) => {
+                    queue(&texts, &bridge, Outgoing::Text { chat, id, text, reply, link }).await;
                 }
                 Some(Command::SendContact { chat, id, name, phone }) => {
                     queue(&texts, &bridge, Outgoing::Contact { chat, id, name, phone }).await;
@@ -1389,6 +1396,8 @@ async fn session(context: AccountContext, mut commands: mpsc::Receiver<Command>,
                     | Command::Join { .. }
                     | Command::PressButton { .. }
                     | Command::BotCommands { .. }
+                    | Command::LinkPage { .. }
+                    | Command::LinkPicture { .. }
                     | Command::Sponsored { .. }
                     | Command::SponsoredSeen { .. }
                     | Command::SponsoredClicked { .. }),
@@ -1469,8 +1478,8 @@ async fn send_loop(client: Arc<Client>, bridge: Arc<Bridge>, mut jobs: mpsc::Rec
                 bridge.forget_cancel(&id);
                 Event::Rejected { chat, id }
             }
-            Outgoing::Text { chat, id, text, reply } => {
-                let message = text_message(&client, &chat, text, reply).await;
+            Outgoing::Text { chat, id, text, reply, link } => {
+                let message = text_message(&client, &chat, text, reply, link.as_ref()).await;
                 if deliver(&client, &bridge, &chat, &id, message).await {
                     Event::Accepted { chat, id, timestamp: Timestamp::now(), raw: None, server_id: None }
                 } else {
@@ -2471,20 +2480,20 @@ async fn pointed_members(client: &Client, chat: &Jid, text: &str) -> Vec<String>
 
 /// What a text goes out as: plain, or, in a group, with the list of the members it
 /// points at, so that their phones tell them and show their names.
-async fn text_message(client: &Client, chat: &Jid, text: String, reply: Option<Reply>) -> wa::Message {
-    use whatsapp_rust::waproto::protobuf::MessageField;
+async fn text_message(
+    client: &Client,
+    chat: &Jid,
+    text: String,
+    reply: Option<Reply>,
+    link: Option<&LinkPreview>,
+) -> wa::Message {
     let pointed = pointed_members(client, chat, &text).await;
     if pointed.is_empty() && reply.is_none() {
-        return wa::Message::text(text);
+        return outgoing::text(text, None, link);
     }
     let mut context = reply.as_ref().map(answered).unwrap_or_default();
     context.mentioned_jid = pointed;
-    let mut extended = wa::message::ExtendedTextMessage::default();
-    extended.text = Some(text);
-    extended.context_info = MessageField::some(context);
-    let mut message = wa::Message::default();
-    message.extended_text_message = MessageField::some(extended);
-    message
+    outgoing::text(text, Some(context), link)
 }
 
 async fn find_number(client: &Client, phone: &str) -> Result<Option<Jid>, ()> {
@@ -2707,6 +2716,7 @@ mod tests {
             sender: Jid::new("5511911110001@s.whatsapp.net"),
             kind: MessageKind::Text,
             text: "qual é o prazo?".into(),
+            origin: None,
         };
         let mut extended = wa::message::ExtendedTextMessage::default();
         extended.text = Some("sexta".into());
@@ -2717,6 +2727,53 @@ mod tests {
         let chat = Jid::new("120363000000000001@g.us");
         assert_eq!(super::convert::quote_of(&message, &chat), Some(quote));
         assert_eq!(super::convert::quote_of(&wa::Message::text("oi".to_owned()), &chat), None);
+    }
+
+    #[test]
+    fn an_answer_given_in_private_says_which_group_the_message_is_in() {
+        use whatsapp_rust::waproto::protobuf::MessageField;
+        use whatsapp_rust::waproto::whatsapp as wa;
+        use zapspace_model::{Jid, MessageId, MessageKind, Quote};
+
+        let group = Jid::new("120363000000000001@g.us");
+        let ana = Jid::new("5511911110001@s.whatsapp.net");
+        let quote = Quote {
+            id: MessageId::new("3EB0ABCDEF"),
+            sender: ana.clone(),
+            kind: MessageKind::Text,
+            text: "quem leva o bolo?".into(),
+            origin: Some(group.clone()),
+        };
+        let context = answered(&crate::Reply { quote: quote.clone(), raw: None, from_status: false });
+        // Which message, whose, and where it is: the three the other side needs.
+        assert_eq!(context.stanza_id.as_deref(), Some("3EB0ABCDEF"));
+        assert_eq!(context.participant.as_deref(), Some(ana.as_str()));
+        assert_eq!(context.remote_jid.as_deref(), Some(group.as_str()));
+        let words = context.quoted_message.as_option().and_then(|quoted| quoted.conversation.clone());
+        assert_eq!(words.as_deref(), Some("quem leva o bolo?"));
+
+        let mut extended = wa::message::ExtendedTextMessage::default();
+        extended.text = Some("eu levo".into());
+        extended.context_info = MessageField::some(context);
+        let mut message = wa::Message::default();
+        message.extended_text_message = MessageField::some(extended);
+        // Read in the chat of two, it is a quote of the group; read in the group itself
+        // (an answer there that names its own chat), it is one of the chat.
+        assert_eq!(super::convert::quote_of(&message, &ana), Some(quote.clone()));
+        assert_eq!(super::convert::quote_of(&message, &group), Some(Quote { origin: None, ..quote }));
+    }
+
+    #[test]
+    fn an_answer_in_the_same_chat_names_no_other() {
+        use zapspace_model::{Jid, MessageId, MessageKind, Quote};
+        let quote = Quote {
+            id: MessageId::new("3EB0ABCDEF"),
+            sender: Jid::new("5511911110001@s.whatsapp.net"),
+            kind: MessageKind::Text,
+            text: "oi".into(),
+            origin: None,
+        };
+        assert_eq!(answered(&crate::Reply { quote, raw: None, from_status: false }).remote_jid, None);
     }
 
     #[test]

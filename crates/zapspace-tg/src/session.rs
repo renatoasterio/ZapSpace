@@ -227,7 +227,9 @@ impl<W: Wire> Ctx<W> {
             }
             for one in &parsed {
                 let Some(chat) = dialog_id(&one.message.chat) else { continue };
+                // What is answered from another chat is not asked for here: it is not in this one.
                 if let Some(answered) = one.answers
+                    && one.answers_in.is_none()
                     && !state.quotes.contains_key(&(chat, answered))
                 {
                     missing.entry(one.message.chat.clone()).or_default().push(answered);
@@ -253,15 +255,19 @@ impl<W: Wire> Ctx<W> {
         let messages = parsed
             .drain(..)
             .map(|one| {
-                let Parsed { mut message, answers, answered_text, reactions, .. } = one;
-                let chat = dialog_id(&message.chat).unwrap_or_default();
+                let Parsed { mut message, answers, answers_in, answered_text, reactions } = one;
+                // A message of a group answered in private is remembered under the group.
+                let chat = dialog_id(answers_in.as_ref().unwrap_or(&message.chat)).unwrap_or_default();
                 if let Some(answered) = answers {
                     let mut quote = state.quotes.get(&(chat, answered)).cloned().unwrap_or_else(|| Quote {
                         id: convert::id_of(answered),
+                        // Nothing says who wrote it: in the chat of two, the one who did not answer.
                         sender: message.chat.clone(),
                         kind: MessageKind::Text,
                         text: String::new(),
+                        origin: None,
                     });
+                    quote.origin = answers_in;
                     // Only a part of it was picked to be answered.
                     if let Some(picked) = answered_text {
                         quote.text = picked.chars().take(Quote::LONGEST).collect();

@@ -50,6 +50,8 @@ pub struct State {
     point_closed: Option<usize>,
     /// Where the cursor goes on the next frame, in characters: after a name just written.
     point_cursor: Option<usize>,
+    /// The signs that dress the words of the caption: what was read of them, and what is selected.
+    signs: super::markbox::Signs,
 }
 
 /// The people an "@" word being written in a caption may be about.
@@ -689,6 +691,12 @@ fn caption_field(
         .show(ui, |ui| {
             ui.set_width(WIDTH - 32.0);
             ScrollArea::vertical().max_height(96.0).auto_shrink([false, true]).show(ui, |ui| {
+                // A caption takes the same signs as a message, by the same keys and the same menu.
+                let mut signs = std::mem::take(&mut state.signs);
+                signs.keys(ui, &mut item.caption, None, Modifiers::SHIFT);
+                let mut dressed = |ui: &egui::Ui, text: &dyn egui::TextBuffer, wrap: f32| {
+                    signs.layout(ui, text.as_str(), wrap, 14.5, palette)
+                };
                 let edit = TextEdit::multiline(&mut item.caption)
                     .id_salt(("attach-caption", item.id))
                     .font(fonts::regular(14.5))
@@ -696,9 +704,12 @@ fn caption_field(
                     .desired_rows(1)
                     .desired_width(f32::INFINITY)
                     .frame(egui::Frame::NONE)
+                    .layouter(&mut dressed)
                     .return_key(Some(KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter)));
                 let output = edit.show(ui);
                 let response = output.response.response;
+                signs.menu(ui, &response, &mut item.caption, None, palette);
+                state.signs = signs;
                 if state.focused_for != Some(item.id) {
                     state.focused_for = Some(item.id);
                     state.point = None;

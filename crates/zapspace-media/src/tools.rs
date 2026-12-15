@@ -70,6 +70,17 @@ pub(crate) fn run_at(
     capture_at(program.as_os_str(), tool, args, limit, cancel).map(drop)
 }
 
+/// Like [`capture`], of a helper of ZapSpace's own: the file at `program`, spoken of as `tool`.
+pub(crate) fn capture_from(
+    program: &std::path::Path,
+    tool: &'static str,
+    args: &[&OsStr],
+    limit: Duration,
+    cancel: &Cancel,
+) -> Result<String, MediaError> {
+    capture_at(program.as_os_str(), tool, args, limit, cancel)
+}
+
 fn capture_at(
     program: &OsStr,
     tool: &'static str,
@@ -80,16 +91,21 @@ fn capture_at(
     if cancel.is_cancelled() {
         return Err(MediaError::Cancelled);
     }
-    let mut child = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|failure| match failure.kind() {
-            io::ErrorKind::NotFound => MediaError::ToolMissing(tool),
-            _ => MediaError::Io(failure),
-        })?;
+    let mut command = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        /// `CREATE_NO_WINDOW`: the tools are console programs, and the window has no console.
+        const NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(NO_WINDOW);
+    }
+    let mut child =
+        command.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(
+            |failure| match failure.kind() {
+                io::ErrorKind::NotFound => MediaError::ToolMissing(tool),
+                _ => MediaError::Io(failure),
+            },
+        )?;
     // Read both outputs on the side: a tool that writes more than a pipe holds
     // would block forever if nobody listened.
     let stdout = listen(child.stdout.take(), OUTPUT_BYTES);

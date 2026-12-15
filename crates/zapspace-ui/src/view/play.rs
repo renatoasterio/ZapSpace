@@ -89,6 +89,8 @@ pub struct Play {
     hover: Option<(PathBuf, f64)>,
     /// A step was put in, and no frame was drawn since to take it in.
     waiting: bool,
+    /// The last key went with Shift, Cmd or the like, which are still down.
+    held: bool,
 }
 
 impl Play {
@@ -229,6 +231,9 @@ impl Play {
         raw.events.clear();
         raw.dropped_files.clear();
         raw.hovered_files.clear();
+        if std::mem::take(&mut self.held) {
+            raw.events.push(Event::ModifiersChanged(Modifiers::NONE));
+        }
         if let Some((path, until)) = &self.hover {
             if elapsed < *until {
                 raw.hovered_files.push(HoveredFile { path: Some(path.clone()), mime: String::new() });
@@ -268,6 +273,13 @@ impl Play {
                 modifiers: Modifiers::NONE,
             }),
             Act::Key(key, modifiers) => {
+                // A real keyboard says which of these keys are down, not only on the key that is
+                // pressed with them: what asks "is Shift down?" has to hear yes. They are let go
+                // in the next frame.
+                if modifiers != Modifiers::NONE {
+                    raw.events.push(Event::ModifiersChanged(modifiers));
+                    self.held = true;
+                }
                 for pressed in [true, false] {
                     raw.events.push(Event::Key { key, physical_key: None, pressed, repeat: false, modifiers });
                 }

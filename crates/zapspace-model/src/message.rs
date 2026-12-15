@@ -2,7 +2,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Jid, MediaInfo, MessageId, Timestamp};
+use crate::{Jid, LinkPreview, MediaInfo, MessageId, Timestamp};
 
 /// What a message carries. UI text for each kind (for example "Foto" in a chat
 /// preview) belongs to the UI, so it can be localised; nothing here is
@@ -172,6 +172,13 @@ pub struct Extra {
     /// Who signed a post of a channel.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature: Option<String>,
+    /// The page of the web address in the words, shown as a card with them: what came
+    /// with the message, or what was shown to whoever wrote it before it was sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<Box<LinkPreview>>,
+    /// The words go out without the page of their address: whoever wrote them said so.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bare_link: bool,
 }
 
 impl Extra {
@@ -182,6 +189,8 @@ impl Extra {
             && self.views.is_none()
             && self.topic.is_none()
             && self.signature.is_none()
+            && self.link.is_none()
+            && !self.bare_link
     }
 
     /// `None` when there is nothing to keep.
@@ -313,6 +322,10 @@ pub struct Quote {
     pub kind: MessageKind,
     /// Its words, or its caption; empty when it had none.
     pub text: String,
+    /// The conversation the answered message is in, when it is not the one the answer
+    /// is in: a message of a group answered in the chat with whoever wrote it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<Jid>,
 }
 
 impl Quote {
@@ -327,7 +340,24 @@ impl Quote {
             sender: message.sender.clone(),
             kind: message.kind,
             text: text.chars().take(Self::LONGEST).collect(),
+            origin: None,
         }
+    }
+
+    /// A quote of `message` for an answer that goes to another conversation than the
+    /// one it is in: the answer says where the message is.
+    pub fn from_elsewhere(message: &Message) -> Self {
+        Self { origin: Some(message.chat.clone()), ..Self::of(message) }
+    }
+
+    /// Whether `message` can be answered in the chat with whoever wrote it alone: it is of
+    /// somebody else, in a group. Not one of this account, not in a chat that already is
+    /// of two, not in a channel, where nobody is written to.
+    pub fn can_go_private(message: &Message) -> bool {
+        !message.from_me
+            && message.chat.is_group()
+            && message.sender.is_person()
+            && !matches!(message.kind, MessageKind::System | MessageKind::Revoked)
     }
 }
 
@@ -392,6 +422,80 @@ mod tests {
         let text = serde_json::to_string(&dressed).unwrap();
         assert_eq!(serde_json::from_str::<Extra>(&text).unwrap(), dressed);
         assert_eq!(serde_json::from_str::<Extra>("{}").unwrap(), Extra::default());
+    }
+
+    #[test]
+    fn the_page_of_an_address_is_kept_with_the_message_and_so_is_leaving_it_out() {
+        let page = LinkPreview {
+            url: "https://exemplo.com.br".into(),
+            title: "Exemplo".into(),
+            description: None,
+            thumbnail: Some(vec![0xff, 0xd8, 0xff]),
+            size: None,
+        };
+        let with = Extra { link: Some(Box::new(page)), ..Extra::default() };
+        assert!(!with.is_empty());
+        let text = serde_json::to_string(&with).unwrap();
+        assert_eq!(text, r#"{"link":{"url":"https://exemplo.com.br","title":"Exemplo","thumbnail":"/9j/"}}"#);
+        assert_eq!(serde_json::from_str::<Extra>(&text).unwrap(), with);
+
+        let without = Extra { bare_link: true, ..Extra::default() };
+        assert!(!without.is_empty());
+        assert_eq!(serde_json::to_string(&without).unwrap(), r#"{"bare_link":true}"#);
+        assert_eq!(serde_json::from_str::<Extra>(r#"{"bare_link":true}"#).unwrap(), without);
+    }
+
+    fn said(chat: &str, sender: &str, from_me: bool, kind: MessageKind) -> Message {
+        Message {
+            id: MessageId::new("G1"),
+            chat: Jid::new(chat),
+            sender: Jid::new(sender),
+            sender_name: None,
+            from_me,
+            timestamp: Timestamp::from_secs(1),
+            kind,
+            text: Some("quem leva o bolo?".into()),
+            status: DeliveryStatus::Delivered,
+            edited: false,
+            forwarded: false,
+            media: None,
+            raw: None,
+            quote: None,
+            extra: None,
+        }
+    }
+
+    #[test]
+    fn only_what_somebody_else_wrote_in_a_group_is_answered_in_private() {
+        const ANA: &str = "5511988887777@s.whatsapp.net";
+        let group = "120363000000000001@g.us";
+        assert!(Quote::can_go_private(&said(group, ANA, false, MessageKind::Text)));
+        assert!(Quote::can_go_private(&said(group, "77001122334455@lid", false, MessageKind::Image)));
+        assert!(Quote::can_go_private(&said("4001@chat.tg", "42@user.tg", false, MessageKind::Text)));
+        assert!(Quote::can_go_private(&said("900.7@topic.tg", "42@user.tg", false, MessageKind::Text)));
+        // Mine, a chat of two, a channel, a post signed by the group itself, a notice.
+        assert!(!Quote::can_go_private(&said(group, ANA, true, MessageKind::Text)));
+        assert!(!Quote::can_go_private(&said(ANA, ANA, false, MessageKind::Text)));
+        assert!(!Quote::can_go_private(&said("55@channel.tg", "55@channel.tg", false, MessageKind::Text)));
+        assert!(!Quote::can_go_private(&said("1@newsletter", "1@newsletter", false, MessageKind::Text)));
+        assert!(!Quote::can_go_private(&said("900@super.tg", "900@super.tg", false, MessageKind::Text)));
+        assert!(!Quote::can_go_private(&said(group, ANA, false, MessageKind::System)));
+        assert!(!Quote::can_go_private(&said(group, ANA, false, MessageKind::Revoked)));
+    }
+
+    #[test]
+    fn a_quote_for_another_conversation_says_where_the_message_is() {
+        let asked = said("120363000000000001@g.us", "5511988887777@s.whatsapp.net", false, MessageKind::Text);
+        assert_eq!(Quote::of(&asked).origin, None);
+        let quote = Quote::from_elsewhere(&asked);
+        assert_eq!(quote.origin, Some(asked.chat.clone()));
+        assert_eq!(
+            (quote.id.clone(), quote.sender.clone(), quote.text.as_str()),
+            (asked.id, asked.sender, "quem leva o bolo?")
+        );
+        // One kept before there was such a thing is of the conversation itself.
+        let old = r#"{"id":"G1","sender":"5511988887777@s.whatsapp.net","kind":"Text","text":"oi"}"#;
+        assert_eq!(serde_json::from_str::<Quote>(old).unwrap().origin, None);
     }
 
     #[test]

@@ -45,9 +45,9 @@ ZapSpace is a desktop WhatsApp and Telegram client (macOS, Windows and Linux) ma
 | **Telegram** | **Personal Telegram accounts**, through the Telegram API: sign in by QR code or by phone number, code and password; private chats, groups, groups with topics (each topic a chat of its own), **channels** (with view counts and sponsored messages) and **bots** (buttons, reply keyboard and commands); history on demand; **voice and video calls** with one person; a list without the "joined Telegram" notices or deleted accounts. What stays out and the step by step are in [Telegram](docs/TELEGRAM.md) (in Portuguese) |
 | **Chats** | Unified list that **shrinks to faces only** (privacy while sharing your screen), All / Unread / Groups filters, **Telegram folders and WhatsApp lists** (kept in sync with the phone), unlimited pins, mute, a draft per chat, start a chat from a phone number or, on Telegram, from a @username; **wa.me and t.me links** open the chat in ZapSpace; a **right-click menu** on the list (mark as read, pin, mute, info, delete) and, on a group, **leave and delete the group** |
 | **Search** | Search the chat list, and **search inside a chat (⌘F)** through its whole history, ignoring accents and case |
-| **Messages** | Text, **reply quoting a message** (double-click or drag it to the right), emoji reactions (full searchable list), edit, forward or **delete for everyone, several at once**, **@** mentions in groups (in an attachment's caption too), **send a contact card**, see **who read** a message you sent, clickable links; **notices from stores and companies** (order, shipping, tracking, with the links of their buttons) and the company's verified name in place of its number |
+| **Messages** | Text **with formatting** (bold, italic, strikethrough, code, lists and quotes, with WhatsApp's signs or ⌘B, ⌘I and ⌘⇧X), **reply quoting a message** (double-click or drag it to the right), **reply privately** to a message of a group, emoji reactions (full searchable list), edit, forward or **delete for everyone, several at once**, **@** mentions in groups (in an attachment's caption too), **send a contact card**, see **who read** a message you sent, clickable links; **notices from stores and companies** (order, shipping, tracking, with the links of their buttons) and the company's verified name in place of its number |
 | **Media** | Photos, videos, audio and documents, with drag-and-drop and paste; a viewer that **steps through a chat's media with the arrow keys** and, on a right click, **copies or forwards** the open picture; a **photo editor** (crop, rotate, draw, arrows, text, blur); a media gallery per chat |
-| **Voice and video** | Voice notes recorded from the microphone, with a listen-before-sending step; audio and video play inside the window, and video has **pause and a timeline** to jump to any point |
+| **Voice and video** | Voice notes recorded from the microphone, with a listen-before-sending step; audio and video play inside the window, and video has **pause and a timeline** to jump to any point; **audio transcription** in Brazilian Portuguese and English, done on the computer itself, on macOS, Windows and Linux, to read what you cannot listen to; per account, it can be **automatic on arrival** |
 | **Stickers** | One library for all accounts, make a sticker from any picture, keep the ones you receive |
 | **Calls** | Voice and video calls through the computer's webcam and microphone, one at a time, on WhatsApp and on Telegram; on WhatsApp, **group calls too** (up to eight videos side by side); **echo cancellation**, noise suppression and level control on the microphone |
 | **Status** | On WhatsApp: see your contacts' status (what you have seen leaves the row), **reply to or like** a status, post a photo, video or text with a link preview, remove what you posted |
@@ -95,6 +95,7 @@ The Mac is where the app started and is the most complete. What changes on the o
 | **Camera and H.264 of calls** | AVFoundation and VideoToolbox | `zapspace-webcam` helper (Media Foundation and OpenH264) | `zapspace-webcam` helper (Video4Linux2 and OpenH264) |
 | **Sending a video** | Converted to WhatsApp's format | Goes as a video when it is already MP4 (H.264) and fits the limit; otherwise as a document | Same as Windows |
 | **A video received** | Plays inside the window | Opens in the system's player | Opens in the system's player |
+| **Audio transcription** | Speech recognition of macOS 26 or later; on an earlier macOS, as on Windows | `zapspace-whisper` helper (whisper.cpp), with a 181 MB speech model downloaded once | Same as Windows |
 | **Notifications** | ZapSpace's own; a click opens the chat | Windows'; the taskbar button flashes | The system's; a click opens the chat |
 | **Shortcuts** | **⌘** | **Ctrl** in place of **⌘** | **Ctrl** in place of **⌘** |
 
@@ -152,10 +153,10 @@ The first command downloads the dependencies; the second builds, assembles `ZapS
 
 The installer `ZapSpace-<version>-setup.exe` comes out of the **Windows** workflow on GitHub Actions, as the artifact `zapspace-windows-setup` (kept for 14 days; downloading it needs a GitHub account). Double-click it and open ZapSpace from the Start menu. The steps, the folders and what to do when something fails are in [docs/WINDOWS.md](docs/WINDOWS.md) (in Portuguese).
 
-To build it: Rust 1.95 or newer with the Visual Studio build tools (MSVC), CMake and Perl.
+To build it: Rust 1.95 or newer with the Visual Studio build tools (MSVC), CMake, Perl and LLVM (`winget install LLVM.LLVM`; audio transcription uses its `libclang` while building).
 
 ```bash
-cargo build --release --locked -p zapspace-ui -p zapspace-webcam
+cargo build --release --locked -p zapspace-ui -p zapspace-webcam -p zapspace-whisper
 ```
 
 The installer is put together by Inno Setup from `packaging/windows/ZapSpace.iss`, the way `.github/workflows/windows.yml` does it.
@@ -173,15 +174,15 @@ The steps, the folders and what to do when something fails are in [docs/LINUX.md
 To build it on Ubuntu or Debian, install Rust 1.95 or newer, CMake and these packages:
 
 ```bash
-sudo apt install pkg-config libdbus-1-dev libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev nasm
+sudo apt install pkg-config libdbus-1-dev libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev nasm libclang-dev
 ```
 
 ```bash
-cargo build --release --locked -p zapspace-ui -p zapspace-webcam
+cargo build --release --locked -p zapspace-ui -p zapspace-webcam -p zapspace-whisper
 ```
 
 ```bash
-packaging/linux/build-deb.sh 1.0.0 target/release target/installer
+packaging/linux/build-deb.sh 1.1.0 target/release target/installer
 ```
 
 ### Link a WhatsApp number
@@ -248,7 +249,7 @@ The author uses the app with real accounts every day, on the Mac, but not everyt
 - **Windows and Linux.** What is checked is what continuous integration runs on every change: the build, every test, `clippy` with no warnings, the installer installed on a clean machine and the camera helper with made-up pictures (on Linux, also with the kernel's test camera and a real keyring). Use with a real account on those systems is not on record here the way the Mac's is.
 - **Telegram calls**: voice and video (in VP8, for a phone that takes no H.264) were checked on a real call against the official app, through the prototype; inside ZapSpace, only by the tests. They do not use Telegram's relay servers yet.
 - **Voice calls** work with a real account. **Video** calls connect with a real account; the fix for the rotation of the received picture and sending at 30 frames per second have not been checked on a real call yet. **Group calls** were tested only against the simulation, never with a real account. The microphone's sound goes through echo cancellation, noise suppression and level control (WebRTC's voice processing, in Rust), checked on a real call on the Mac; on Windows and Linux the same code has not been heard on a call yet.
-- **Quoted replies**, **replying to a status** and **clicking a notification** were tested only against the simulation. A quoted reply is text only: an attachment still goes out without the quote. Liking a status sends a 💚 reply in the chat with that person, not WhatsApp's own like, which the library does not offer yet.
+- **Quoted replies**, **replying privately**, **replying to a status** and **clicking a notification** were tested only against the simulation. A quoted reply is text only: an attachment still goes out without the quote. Liking a status sends a 💚 reply in the chat with that person, not WhatsApp's own like, which the library does not offer yet.
 - The **right-click menu** of the list, **leave and delete a group** and the **sound per number** were checked on the Mac with a real account.
 - **Sending a contact card**, **mentions in an attachment's caption**, **message info** (who read it), the **admins-only group** notice and clearing **unread when you answer from the phone** were tested only against the simulation.
 - The **account settings** (privacy, blocked contacts, name and about) were tested only against the simulation. Deleting a chat on WhatsApp works with a real account.
@@ -272,6 +273,7 @@ A Cargo workspace of ten crates. The engine does not depend on the interface, an
 | `zapspace-cli` | The `zapspace` command line tool (demo, link, link --telegram, run) |
 | `zapspace-ui` | The window, drawn with egui |
 | `zapspace-webcam` | Helper for video calls on Windows and Linux: opens the webcam and encodes and decodes H.264 |
+| `zapspace-whisper` | Helper for audio transcription on Windows, on Linux and on Macs older than macOS 26: whisper.cpp, on the computer itself |
 
 The in-depth documents are in Portuguese: [architecture](docs/ARQUITETURA.md), [media](docs/MIDIA.md) and the [user guide](docs/GUIA.md).
 

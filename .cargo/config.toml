@@ -1,0 +1,15 @@
+[env]
+# whisper.cpp (the recognizer of zapspace-whisper) is compiled for the processors people
+# have, not for the one that compiles it: left to itself it uses every instruction of the
+# build machine, and the program then stops on a computer that lacks one of them. With this
+# it uses AVX2 and what came with it (2013 onwards), which the helper checks for before it
+# starts (see crates/zapspace-whisper/src/main.rs).
+GGML_NATIVE = "OFF"
+# On the Mac it would multiply matrices with the system's Accelerate through an interface
+# that only exists from macOS 13.3 on, and stop on the systems before it, which are the
+# ones that need this recognizer (macOS 26 and later use the system's own).
+GGML_ACCELERATE = "OFF"
+# What is compiled from C and C++ (the codecs, the database, whisper.cpp) is compiled for
+# the oldest macOS the application says it runs on (LSMinimumSystemVersion in
+# scripts/package-macos.sh), not for the one of the machine that compiles it.
+MACOSX_DEPLOYMENT_TARGET = "12.0"

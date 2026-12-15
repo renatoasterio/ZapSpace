@@ -39,11 +39,18 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      # libopus (voice calls) is compiled with CMake, which the runner already has.
+      # libopus (voice calls) is compiled with CMake, which the runner already has, and so
+      # is whisper.cpp (the transcription of audio). Its bindings are written by bindgen,
+      # which reads the headers with libclang: LLVM's, installed when the image lacks it.
       - name: Tools
         run: |
           cmake --version
           & $env:OPENSSL_SRC_PERL --version
+          if (-not (Test-Path "$env:ProgramFiles\LLVM\bin\libclang.dll")) {
+            choco install llvm --no-progress -y
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          "LIBCLANG_PATH=$env:ProgramFiles\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Build
         run: cargo build --workspace --all-targets --locked
@@ -54,14 +61,14 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked --keep-going -- -D warnings
 
-      - name: Release build of the window and its camera helper
+      - name: Release build of the window and its helpers
         # The project's Telegram application, so that an account is entered without asking
         # for an api_id. Empty where the secrets are not given (a fork, a pull request from
         # one): that build asks each user for theirs.
         env:
           ZAPSPACE_TELEGRAM_API_ID: ${{ secrets.ZAPSPACE_TELEGRAM_API_ID }}
           ZAPSPACE_TELEGRAM_API_HASH: ${{ secrets.ZAPSPACE_TELEGRAM_API_HASH }}
-        run: cargo build --release --locked -p zapspace-ui -p zapspace-cli -p zapspace-webcam
+        run: cargo build --release --locked -p zapspace-ui -p zapspace-cli -p zapspace-webcam -p zapspace-whisper
 
       - uses: actions/upload-artifact@v4
         with:
@@ -95,7 +102,21 @@ jobs:
           $app = "$env:LOCALAPPDATA\Programs\ZapSpace"
           if (-not (Test-Path "$app\ZapSpace.exe")) { throw "ZapSpace.exe was not installed" }
           if (-not (Test-Path "$app\zapspace-webcam.exe")) { throw "zapspace-webcam.exe was not installed" }
+          if (-not (Test-Path "$app\zapspace-whisper.exe")) { throw "zapspace-whisper.exe was not installed" }
           python scripts/check-webcam.py "$app\zapspace-webcam.exe" --pretend
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # The transcription of audio, from end to end with the installed helper: the speech
+      # model is brought from where the window brings it from (and kept between runs), and
+      # a recording of speech has to come out written down, in the language it is spoken in.
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}\speech
+          key: speech-model-${{ hashFiles('crates/zapspace-ui/src/speech.rs') }}
+
+      - name: Transcription
+        run: |
+          python scripts/check-whisper.py "$env:LOCALAPPDATA\Programs\ZapSpace\zapspace-whisper.exe" --cache "$env:RUNNER_TEMP\speech"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - uses: actions/upload-artifact@v4

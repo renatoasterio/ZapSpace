@@ -3,7 +3,7 @@ use rusqlite::Connection;
 use crate::error::StoreError;
 
 /// The schema version this build writes and understands.
-pub(crate) const LATEST: i64 = 14;
+pub(crate) const LATEST: i64 = 15;
 
 /// "ZAPS", so a file can be told apart from other SQLite databases.
 const APPLICATION_ID: i64 = 0x5A41_5053;
@@ -270,6 +270,43 @@ CREATE TABLE folder_chat (
 ) WITHOUT ROWID;
 ";
 
+/// Version 15: what is said in a sound, written down on this machine.
+///
+/// * One row per sound that was transcribed, joined by `seq`: the words, and the language
+///   they were recognized in (`pt-BR`, `en-US`). It is a table of its own, not a column of
+///   `media`, so that a page of history never reads past a preview picture to get to it.
+/// * The words are searched like the text of a message, through an index of their own.
+const V15: &str = r#"
+CREATE TABLE transcript (
+    seq  INTEGER PRIMARY KEY REFERENCES message (seq) ON DELETE CASCADE,
+    lang TEXT NOT NULL,
+    body TEXT NOT NULL
+);
+
+CREATE VIRTUAL TABLE transcript_fts USING fts5 (
+    body,
+    content = 'transcript',
+    content_rowid = 'seq',
+    tokenize = 'unicode61 remove_diacritics 2'
+);
+
+CREATE TRIGGER transcript_after_insert AFTER INSERT ON transcript
+BEGIN
+    INSERT INTO transcript_fts (rowid, body) VALUES (new.seq, new.body);
+END;
+
+CREATE TRIGGER transcript_after_delete AFTER DELETE ON transcript
+BEGIN
+    INSERT INTO transcript_fts (transcript_fts, rowid, body) VALUES ('delete', old.seq, old.body);
+END;
+
+CREATE TRIGGER transcript_after_update AFTER UPDATE OF body ON transcript
+BEGIN
+    INSERT INTO transcript_fts (transcript_fts, rowid, body) VALUES ('delete', old.seq, old.body);
+    INSERT INTO transcript_fts (rowid, body) VALUES (new.seq, new.body);
+END;
+"#;
+
 /// Brings the file to [`LATEST`]. Refuses files from the future.
 pub(crate) fn migrate(conn: &Connection) -> Result<(), StoreError> {
     let current: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
@@ -322,6 +359,9 @@ pub(crate) fn migrate(conn: &Connection) -> Result<(), StoreError> {
     }
     if current < 14 {
         tx.execute_batch(V14)?;
+    }
+    if current < 15 {
+        tx.execute_batch(V15)?;
     }
     tx.execute_batch(&format!("PRAGMA user_version = {LATEST};"))?;
     tx.commit()?;

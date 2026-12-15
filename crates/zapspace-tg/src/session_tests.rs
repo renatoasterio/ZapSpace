@@ -9,8 +9,8 @@ use grammers_client::{InvocationError, tl};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use zapspace_model::{
-    AccountDirs, AccountId, Change, ChatFlags, ChatMeta, DeliveryStatus, FetchError, Jid, LinkState, LoginInput,
-    LoginProblem, LoginStep, MediaInfo, MediaPart, Message, MessageId, MessageKind, Origin, OutgoingMedia,
+    AccountDirs, AccountId, Change, ChatFlags, ChatMeta, DeliveryStatus, FetchError, Jid, LinkPreview, LinkState,
+    LoginInput, LoginProblem, LoginStep, MediaInfo, MediaPart, Message, MessageId, MessageKind, Origin, OutgoingMedia,
     PairingPrompt, Quote, ReadTarget, Secret, SecretKey, Timestamp,
 };
 use zapspace_wa::{AccountContext, Command, Committed, Event, FetchOf, Reply, SendRefusal};
@@ -682,18 +682,324 @@ async fn a_text_goes_out_under_a_number_made_of_its_id_and_comes_back_numbered()
         Ok(sent.into())
     });
     let mut run = start(Folder::new().signed_in().await, wire).online().await;
-    let quote = Quote { id: MessageId::new("10"), sender: ana(), kind: MessageKind::Text, text: "oi".to_owned() };
+    let quote =
+        Quote { id: MessageId::new("10"), sender: ana(), kind: MessageKind::Text, text: "oi".to_owned(), origin: None };
     run.tell(Command::SendText {
         chat: ana(),
         id: MessageId::new("LOCAL1"),
         text: "olá".to_owned(),
         reply: Some(Reply { quote, raw: None, from_status: false }),
+        link: None,
+        bare_link: false,
     })
     .await;
     let (id, server_id, raw, timestamp) = run.until(accepted).await;
     assert_eq!((id.as_str(), server_id), ("LOCAL1", Some(MessageId::new("77"))));
     assert_eq!(Note::decode(&raw.unwrap()), Some(Note { chat: ANA, message: 77, file: None }));
     assert_eq!(timestamp, Timestamp::from_millis(1_700_000_500_077));
+}
+
+#[tokio::test]
+async fn an_answer_given_in_private_names_the_group_and_goes_bare_when_the_group_keeps_its_messages() {
+    let wire = line();
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = asked.clone();
+    wire.on(move |request: &tl::functions::messages::SendMessage| {
+        let answered = match &request.reply_to {
+            Some(tl::enums::InputReplyTo::Message(answered)) => {
+                let group = matches!(
+                    &answered.reply_to_peer_id,
+                    Some(tl::enums::InputPeer::Chat(chat)) if chat.chat_id == GROUP
+                );
+                Some((answered.reply_to_msg_id, group))
+            }
+            _ => None,
+        };
+        assert!(matches!(&request.peer, tl::enums::InputPeer::User(user) if user.user_id == ANA));
+        let mut seen = seen.lock().unwrap();
+        seen.push((request.message.clone(), answered));
+        // The second message is of a group that does not let its messages be quoted outside.
+        if request.message == "protegida" && answered.is_some() {
+            return Err(rpc(400, "CHAT_FORWARDS_RESTRICTED"));
+        }
+        let sent = tl::types::UpdateShortSentMessage {
+            out: true,
+            id: 90 + seen.len() as i32,
+            pts: 0,
+            pts_count: 1,
+            date: 1_700_000_500,
+            media: None,
+            entities: None,
+            ttl_period: None,
+        };
+        Ok(sent.into())
+    });
+    let mut run = start(Folder::new().signed_in().await, wire).online().await;
+    let text = |id: &str, words: &str| Command::SendText {
+        chat: ana(),
+        id: MessageId::new(id),
+        text: words.to_owned(),
+        reply: Some(Reply {
+            quote: Quote {
+                id: MessageId::new("10"),
+                sender: ana(),
+                kind: MessageKind::Text,
+                text: "quem leva o bolo?".to_owned(),
+                origin: Some(Jid::tg_chat(GROUP)),
+            },
+            raw: None,
+            from_status: false,
+        }),
+        link: None,
+        bare_link: false,
+    };
+    run.tell(text("LOCAL1", "eu levo")).await;
+    assert_eq!(run.until(accepted).await.0.as_str(), "LOCAL1");
+    run.tell(text("LOCAL2", "protegida")).await;
+    assert_eq!(run.until(accepted).await.0.as_str(), "LOCAL2");
+    assert_eq!(
+        *asked.lock().unwrap(),
+        [
+            ("eu levo".to_owned(), Some((10, true))),
+            ("protegida".to_owned(), Some((10, true))),
+            // Refused with the quote, it went without it: the number alone would name
+            // another message, one of the chat of two.
+            ("protegida".to_owned(), None),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn words_typed_with_signs_go_dressed_and_are_kept_as_the_service_keeps_them() {
+    let wire = line();
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = asked.clone();
+    wire.on(move |request: &tl::functions::messages::SendMessage| {
+        let dressed: Vec<(i32, i32)> = request
+            .entities
+            .iter()
+            .flatten()
+            .filter_map(|entity| match entity {
+                tl::enums::MessageEntity::Bold(bold) => Some((bold.offset, bold.length)),
+                _ => None,
+            })
+            .collect();
+        seen.lock().unwrap().push((request.message.clone(), request.entities.is_some(), dressed));
+        let sent = tl::types::UpdateShortSentMessage {
+            out: true,
+            id: 60 + seen.lock().unwrap().len() as i32,
+            pts: 0,
+            pts_count: 1,
+            date: 1_700_000_500,
+            media: None,
+            entities: None,
+            ttl_period: None,
+        };
+        Ok(sent.into())
+    });
+    let mut run = start(Folder::new().signed_in().await, wire).online().await;
+    let text = |id: &str, words: &str| Command::SendText {
+        chat: ana(),
+        id: MessageId::new(id),
+        text: words.to_owned(),
+        reply: None,
+        link: None,
+        bare_link: false,
+    };
+    run.tell(text("LOCAL1", "até *amanhã*")).await;
+    assert_eq!(run.until(accepted).await.1, Some(MessageId::new("61")));
+    // The message kept under the number the service gave is told as the service has it.
+    let changes = run.until(changes_of).await;
+    assert_eq!(changes[0].id, MessageId::new("61"));
+    let Change::Rewritten { text: Some(words), extra: Some(extra), edited: false } = &changes[0].change else {
+        panic!("the words were not told again: {:?}", changes[0].change);
+    };
+    assert_eq!(words, "até amanhã");
+    assert_eq!(extra.spans, [zapspace_model::Span { start: 5, len: 7, style: zapspace_model::SpanStyle::Bold }]);
+    // Words with no sign go as they always did, and nothing is told again.
+    run.tell(text("LOCAL2", "2*3*4")).await;
+    assert_eq!(run.until(accepted).await.1, Some(MessageId::new("62")));
+    assert_eq!(
+        *asked.lock().unwrap(),
+        [("até amanhã".to_owned(), true, vec![(4, 6)]), ("2*3*4".to_owned(), false, vec![])]
+    );
+}
+
+#[tokio::test]
+async fn a_text_goes_without_the_page_of_its_address_when_that_was_asked() {
+    let wire = line();
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = asked.clone();
+    wire.on(move |request: &tl::functions::messages::SendMessage| {
+        seen.lock().unwrap().push((request.message.clone(), request.no_webpage));
+        let sent = tl::types::UpdateShortSentMessage {
+            out: true,
+            id: 80 + seen.lock().unwrap().len() as i32,
+            pts: 0,
+            pts_count: 1,
+            date: 1_700_000_500,
+            media: None,
+            entities: None,
+            ttl_period: None,
+        };
+        Ok(sent.into())
+    });
+    let mut run = start(Folder::new().signed_in().await, wire).online().await;
+    for (id, bare_link) in [("A", false), ("B", true)] {
+        run.tell(Command::SendText {
+            chat: ana(),
+            id: MessageId::new(id),
+            text: "https://exemplo.com.br/pao".to_owned(),
+            reply: None,
+            link: None,
+            bare_link,
+        })
+        .await;
+        run.until(accepted).await;
+    }
+    let words = "https://exemplo.com.br/pao".to_owned();
+    assert_eq!(*asked.lock().unwrap(), [(words.clone(), false), (words, true)]);
+}
+
+#[tokio::test]
+async fn words_sent_before_their_page_was_shown_take_the_one_the_service_made() {
+    let wire = line();
+    wire.on(|request: &tl::functions::messages::SendMessage| {
+        let sent = tl::types::UpdateShortSentMessage {
+            out: true,
+            id: 90,
+            pts: 0,
+            pts_count: 1,
+            date: 1_700_000_500,
+            media: (!request.no_webpage)
+                .then(|| fixtures::web_page("https://exemplo.com.br/pao", "Pão caseiro", Some(50))),
+            entities: None,
+            ttl_period: None,
+        };
+        Ok(sent.into())
+    });
+    let mut run = start(Folder::new().signed_in().await, wire).online().await;
+    let text = |id: &str, link: Option<LinkPreview>| Command::SendText {
+        chat: ana(),
+        id: MessageId::new(id),
+        text: "veja exemplo.com.br/pao".to_owned(),
+        reply: None,
+        link,
+        bare_link: false,
+    };
+    run.tell(text("A", None)).await;
+    let (_, server_id, raw, _) = run.until(accepted).await;
+    assert_eq!(server_id, Some(MessageId::new("90")));
+    // Where its picture is goes with it, to be brought when the card is on screen.
+    let file = Note::decode(&raw.unwrap()).unwrap().file.expect("the picture of the page");
+    assert_eq!((file.id, file.thumb.as_str()), (50, "m"));
+    let change = run
+        .until(|event| match event {
+            Event::Changes { mut changes, .. } => changes.pop(),
+            _ => None,
+        })
+        .await;
+    assert_eq!((change.id.as_str(), change.by_me), ("90", true));
+    let Change::Rewritten { text: words, extra, edited: false } = change.change else {
+        panic!("the page is told as what the message is now");
+    };
+    assert_eq!(words.as_deref(), Some("veja exemplo.com.br/pao"));
+    let link = extra.unwrap().link.unwrap();
+    assert_eq!(
+        (link.url.as_str(), link.title.as_str(), link.size),
+        ("https://exemplo.com.br/pao", "Pão caseiro", Some((320, 213)))
+    );
+
+    // One that went with the page the program had shown keeps that one: nothing more is told.
+    let shown = LinkPreview {
+        url: "exemplo.com.br/pao".into(),
+        title: "Pão caseiro".into(),
+        description: None,
+        thumbnail: None,
+        size: None,
+    };
+    run.tell(text("B", Some(shown))).await;
+    run.until(accepted).await;
+    run.tell(text("C", None)).await;
+    let next = run
+        .until(|event| match event {
+            Event::Changes { .. } => Some("a change"),
+            Event::Accepted { id, .. } if id.as_str() == "C" => Some("the next message"),
+            _ => None,
+        })
+        .await;
+    assert_eq!(next, "the next message");
+}
+
+#[tokio::test]
+async fn the_page_of_an_address_is_asked_of_the_service_while_it_is_written() {
+    let wire = line();
+    wire.on(|request: &tl::functions::messages::GetWebPagePreview| {
+        let media = match request.message.as_str() {
+            "veja https://exemplo.com.br/pao" => {
+                fixtures::web_page("https://exemplo.com.br/pao", "Pão caseiro", Some(50))
+            }
+            _ => tl::enums::MessageMedia::Empty,
+        };
+        Ok(tl::types::messages::WebPagePreview { media, chats: vec![], users: vec![] }.into())
+    });
+    let run = start(Folder::new().signed_in().await, wire).online().await;
+    *run.wire.file.lock().unwrap() = vec![0xff, 0xd8, 0xff, 7];
+    let ask = |text: &str| {
+        let (reply, answer) = oneshot::channel();
+        (Command::LinkPage { text: text.to_owned(), reply }, answer)
+    };
+    let (command, answer) = ask("veja https://exemplo.com.br/pao");
+    run.tell(command).await;
+    let page = heard(answer).await.expect("the service made a page");
+    assert_eq!((page.url.as_str(), page.title.as_str()), ("https://exemplo.com.br/pao", "Pão caseiro"));
+    // Its picture comes along, in the small size.
+    assert_eq!((page.thumbnail.as_deref(), page.size), (Some(&[0xff, 0xd8, 0xff, 7][..]), Some((320, 213))));
+    let asked = run.wire.downloads.lock().unwrap().last().cloned().unwrap();
+    assert!(matches!(
+        asked.location,
+        tl::enums::InputFileLocation::InputPhotoFileLocation(location) if location.id == 50 && location.thumb_size == "m"
+    ));
+
+    // An address the service makes nothing of has no page, and nothing is brought for it.
+    let before = run.wire.downloads.lock().unwrap().len();
+    let (command, answer) = ask("https://exemplo.com.br/nada");
+    run.tell(command).await;
+    assert!(heard(answer).await.is_none());
+    assert_eq!(run.wire.downloads.lock().unwrap().len(), before);
+}
+
+#[tokio::test]
+async fn the_picture_of_a_page_that_came_with_a_message_is_brought_when_asked() {
+    let run = start(Folder::new().signed_in().await, line()).online().await;
+    *run.wire.file.lock().unwrap() = vec![0xff, 0xd8, 0xff, 9];
+    let ask = |note: &Note| {
+        let (reply, answer) = oneshot::channel();
+        (Command::LinkPicture { raw: note.encode(), reply }, answer)
+    };
+    let file = FileRef {
+        photo: true,
+        id: 50,
+        access_hash: 150,
+        reference: vec![1],
+        thumb: "m".to_owned(),
+        dc: 2,
+        size: 20_000,
+    };
+    let (command, answer) = ask(&Note { chat: ANA, message: 50, file: Some(file.clone()) });
+    run.tell(command).await;
+    assert_eq!(heard(answer).await, Some(vec![0xff, 0xd8, 0xff, 9]));
+
+    // A message with no picture to bring, or with one too big to keep, brings nothing.
+    let before = run.wire.downloads.lock().unwrap().len();
+    let (command, answer) = ask(&Note { chat: ANA, message: 51, file: None });
+    run.tell(command).await;
+    assert_eq!(heard(answer).await, None);
+    let huge = FileRef { size: 900_000, ..file };
+    let (command, answer) = ask(&Note { chat: ANA, message: 52, file: Some(huge) });
+    run.tell(command).await;
+    assert_eq!(heard(answer).await, None);
+    assert_eq!(run.wire.downloads.lock().unwrap().len(), before);
 }
 
 #[tokio::test]
@@ -705,8 +1011,14 @@ async fn what_the_service_will_not_take_is_told_with_its_reason() {
         Err(if tries == 1 { rpc(403, "CHAT_WRITE_FORBIDDEN") } else { rpc(420, "FLOOD_WAIT_9") })
     });
     let mut run = start(Folder::new().signed_in().await, wire).online().await;
-    let text =
-        |id: &str, chat: Jid| Command::SendText { chat, id: MessageId::new(id), text: "olá".to_owned(), reply: None };
+    let text = |id: &str, chat: Jid| Command::SendText {
+        chat,
+        id: MessageId::new(id),
+        text: "olá".to_owned(),
+        reply: None,
+        link: None,
+        bare_link: false,
+    };
     run.tell(text("A", ana())).await;
     let refused = run.until(|event| match event {
         Event::Refused { id, reason, .. } => Some((id, reason)),
@@ -1733,6 +2045,8 @@ async fn what_is_written_and_read_in_a_topic_stays_in_it() {
         id: MessageId::new("LOCAL1"),
         text: "eu quero".to_owned(),
         reply: None,
+        link: None,
+        bare_link: false,
     })
     .await;
     run.until(accepted).await;

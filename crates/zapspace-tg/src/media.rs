@@ -112,6 +112,30 @@ impl FileRef {
         Some((file, u32::try_from(width).unwrap_or(0), u32::try_from(height).unwrap_or(0)))
     }
 
+    /// The biggest size of a photo that is no wider or taller than `side`, with its
+    /// pixels: what a small picture is made of, without bringing the whole photo.
+    pub fn of_photo_within(photo: &tl::types::Photo, side: i32) -> Option<(Self, u32, u32)> {
+        let (kind, width, height, size) = photo
+            .sizes
+            .iter()
+            .filter_map(|size| match size {
+                tl::enums::PhotoSize::Size(size) => Some((&size.r#type, size.w, size.h, size.size)),
+                _ => None,
+            })
+            .filter(|(_, width, height, _)| *width <= side && *height <= side)
+            .max_by_key(|(_, width, height, _)| i64::from(*width) * i64::from(*height))?;
+        let file = Self {
+            photo: true,
+            id: photo.id,
+            access_hash: photo.access_hash,
+            reference: photo.file_reference.clone(),
+            thumb: kind.clone(),
+            dc: photo.dc_id,
+            size: u64::try_from(size).unwrap_or(0),
+        };
+        Some((file, u32::try_from(width).unwrap_or(0), u32::try_from(height).unwrap_or(0)))
+    }
+
     pub fn of_document(document: &tl::types::Document) -> Self {
         Self {
             photo: false,

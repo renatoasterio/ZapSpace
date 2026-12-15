@@ -37,10 +37,24 @@ pub struct Dressed {
 
 /// Lays `text` out as its spans say. `revealed`: what is hidden until clicked is shown.
 pub fn dressed(text: &str, spans: &[Span], revealed: bool, size: f32, width: f32, palette: &Palette) -> Dressed {
+    dressed_pointing(text, spans, &[], revealed, size, width, palette)
+}
+
+/// The same, with the stretches (in bytes) where the text points at somebody of the chat,
+/// which stand out as a name does.
+pub fn dressed_pointing(
+    text: &str,
+    spans: &[Span],
+    pointed: &[Range<usize>],
+    revealed: bool,
+    size: f32,
+    width: f32,
+    palette: &Palette,
+) -> Dressed {
     let mut job = egui::text::LayoutJob::default();
     job.wrap.max_width = width;
     let (mut taps, mut quotes) = (Vec::new(), Vec::<Range<usize>>::new());
-    for piece in dress::pieces(text, spans) {
+    for piece in dress::pieces_pointing(text, spans, pointed) {
         let look = &piece.look;
         let hidden = look.spoiler && !revealed;
         let font = match (look.mono, look.bold) {
@@ -49,7 +63,7 @@ pub fn dressed(text: &str, spans: &[Span], revealed: bool, size: f32, width: f32
             (false, false) => fonts::regular(size),
         };
         let tap = if hidden { Some(Tap::Reveal) } else { look.tap.clone().filter(|tap| *tap != Tap::Reveal) };
-        let ink = if tap.is_some() { palette.link() } else { palette.text };
+        let ink = if tap.is_some() || look.pointed { palette.link() } else { palette.text };
         let mut format = egui::TextFormat::simple(font, ink);
         format.italics = look.italic;
         if look.underline || matches!(tap, Some(Tap::Open { .. })) {
@@ -63,6 +77,9 @@ pub fn dressed(text: &str, spans: &[Span], revealed: bool, size: f32, width: f32
         }
         if look.quote {
             format.background = palette.link().gamma_multiply(0.10);
+        }
+        if look.pointed {
+            format.background = palette.link().gamma_multiply(0.16);
         }
         if hidden {
             // The same ink over and under: the room the words take is there, the words are not.

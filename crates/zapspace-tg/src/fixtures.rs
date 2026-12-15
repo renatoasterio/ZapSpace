@@ -344,6 +344,40 @@ pub fn photo(id: i64) -> tl::types::Photo {
     }
 }
 
+/// The page the service made of an address, with a photo when `photo` names one.
+pub fn web_page(url: &str, title: &str, photo: Option<i64>) -> tl::enums::MessageMedia {
+    let page = tl::types::WebPage {
+        has_large_media: false,
+        video_cover_photo: false,
+        id: 900,
+        url: url.to_owned(),
+        display_url: url.trim_start_matches("https://").to_owned(),
+        hash: 0,
+        r#type: Some("article".to_owned()),
+        site_name: Some("Exemplo".to_owned()),
+        title: Some(title.to_owned()).filter(|title| !title.is_empty()),
+        description: Some("Receita de pão, passo a passo.".to_owned()),
+        photo: photo.map(|id| self::photo(id).into()),
+        embed_url: None,
+        embed_type: None,
+        embed_width: None,
+        embed_height: None,
+        duration: None,
+        author: None,
+        document: None,
+        cached_page: None,
+        attributes: None,
+    };
+    tl::types::MessageMediaWebPage {
+        force_large_media: false,
+        force_small_media: false,
+        manual: false,
+        safe: false,
+        webpage: page.into(),
+    }
+    .into()
+}
+
 pub fn document(id: i64, mime: &str, attributes: Vec<tl::enums::DocumentAttribute>) -> tl::types::Document {
     tl::types::Document {
         id,

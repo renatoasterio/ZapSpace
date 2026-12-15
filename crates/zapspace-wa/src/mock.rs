@@ -94,6 +94,12 @@ pub struct SentText {
     pub answers: Option<MessageId>,
     /// What it answers is a status.
     pub answers_status: bool,
+    /// The chat the message it answers is in, when it is not the one it went to.
+    pub answers_in: Option<Jid>,
+    /// The page of its address that went with it.
+    pub link: Option<LinkPreview>,
+    /// It was to go without the page of its address.
+    pub bare_link: bool,
 }
 
 impl fmt::Debug for SentText {
@@ -1343,7 +1349,7 @@ async fn on_command(
                 inner.posted.push((id.clone(), to));
                 inner.posted_texts.push((id.clone(), background, link));
             }
-            Command::SendText { chat: Jid::new(Jid::STATUS), id, text, reply: None }
+            Command::SendText { chat: Jid::new(Jid::STATUS), id, text, reply: None, link: None, bare_link: false }
         }
         Command::RevokeStatus { id, to } => {
             if to.is_empty() {
@@ -1360,13 +1366,23 @@ async fn on_command(
         Command::StatusAudience { reply } => {
             let _ = reply.send(server.lock().status_audience.clone());
         }
-        Command::SendText { chat, id, text, reply } => {
+        Command::SendText { chat, id, text, reply, link, bare_link } => {
             let (fail, latency) = {
                 let mut inner = server.lock();
                 inner.send_order.push(id.clone());
                 let answers_status = reply.as_ref().is_some_and(|reply| reply.from_status);
+                let answers_in = reply.as_ref().and_then(|reply| reply.quote.origin.clone());
                 let answers = reply.map(|reply| reply.quote.id);
-                inner.sent.push(SentText { chat: chat.clone(), id: id.clone(), text, answers, answers_status });
+                inner.sent.push(SentText {
+                    chat: chat.clone(),
+                    id: id.clone(),
+                    text,
+                    answers,
+                    answers_status,
+                    answers_in,
+                    link,
+                    bare_link,
+                });
                 (inner.fail_sends, inner.latency)
             };
             sleep(latency).await;
@@ -1388,6 +1404,9 @@ async fn on_command(
                     text,
                     answers: None,
                     answers_status: false,
+                    answers_in: None,
+                    link: None,
+                    bare_link: false,
                 });
                 (inner.fail_sends, inner.latency)
             };
@@ -1807,6 +1826,8 @@ async fn on_command(
                 Ok(inner.sponsored.get(&chat).cloned().unwrap_or_default())
             });
         }
+        // The pretend service makes no page of an address, and keeps no picture apart.
+        command @ (Command::LinkPage { .. } | Command::LinkPicture { .. }) => command.not_here(),
         Command::SponsoredSeen { token, .. } => server.lock().sponsored_seen.push(token),
         Command::SponsoredClicked { token, .. } => server.lock().sponsored_clicked.push(token),
         Command::Logout => {
@@ -2145,7 +2166,14 @@ mod tests {
         let (chat, first) = (Jid::new(ALICE), MessageId::generate());
         session
             .commands
-            .send(Command::SendText { chat: chat.clone(), id: first.clone(), text: "oi".into(), reply: None })
+            .send(Command::SendText {
+                chat: chat.clone(),
+                id: first.clone(),
+                text: "oi".into(),
+                reply: None,
+                link: None,
+                bare_link: false,
+            })
             .await
             .unwrap();
         assert!(matches!(next(&mut session).await, Event::Accepted { id, .. } if id == first));
@@ -2154,7 +2182,14 @@ mod tests {
         let second = MessageId::generate();
         session
             .commands
-            .send(Command::SendText { chat, id: second.clone(), text: "oi?".into(), reply: None })
+            .send(Command::SendText {
+                chat,
+                id: second.clone(),
+                text: "oi?".into(),
+                reply: None,
+                link: None,
+                bare_link: false,
+            })
             .await
             .unwrap();
         assert!(matches!(next(&mut session).await, Event::Rejected { id, .. } if id == second));
