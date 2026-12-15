@@ -8,6 +8,8 @@ O ZapSpace nasceu no macOS, e a maior parte deste documento descreve esse sistem
 
 Um único aplicativo nativo que mantém **várias contas de WhatsApp conectadas ao mesmo tempo**, numa janela só: a conta da empresa, a de um cliente, a pessoal. Hoje isso exige o app do macOS, o WhatsApp Web no Chrome e outro no Firefox, e fechar um navegador por engano significa deixar de responder alguém.
 
+Desde a versão 0.3.0, contas pessoais do **Telegram** entram na mesma janela, como mais um canal (seção 3). As prioridades abaixo valem para os dois serviços; onde o texto diz "número", leia também "conta do Telegram".
+
 Em ordem de importância:
 
 1. **Nunca perder nem esquecer uma mensagem.** Toda conta fica conectada em segundo plano, o aplicativo avisa de qualquer conta, e uma mensagem só é confirmada ao WhatsApp depois de gravada em disco.

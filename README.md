@@ -4,9 +4,9 @@
 
 # ZapSpace
 
-**Várias contas de WhatsApp num só aplicativo nativo para macOS, Windows e Linux.**
+**WhatsApp e Telegram, com várias contas, num só aplicativo nativo para macOS, Windows e Linux.**
 
-A conta da empresa, a do cliente e a pessoal na mesma janela, numa lista só ou uma por vez.
+O número da empresa, o do cliente, o pessoal e a sua conta do Telegram na mesma janela, numa lista só ou uma por vez.
 Escrito em Rust, sem Electron e sem navegador: abre rápido e usa pouca memória.
 
 [Português](README.md) · [English](README.en.md)
@@ -21,16 +21,16 @@ Escrito em Rust, sem Electron e sem navegador: abre rápido e usa pouca memória
 
 </div>
 
-![ZapSpace com três contas de WhatsApp na mesma janela, no tema escuro](docs/img/zapspace-todas-as-contas.png)
+![ZapSpace com três números de WhatsApp e uma conta do Telegram na mesma janela, no tema escuro, com uma conversa do Telegram aberta](docs/img/zapspace-todas-as-contas.png)
 
 <sub>Todas as imagens desta página são do modo de demonstração, com contas e conversas fictícias.</sub>
 
 ## O que é
 
-O ZapSpace é um cliente de WhatsApp para computador (macOS, Windows e Linux) feito para quem atende por mais de um número. Em vez de um navegador aberto para cada conta, ou de trocar de perfil o dia inteiro, todos os números ficam conectados ao mesmo tempo num aplicativo só:
+O ZapSpace é um cliente de WhatsApp e de Telegram para computador (macOS, Windows e Linux) feito para quem atende por mais de um número e por mais de um serviço. Em vez de um navegador aberto para cada conta, de um aplicativo para cada serviço ou de trocar de perfil o dia inteiro, todas as contas ficam conectadas ao mesmo tempo num aplicativo só:
 
-- **Telegram junto.** Uma conta pessoal do Telegram entra como mais uma conta, pela API do Telegram: conversas privadas, grupos, canais e bots na mesma lista dos números de WhatsApp, ligações de voz e vídeo com uma pessoa, e uma lista sem os avisos de "entrou no Telegram" nem contas excluídas. Veja [Telegram](docs/TELEGRAM.md).
-- **Todas as contas numa lista.** As conversas de todos os números aparecem juntas, cada uma com a etiqueta e a cor da conta. Um clique mostra só um número.
+- **WhatsApp e Telegram lado a lado.** Vários números de WhatsApp, vinculados como aparelhos conectados, e contas pessoais do Telegram, pela API do Telegram: conversas privadas, grupos, canais e bots na mesma lista, com ligações de voz e vídeo nos dois. Cada conta leva o logotipo do seu serviço. O que entra do Telegram e o que fica de fora está em [Telegram](docs/TELEGRAM.md).
+- **Todas as contas numa lista.** As conversas de todas as contas aparecem juntas, cada uma com a etiqueta e a cor da conta. Um clique mostra só uma.
 - **Impossível responder pelo número errado sem perceber.** O cabeçalho diz "via Empresa", a caixa de texto diz "Escrever como Empresa" e os seus balões têm a cor da conta.
 - **Nativo e leve.** Um único processo em Rust. No modo de demonstração, com três contas e uma conversa aberta, a janela ocupa perto de 68 MiB de memória e, parada, não gasta CPU.
 - **Seus dados ficam no seu computador, criptografados.** Mensagens e chaves vão para um arquivo SQLCipher; a chave mestra fica no chaveiro do sistema (Chaveiro do macOS, Gerenciador de Credenciais do Windows, chaveiro da sessão no Linux).
@@ -40,17 +40,18 @@ O ZapSpace é um cliente de WhatsApp para computador (macOS, Windows e Linux) fe
 
 | | |
 | --- | --- |
-| **Contas** | Várias contas conectadas ao mesmo tempo, vinculadas por QR code ou por código; nome, cor e **som de mensagem** por conta; pausar, reconectar e remover |
-| **Telegram** | Uma **conta pessoal do Telegram**, pela API do Telegram: entrar por QR code ou por telefone, código e senha; conversas privadas, grupos, grupos com tópicos (cada tópico com a sua conversa), **canais** (com visualizações e as mensagens patrocinadas) e **bots** (botões, teclado de respostas e comandos); histórico sob demanda; **ligações de voz e vídeo** com uma pessoa; a lista sem os avisos de "entrou no Telegram" nem contas excluídas. O que fica de fora e o passo a passo estão em [Telegram](docs/TELEGRAM.md) |
-| **Conversas** | Lista unificada, que **encolhe para só as fotos** (privacidade ao compartilhar a tela), filtros Tudo / Não lidas / Grupos, **pastas do Telegram e listas do WhatsApp** (sincronizadas com o celular), fixar sem limite, silenciar, rascunho por conversa, iniciar conversa por número; **menu de botão direito** na lista (marcar como lida, fixar, silenciar, dados, apagar) e, num grupo, **sair e excluir o grupo** |
+| **Contas** | Várias contas de **WhatsApp e de Telegram** conectadas ao mesmo tempo, cada uma com o logotipo do serviço; nome, cor e **som de mensagem** por conta; pausar, reconectar e remover |
+| **WhatsApp** | Vários **números de WhatsApp**, cada um vinculado como um aparelho conectado, por QR code ou por código: conversas, grupos, **status**, figurinhas, **ligações em grupo**, avisos de lojas e empresas e as **configurações de privacidade** da conta |
+| **Telegram** | **Contas pessoais do Telegram**, pela API do Telegram: entrar por QR code ou por telefone, código e senha; conversas privadas, grupos, grupos com tópicos (cada tópico com a sua conversa), **canais** (com visualizações e as mensagens patrocinadas) e **bots** (botões, teclado de respostas e comandos); histórico sob demanda; **ligações de voz e vídeo** com uma pessoa; a lista sem os avisos de "entrou no Telegram" nem contas excluídas. O que fica de fora e o passo a passo estão em [Telegram](docs/TELEGRAM.md) |
+| **Conversas** | Lista unificada, que **encolhe para só as fotos** (privacidade ao compartilhar a tela), filtros Tudo / Não lidas / Grupos, **pastas do Telegram e listas do WhatsApp** (sincronizadas com o celular), fixar sem limite, silenciar, rascunho por conversa, iniciar conversa por número ou, no Telegram, pelo @nome de usuário; **links do wa.me e do t.me** abrem a conversa no ZapSpace; **menu de botão direito** na lista (marcar como lida, fixar, silenciar, dados, apagar) e, num grupo, **sair e excluir o grupo** |
 | **Busca** | Pesquisa na lista de conversas e **busca dentro da conversa (⌘F)** pelo histórico inteiro, sem diferenciar acentos nem maiúsculas |
 | **Mensagens** | Texto, **responder citando uma mensagem** (dois cliques ou arrastar para a direita), reações (lista completa de emojis com busca), editar, encaminhar ou **apagar para todos várias de uma vez**, menções com **@** em grupos (também na legenda de um anexo), **enviar um contato**, ver **quem leu** uma mensagem sua, links clicáveis; **avisos de lojas e empresas** (pedido, envio, rastreio, com os links dos botões) e o nome verificado da empresa no lugar do número |
 | **Mídia** | Fotos, vídeos, áudios e documentos, com arrastar e colar; visualizador que **passa de uma mídia para outra com as setas** e, no botão direito, **copia ou encaminha** a foto aberta; **editor de fotos** (cortar, girar, desenhar, seta, texto, borrar); galeria de mídias da conversa |
 | **Voz e vídeo** | Nota de voz gravada no microfone, com escuta antes de enviar; áudios e vídeos tocam dentro da janela, e o vídeo tem **pausa e linha do tempo** para ir a qualquer ponto |
 | **Figurinhas** | Biblioteca única para todas as contas, criar figurinha de qualquer imagem, guardar as que você recebe |
-| **Ligações** | Voz e vídeo pela webcam e pelo microfone do computador, uma por vez, **também em grupo** (até oito vídeos lado a lado); **cancelamento de eco**, redução de ruído e controle de volume no microfone |
-| **Status** | Ver o status dos contatos (o que já foi visto sai da faixa), **responder ou curtir** um status, publicar foto, vídeo ou texto com prévia de link, remover o que publicou |
-| **Configurações** | Privacidade da conta (visto por último, online, foto, recado, grupos, confirmações de leitura, ligações), nome, recado e contatos bloqueados |
+| **Ligações** | Voz e vídeo pela webcam e pelo microfone do computador, uma por vez, no WhatsApp e no Telegram; no WhatsApp, **também em grupo** (até oito vídeos lado a lado); **cancelamento de eco**, redução de ruído e controle de volume no microfone |
+| **Status** | No WhatsApp: ver o status dos contatos (o que já foi visto sai da faixa), **responder ou curtir** um status, publicar foto, vídeo ou texto com prévia de link, remover o que publicou |
+| **Configurações** | No WhatsApp: privacidade da conta (visto por último, online, foto, recado, grupos, confirmações de leitura, ligações), nome, recado e contatos bloqueados |
 | **No sistema** | Notificações do sistema em todos; no macOS, selo de não lidas no Dock e item na barra de menus; no Windows, o botão da barra de tarefas pisca; no Linux, contador de não lidas na dock do Ubuntu |
 | **Temas** | Claro, escuro, igual ao sistema e um **futurista** com luzes de neon animadas |
 
@@ -64,6 +65,14 @@ O passo a passo de cada tela está no [guia de uso](docs/GUIA.md).
 <tr>
 <td align="center"><sub>Busca dentro da conversa com ⌘F</sub></td>
 <td align="center"><sub>Tema claro, respondendo pela conta Empresa</sub></td>
+</tr>
+<tr>
+<td width="50%"><img src="docs/img/zapspace-telegram-canal.png" alt="Um canal do Telegram aberto, com as visualizações de cada postagem e uma mensagem patrocinada"></td>
+<td width="50%"><img src="docs/img/zapspace-telegram-bot.png" alt="Conversa com um bot do Telegram, com os botões sob a mensagem e o teclado de respostas"></td>
+</tr>
+<tr>
+<td align="center"><sub>Um canal do Telegram, com visualizações e a mensagem patrocinada</sub></td>
+<td align="center"><sub>Um bot do Telegram, com os botões e o teclado de respostas</sub></td>
 </tr>
 </table>
 
@@ -91,7 +100,7 @@ O Mac é o sistema de origem e o mais completo. O que muda nos outros:
 | **Notificações** | Do próprio ZapSpace; o clique abre a conversa | Do Windows; a barra de tarefas pisca | Do sistema; o clique abre a conversa |
 | **Atalhos** | **⌘** | **Ctrl** no lugar de **⌘** | **Ctrl** no lugar de **⌘** |
 
-## Leia antes de vincular um número
+## Leia antes de conectar uma conta
 
 O ZapSpace conversa com o WhatsApp pela biblioteca [`whatsapp-rust`](https://crates.io/crates/whatsapp-rust), um cliente **não oficial**. O WhatsApp pode restringir ou banir números que usam clientes não oficiais, e isso está fora do controle deste projeto.
 
@@ -105,7 +114,7 @@ O ZapSpace é um projeto independente. Não é afiliado, endossado nem mantido p
 
 ## Experimente em um minuto, sem conta nenhuma
 
-O modo de demonstração abre a janela com três contas fictícias, histórico falso e mensagens chegando. Não usa rede nem toca nos seus dados.
+O modo de demonstração abre a janela com quatro contas fictícias (três números de WhatsApp e uma conta do Telegram), histórico falso e mensagens chegando. Não usa rede nem toca nos seus dados.
 
 ```bash
 cargo run --release -p zapspace-ui -- --demo
@@ -177,13 +186,15 @@ cargo build --release --locked -p zapspace-ui -p zapspace-webcam
 packaging/linux/build-deb.sh 1.0.0 target/release target/installer
 ```
 
-### Vincular um número
+### Vincular um número do WhatsApp
 
-Abra o ZapSpace, clique em **Adicionar**, dê um nome e uma cor à conta e leia o QR code no celular: WhatsApp > Configurações > Aparelhos conectados > Conectar um aparelho. Também dá para digitar um código no celular em vez de ler o QR code.
+Abra o ZapSpace, clique em **Adicionar**, escolha **WhatsApp** (já vem marcado), dê um nome e uma cor à conta e leia o QR code no celular: WhatsApp > Configurações > Aparelhos conectados > Conectar um aparelho. Também dá para digitar um código no celular em vez de ler o QR code.
 
 ### Conectar uma conta do Telegram
 
 Clique em **Adicionar**, escolha **Telegram**, dê um nome e uma cor e leia o QR code no celular (Telegram > Configurações > Dispositivos > Conectar dispositivo) ou entre com o número de telefone, o código e, se a conta tiver, a senha da verificação em duas etapas. O passo a passo está em [Telegram](docs/TELEGRAM.md).
+
+### Onde ficam os dados
 
 Na primeira vez o macOS cria o item **"ZapSpace"** no Chaveiro e pode pedir permissão. Os dados ficam em:
 
@@ -224,9 +235,9 @@ No Windows e no Linux, use **Ctrl** onde a tabela diz **⌘**.
 
 ## Privacidade e segurança
 
-- Tudo o que vai para o disco é criptografado com SQLCipher: mensagens, contatos, fotos de perfil e as chaves do aparelho vinculado. A chave mestra fica no chaveiro do sistema (Chaveiro do macOS, Gerenciador de Credenciais do Windows, chaveiro da sessão no Linux), e cada conta usa uma chave derivada.
+- Tudo o que vai para o disco é criptografado com SQLCipher: mensagens, contatos, fotos de perfil, as chaves do aparelho vinculado ao WhatsApp e a sessão do Telegram. A chave mestra fica no chaveiro do sistema (Chaveiro do macOS, Gerenciador de Credenciais do Windows, chaveiro da sessão no Linux), e cada conta usa uma chave derivada.
 - O programa **se recusa a gravar** se o SQLite da compilação não for SQLCipher, em vez de gravar em claro sem avisar.
-- O log nunca contém texto de mensagem. No Mac ele fica em `~/Library/Logs/ZapSpace/zapspace.log`, legível só pelo seu usuário; os caminhos do Windows e do Linux estão na tabela de [Vincular um número](#vincular-um-número).
+- O log nunca contém texto de mensagem. No Mac ele fica em `~/Library/Logs/ZapSpace/zapspace.log`, legível só pelo seu usuário; os caminhos do Windows e do Linux estão na tabela de [Onde ficam os dados](#onde-ficam-os-dados).
 - Não há telemetria nem servidor do projeto: o aplicativo fala com o WhatsApp, com o Telegram quando há uma conta dele conectada e, quando você pede a prévia de um link, com o site do link.
 - Numa conta do Telegram, a sessão fica cifrada no computador e só é enviada ao Telegram. As mensagens do Telegram ficam nos servidores dele e não são cifradas de ponta a ponta; chats secretos não entram. Não há opção de esconder leitura, "digitando" ou presença numa conta do Telegram, porque os termos da API proíbem.
 
@@ -249,7 +260,7 @@ O autor usa o aplicativo com contas reais no dia a dia, no Mac, mas nem tudo pas
 
 ## Como é feito
 
-Um workspace Cargo com dez crates. O motor não depende da interface, e tudo é testado contra um WhatsApp falso em memória, sem rede. O mesmo código compila nos três sistemas; o que é de cada um fica atrás de `cfg`.
+Um workspace Cargo com dez crates. O motor não depende da interface, e tudo é testado contra um WhatsApp e um Telegram falsos, em memória, sem rede. O mesmo código compila nos três sistemas; o que é de cada um fica atrás de `cfg`.
 
 | Crate | Papel |
 | --- | --- |

@@ -44,10 +44,10 @@ Priority: optional
 Depends: libc6 (>= 2.35), libgcc-s1, libdbus-1-3, libasound2t64 | libasound2, libxkbcommon0, libegl1 | libvulkan1
 Recommends: gnome-keyring | kwalletmanager | keepassxc, zenity | kdialog, xdg-utils, libvulkan1, libwayland-client0, libxkbcommon-x11-0, libxcursor1, libxrandr2, libxi6
 Homepage: https://github.com/renatoasterio/ZapSpace
-Description: Vários números de WhatsApp numa janela só
- ZapSpace mantém vários números de WhatsApp abertos ao mesmo tempo, numa
- janela leve escrita em Rust. As conversas ficam guardadas cifradas neste
- computador, com a chave no chaveiro da sessão.
+Description: WhatsApp e Telegram, com várias contas, numa janela só
+ ZapSpace mantém vários números de WhatsApp e contas do Telegram abertos
+ ao mesmo tempo, numa janela leve escrita em Rust. As conversas ficam
+ guardadas cifradas neste computador, com a chave no chaveiro da sessão.
 CONTROL
 
 # The menus and the icon cache are refreshed by the triggers of desktop-file-utils
