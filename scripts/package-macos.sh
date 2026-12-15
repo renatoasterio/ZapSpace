@@ -37,7 +37,7 @@ if [ "${SKIP_BUILD:-0}" != 1 ]; then
     # The symbols are taken out below with the system's `strip`, not by the compiler: on the
     # Mac, Rust's own tool for it (`rust-objcopy`) ships without the library it needs, so the
     # build ends in an alarming warning and a binary that still has every symbol.
-    CARGO_PROFILE_RELEASE_STRIP=false cargo build --offline --release -p zapspace-ui
+    CARGO_PROFILE_RELEASE_STRIP=false cargo build --offline --release -p zapspace-ui -p zapspace-whisper
     scripts/build-film-helper.sh release
 fi
 
@@ -52,6 +52,12 @@ cp target/release/zapspace-film "$app/Contents/MacOS/zapspace-film"
 cp target/release/zapspace-camera "$app/Contents/MacOS/zapspace-camera"
 # And the one that converts a video before it is sent.
 cp target/release/zapspace-video "$app/Contents/MacOS/zapspace-video"
+# And the one that writes down what is said in a sound, with the recognizer of macOS 26 and
+# later; on a system before that it is done by the one after it, which is the same that
+# does it on Windows and on Linux.
+cp target/release/zapspace-transcribe "$app/Contents/MacOS/zapspace-transcribe"
+cp target/release/zapspace-whisper "$app/Contents/MacOS/zapspace-whisper"
+strip -x "$app/Contents/MacOS/zapspace-whisper"
 # And the one that posts the banners. The system takes banners only from an application, so
 # this one is a little application of its own, with ZapSpace's name and icon and no Dock icon.
 avisos="$app/Contents/Helpers/ZapSpace.app"
@@ -139,6 +145,8 @@ done
 codesign --force --sign - "$app/Contents/MacOS/zapspace-film"
 codesign --force --sign - "$app/Contents/MacOS/zapspace-camera"
 codesign --force --sign - "$app/Contents/MacOS/zapspace-video"
+codesign --force --sign - "$app/Contents/MacOS/zapspace-transcribe"
+codesign --force --sign - "$app/Contents/MacOS/zapspace-whisper"
 codesign --force --sign - "$avisos"
 codesign --force --sign - "$app"
 codesign --verify --strict "$app"

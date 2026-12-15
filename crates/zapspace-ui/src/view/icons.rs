@@ -103,6 +103,8 @@ pub enum Icon {
     Folder,
     /// An arrow going down into a tray: a newer version to bring.
     Download,
+    /// Lines of writing, the last one short: what is said in a sound, written down.
+    Transcript,
 }
 
 /// Draws `icon` as a thing of its own in a layout, `size` points tall.
@@ -269,6 +271,11 @@ pub fn draw(painter: &Painter, center: Pos2, size: f32, icon: Icon, color: Color
             line(&[(0.0, -0.36), (0.0, 0.12)]);
             line(&[(-0.17, -0.04), (0.0, 0.13), (0.17, -0.04)]);
             line(&[(-0.34, 0.10), (-0.34, 0.32), (0.34, 0.32), (0.34, 0.10)]);
+        }
+        Icon::Transcript => {
+            line(&[(-0.34, -0.26), (0.34, -0.26)]);
+            line(&[(-0.34, 0.0), (0.34, 0.0)]);
+            line(&[(-0.34, 0.26), (0.08, 0.26)]);
         }
         Icon::Megaphone => {
             let horn = [(-0.38, -0.10), (-0.16, -0.10), (0.26, -0.34), (0.26, 0.34), (-0.16, 0.10), (-0.38, 0.10)];

@@ -46,3 +46,7 @@ echo "pronto: target/$profile/zapspace-notify"
 # What turns a movie into the MP4 that is sent, as good as the size allows.
 xcrun swiftc "${flags[@]}" crates/zapspace-ui/helper/video.swift -o "target/$profile/zapspace-video"
 echo "pronto: target/$profile/zapspace-video"
+# What writes down what is said in a sound, with the system's own recognizer (macOS 26 and
+# later; on an older system it says so and the window offers no transcription).
+xcrun swiftc "${flags[@]}" crates/zapspace-ui/helper/transcribe.swift -o "target/$profile/zapspace-transcribe"
+echo "pronto: target/$profile/zapspace-transcribe"

@@ -33,6 +33,14 @@ pub struct AccountRecord {
     /// the usual one. Lists written before there was a choice have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sound: Option<String>,
+    /// Whether the sounds that arrive are written down by themselves. Written only when
+    /// they are: lists from before there was a choice have it off.
+    #[serde(default, skip_serializing_if = "is_off")]
+    pub transcribe: bool,
+}
+
+fn is_off(on: &bool) -> bool {
+    !*on
 }
 
 #[derive(Serialize, Deserialize)]
@@ -107,6 +115,17 @@ impl Registry {
         Ok(true)
     }
 
+    /// Has the sounds that arrive for an account written down by themselves, or not any
+    /// more. `false` when there is no such account.
+    pub fn set_transcribe(&mut self, id: AccountId, on: bool) -> Result<bool, CoreError> {
+        let Some(record) = self.accounts.iter_mut().find(|record| record.id == id) else {
+            return Ok(false);
+        };
+        record.transcribe = on;
+        self.save()?;
+        Ok(true)
+    }
+
     /// Writes a temporary file, flushes it, and renames it over the real one,
     /// so a crash leaves either the old list or the new one, never half.
     fn save(&self) -> Result<(), CoreError> {
@@ -154,6 +173,7 @@ mod tests {
             color: Rgb(1, 2, 3),
             channel: Channel::WhatsApp,
             sound: None,
+            transcribe: false,
         }
     }
 
@@ -236,6 +256,27 @@ mod tests {
         assert!(registry.set_sound(id, None).unwrap());
         assert!(!fs::read_to_string(&path).unwrap().contains("sound"), "the usual sound is not written");
         assert!(!registry.set_sound(AccountId::from_u128(8), Some("sino")).unwrap());
+    }
+
+    #[test]
+    fn writing_sounds_down_is_kept_and_an_older_list_has_it_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("accounts.json");
+        let id = AccountId::from_u128(7);
+        let mut registry = Registry::load(&path).unwrap();
+        registry.add(record(7, "Empresa")).unwrap();
+        // Off, the list is written as it was before there was a choice, and reads back off.
+        assert!(!fs::read_to_string(&path).unwrap().contains("transcribe"));
+        assert!(!Registry::load(&path).unwrap().accounts()[0].transcribe);
+        assert!(registry.set_transcribe(id, true).unwrap());
+        assert!(Registry::load(&path).unwrap().accounts()[0].transcribe);
+        // The other choices of the account are not touched by it.
+        assert!(registry.set_sound(id, Some("sino")).unwrap());
+        assert!(registry.update(id, "Vendas", Rgb(4, 5, 6)).unwrap());
+        assert!(Registry::load(&path).unwrap().accounts()[0].transcribe);
+        assert!(registry.set_transcribe(id, false).unwrap());
+        assert!(!fs::read_to_string(&path).unwrap().contains("transcribe"));
+        assert!(!registry.set_transcribe(AccountId::from_u128(8), true).unwrap());
     }
 
     #[test]

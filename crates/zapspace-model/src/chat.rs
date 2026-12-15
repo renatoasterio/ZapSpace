@@ -278,12 +278,27 @@ pub struct Cursor {
 }
 
 /// A message plus the archive's own row number, which is stable and unique.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct StoredMessage {
     pub seq: i64,
     pub message: Message,
     /// The emojis it was answered with, the most used first.
     pub reactions: Vec<Reaction>,
+    /// What is said in its sound, when that was written down here (see
+    /// `Archive::set_transcript`). Nobody sent these words: they are this machine's reading.
+    pub transcript: Option<String>,
+}
+
+impl fmt::Debug for StoredMessage {
+    // Never the words of a transcript: this ends up in logs.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StoredMessage")
+            .field("seq", &self.seq)
+            .field("message", &self.message)
+            .field("reactions", &self.reactions.len())
+            .field("transcript_len", &self.transcript.as_ref().map(String::len))
+            .finish()
+    }
 }
 
 /// One page of a chat's history, newest first.

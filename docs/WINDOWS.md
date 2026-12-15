@@ -17,6 +17,7 @@ Para remover, use **Configurações › Aplicativos**. As contas continuam guard
 | Programa | `%LOCALAPPDATA%\Programs\ZapSpace` |
 | Contas e conversas (cifradas) | `%APPDATA%\ZapSpace` |
 | Chave que abre as contas | Gerenciador de Credenciais do Windows |
+| Modelo de fala da transcrição (baixado quando você pede) | `%APPDATA%\ZapSpace\fala` |
 | Registro de erros | `%LOCALAPPDATA%\ZapSpace\Logs\zapspace.log` |
 
 ## Diferenças em relação ao Mac
@@ -24,6 +25,7 @@ Para remover, use **Configurações › Aplicativos**. As contas continuam guard
 - **Chamadas.** Chamadas de voz e de vídeo funcionam, com a webcam do computador (a embutida do notebook ou uma USB). O vídeo é codificado em H.264, como no Mac. Se a câmera não abrir, o ZapSpace avisa e a ligação segue com voz. O microfone passa pelo mesmo cancelamento de eco, redução de ruído e controle de volume do Mac.
 - **Atalhos.** Use **Ctrl** onde o [guia de uso](GUIA.md) diz **⌘**.
 - **Vídeos.** Vão como vídeo quando já são MP4 (H.264) e cabem no limite do WhatsApp. Os outros vão como documento. Um vídeo recebido abre no player do Windows.
+- **Transcrição de áudio.** Funciona como no Mac, com outro motor: o próprio ZapSpace transcreve, com um modelo de fala (Whisper) de 181 MB. Na primeira vez que você pede uma transcrição, ou liga **Transcrever áudios ao chegar** numa conta, ele pergunta se pode baixar esse modelo; depois disso tudo acontece no computador, sem rede. Precisa de um processador com AVX2 (de 2013 em diante).
 - **Documentos recebidos.** O ZapSpace mostra o arquivo selecionado no Explorer, sem abrir. Abrir fica por sua conta.
 - **Notificações.** Aparecem como as de qualquer aplicativo do Windows. Quando chega mensagem com a janela em segundo plano, o botão do ZapSpace pisca na barra de tarefas. Cada número pode ter o seu som de mensagem; o som do aviso do Windows fica desligado para não tocar dois.
 

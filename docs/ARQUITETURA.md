@@ -453,13 +453,14 @@ O motor (`zapspace-model`, `-store`, `-wa`, `-core`) e a janela em egui são os 
 | Enviar vídeo | Convertido pelo `avconvert` | MP4 em H.264 dentro do limite vai como está; o resto, como documento | igual ao Windows |
 | Tocar um som (`speaker.rs`) | `afplay` | Decodificado aqui e tocado pelo `cpal`; MP3 e M4A abrem no programa padrão | o mesmo caminho do Windows |
 | Filme recebido | Dentro da janela (auxiliar `zapspace-film`) | Player do sistema | Player do sistema (`xdg-open`) |
+| Transcrição de áudio (`scribe.rs`) | Auxiliar em Swift `zapspace-transcribe` (`SpeechTranscriber`, macOS 26 ou mais novo); num macOS anterior, o `zapspace-whisper` | `zapspace-whisper`: whisper.cpp no processador, com o modelo de fala baixado uma vez (`speech.rs`) | o mesmo caminho do Windows |
 | Documento recebido | Visualização Rápida | Mostrado selecionado no Explorer, sem abrir | Mostrado no gerenciador de arquivos (FileManager1 do D-Bus), sem abrir |
 | Escolher arquivos | Painel do macOS | Diálogo do Windows, por PowerShell (`powershell.rs`) | `zenity` ou `kdialog` |
 | Notificações (`desk.rs`) | Mini-aplicativo auxiliar em Swift; clique abre a conversa | Toasts pela API do sistema via PowerShell, com a identidade `ASOFT.ZapSpace` do atalho instalado; o botão da barra de tarefas pisca | D-Bus, com clique que abre a conversa, contador na dock do Ubuntu e pedido de atenção da janela |
 | Fora da janela | Selo no Dock e item na barra de menus | Ícone na barra de tarefas e na barra de título | App id `zapspace`, entrada no menu de aplicativos |
 | Atualizar (`updater.rs`) | Troca o `ZapSpace.app` a partir do `.dmg` e reabre | Roda o instalador depois de fechar e reabre | Abre o `.deb` no instalador do sistema e mostra o comando |
 | Uma cópia só | O próprio sistema (um aplicativo abre uma vez) | Arquivo de trava na pasta de dados | Arquivo de trava na pasta de dados |
-| Pacote | `scripts/package-macos.sh` (`ZapSpace.app`, assinado só para a máquina) | Inno Setup (`packaging/windows/ZapSpace.iss`): por usuário, sem administrador | `.deb` (`packaging/linux/build-deb.sh`): `/usr/bin/zapspace` e `/usr/bin/zapspace-webcam` |
+| Pacote | `scripts/package-macos.sh` (`ZapSpace.app`, assinado só para a máquina) | Inno Setup (`packaging/windows/ZapSpace.iss`): por usuário, sem administrador | `.deb` (`packaging/linux/build-deb.sh`): `/usr/bin/zapspace`, `/usr/bin/zapspace-webcam` e `/usr/bin/zapspace-whisper` |
 
 **O auxiliar `zapspace-webcam`** (crate `crates/zapspace-webcam`) fala com a janela o mesmo protocolo de canos do auxiliar em Swift do Mac, então `sight.rs` não muda: só procura `zapspace-webcam` (com `.exe` no Windows, aberto sem console) fora do Mac. Codifica nos parâmetros do VideoToolbox (baseline restrito, cerca de 1 Mbit/s, 30 quadros, quadro inteiro a cada 3 s ou quando pedido, Annex-B) com o OpenH264 compilado do código-fonte (no Linux, com o `nasm` para os caminhos rápidos). Sem o auxiliar, ou com a câmera negada pelo sistema, a ligação segue só com voz e a janela diz o que liberar.
 

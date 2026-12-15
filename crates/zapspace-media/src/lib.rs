@@ -37,6 +37,7 @@ mod photo;
 mod preview;
 pub mod sticker;
 mod tools;
+mod transcribe;
 mod video;
 pub mod voice;
 
@@ -54,6 +55,7 @@ pub use photo::{
     sharp_preview, thumbnail as picture_thumbnail,
 };
 pub use tools::Cancel;
+pub use transcribe::{TranscribeError, Transcript, transcribe};
 pub use video::{STATUS_PART, prepare_parts as prepare_video_parts};
 
 /// The limits, for the window to explain when a file is refused.

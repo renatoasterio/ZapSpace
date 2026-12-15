@@ -1763,6 +1763,11 @@ impl<'a> Bubble<'a> {
             job.append(&text[at..], 0.0, plain);
             painter.layout_job(job)
         });
+        // What is said in a sound, written down here, goes where its words would be.
+        let body = body.or_else(|| {
+            let sound = media.as_ref().is_some_and(media::Plan::is_sound);
+            said_words(painter, row, inner, palette).filter(|_| sound)
+        });
         // Who signed a post of a channel, and how many saw it, go with its time.
         let signature = extra.and_then(|extra| extra.signature.as_deref()).filter(|name| !name.trim().is_empty());
         let views = extra
@@ -1875,6 +1880,26 @@ impl<'a> Bubble<'a> {
             + if row.reactions.is_empty() { 0.0 } else { REACTIONS_ROOM }
             + self.buttons_room
     }
+}
+
+/// What is said in the sound of `row`, as it was written down here, under a word that says
+/// nobody typed it; or that it is being written down right now. `None` for a row that has
+/// neither.
+fn said_words(painter: &Painter, row: &Row, inner: f32, palette: &Palette) -> Option<Arc<Galley>> {
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = inner;
+    match &row.transcript {
+        Some(words) => {
+            let heading = if row.transcribing { "Transcrevendo de novo…\n" } else { "Transcrição\n" };
+            job.append(heading, 0.0, egui::TextFormat::simple(fonts::medium(11.0), palette.weak));
+            job.append(words, 0.0, egui::TextFormat::simple(fonts::regular(BODY), palette.text));
+        }
+        None if row.transcribing => {
+            job.append("Transcrevendo…", 0.0, egui::TextFormat::simple(fonts::regular(BODY - 1.0), palette.weak));
+        }
+        None => return None,
+    }
+    Some(painter.layout_job(job))
 }
 
 /// The card of a shared contact: a face, the name and the number, and under them a line
@@ -2010,6 +2035,8 @@ struct Around<'a> {
     promo: Option<&'a Sponsored>,
     /// The button of a program that waits for its answer: its message and its bytes.
     waits: Option<(MessageId, Vec<u8>)>,
+    /// What is said in a sound can be written down here (see [`crate::scribe`]).
+    scribe: bool,
 }
 
 fn messages(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, who: &Who) {
@@ -2059,7 +2086,11 @@ fn messages(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, 
             .as_ref()
             .filter(|pressing| view.key.as_ref() == Some(&pressing.place))
             .map(|pressing| (pressing.message.clone(), pressing.data.clone())),
+        scribe: model.scribe.can(),
     };
+    // The sounds of this chat that are being written down: their rows say so.
+    let listening =
+        model.thread.as_ref().map(|thread| model.scribe.busy_in(thread.account, &thread.chat)).unwrap_or_default();
     let tail = around
         .promo
         .map_or(0.0, |post| extras::PROMO_GAP + extras::Promo::build(ui.painter(), post, max_width, palette).size.y);
@@ -2082,6 +2113,7 @@ fn messages(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, 
     {
         let painter = ui.painter().clone();
         for (index, row) in thread.rows_mut().iter_mut().enumerate() {
+            row.transcribing = !listening.is_empty() && listening.contains(&row.message.id);
             let key = row.layout_key();
             if row.height <= 0.0 || row.measured_key != key {
                 let before = row.height;
@@ -2223,6 +2255,7 @@ fn messages(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, 
             RowAct::Open(message, part, want) => model.open_media(&message, part, want),
             RowAct::Seek(message, part, to) => model.seek_media(&message, part, to),
             RowAct::Speed => model.opened.next_speed(),
+            RowAct::Transcribe(message) => model.transcribe_media(&message),
             RowAct::Retry(id) => {
                 model.retry_send(&id);
                 view.stick = true;
@@ -2427,6 +2460,8 @@ enum RowAct {
     Seek(Box<Message>, MediaPart, f32),
     /// Play the sound that plays, and the ones after it, faster.
     Speed,
+    /// Write down what is said in the sound of this message.
+    Transcribe(Box<Message>),
     /// Send again one that failed.
     Retry(MessageId),
     /// Throw away one that failed.
@@ -2706,6 +2741,12 @@ fn draw_rows(
             Some((_, part)) => opened.busy_at(thread.account, &thread.chat, &message.id, part),
             None => Busy::Idle,
         };
+        // A sound that came with no words of its own can be written down, where that is done.
+        let sound = media.as_ref().is_some_and(media::Plan::is_sound);
+        let wordless = message.text.as_deref().is_none_or(str::is_empty);
+        let can_scribe = around.scribe && sound && wordless && by_default.is_some() && !row.transcribing;
+        let said = row.transcript.as_deref().filter(|_| sound && wordless);
+        let mut scribe_rect = None;
         let mut media_rect = None;
         if let Some(plan) = &media {
             let side = if picture { media::FRAME_PAD } else { PAD_X };
@@ -2746,6 +2787,14 @@ fn draw_rows(
                 plan.paint_card(&painter, palette, block, who.color, reserve, busy);
                 if matches!(busy, Busy::Playing(_)) {
                     plan.paint_speed(&painter, palette, block, who.color, opened.speed());
+                }
+                // Until it is written down, the button that does it is on the card.
+                scribe_rect = plan
+                    .scribe_button(block)
+                    .filter(|button| can_scribe && said.is_none() && button.right() + 4.0 <= block.right() - reserve);
+                if let Some(button) = scribe_rect {
+                    let over = ui.input(|input| input.pointer.hover_pos()).is_some_and(|at| button.contains(at));
+                    plan.paint_scribe(&painter, palette, button, over);
                 }
                 card_bottom = block.bottom();
                 cursor += plan.size.y + media::CARD_GAP;
@@ -2805,7 +2854,7 @@ fn draw_rows(
             let text = match &body_text {
                 Some(caption) if message.kind != MessageKind::Text => format!("{kind}: {caption}"),
                 Some(text) => text.clone(),
-                None => kind.to_owned(),
+                None => said.map_or_else(|| kind.to_owned(), |said| format!("{kind}, transcrição: {said}")),
             };
             let status =
                 if message.from_me { format!(". {}", format::status_text(message.status)) } else { String::new() };
@@ -2853,6 +2902,12 @@ fn draw_rows(
                 ui.ctx().copy_text(text.clone());
                 ui.close();
             }
+            if let Some(said) = said
+                && menu::item(ui, palette, Icon::Copy, "Copiar transcrição")
+            {
+                ui.ctx().copy_text(said.to_owned());
+                ui.close();
+            }
             if message.kind == MessageKind::Contact
                 && let Some((_, Some(phone))) = message.text.as_deref().map(zapspace_model::card_parts)
                 && menu::item(ui, palette, Icon::Send, "Conversar com o contato")
@@ -2873,6 +2928,17 @@ fn draw_rows(
                 };
                 if menu::item(ui, palette, icon, want.verb()) {
                     acts.push(RowAct::Open(Box::new(message.clone()), part, want));
+                    ui.close();
+                }
+                if can_scribe
+                    && menu::item(
+                        ui,
+                        palette,
+                        Icon::Transcript,
+                        if said.is_some() { "Transcrever de novo" } else { "Transcrever áudio" },
+                    )
+                {
+                    acts.push(RowAct::Transcribe(Box::new(message.clone())));
                     ui.close();
                 }
                 if part == MediaPart::StickerSound && menu::item(ui, palette, Icon::Photo, "Ver a figurinha") {
@@ -3027,7 +3093,15 @@ fn draw_rows(
             let_go |= button.drag_stopped();
             button.widget_info(|| WidgetInfo::labeled(Role::Button, true, want.verb()));
             menu::context(&button, palette, menu::WIDE, &mut menu);
-            if button.clicked() {
+            // The button that has the sound written down is a place on its card.
+            let on_scribe = |at: Option<egui::Pos2>| {
+                at.is_some_and(|at| scribe_rect.is_some_and(|spot| spot.expand(3.0).contains(at)))
+            };
+            let button =
+                if on_scribe(button.hover_pos()) { button.on_hover_text("Transcrever áudio") } else { button };
+            if button.clicked() && on_scribe(button.interact_pointer_pos()) {
+                acts.push(RowAct::Transcribe(Box::new(message.clone())));
+            } else if button.clicked() {
                 // A click in the bars of a sound takes it there; anywhere else plays or stops it.
                 let at = button.interact_pointer_pos();
                 let place = at.and_then(|at| media.as_ref().and_then(|plan| plan.sound_place(block, at)));

@@ -624,6 +624,9 @@ impl eframe::App for ZapApp {
         for ask in self.model.take_link_asks() {
             self.worker.fetch_link(ask);
         }
+        for order in self.model.take_speech_orders() {
+            self.worker.bring_speech(order);
+        }
     }
 }
 

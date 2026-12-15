@@ -47,7 +47,7 @@ O ZapSpace é um cliente de WhatsApp e de Telegram para computador (macOS, Windo
 | **Busca** | Pesquisa na lista de conversas e **busca dentro da conversa (⌘F)** pelo histórico inteiro, sem diferenciar acentos nem maiúsculas |
 | **Mensagens** | Texto, **responder citando uma mensagem** (dois cliques ou arrastar para a direita), reações (lista completa de emojis com busca), editar, encaminhar ou **apagar para todos várias de uma vez**, menções com **@** em grupos (também na legenda de um anexo), **enviar um contato**, ver **quem leu** uma mensagem sua, links clicáveis; **avisos de lojas e empresas** (pedido, envio, rastreio, com os links dos botões) e o nome verificado da empresa no lugar do número |
 | **Mídia** | Fotos, vídeos, áudios e documentos, com arrastar e colar; visualizador que **passa de uma mídia para outra com as setas** e, no botão direito, **copia ou encaminha** a foto aberta; **editor de fotos** (cortar, girar, desenhar, seta, texto, borrar); galeria de mídias da conversa |
-| **Voz e vídeo** | Nota de voz gravada no microfone, com escuta antes de enviar; áudios e vídeos tocam dentro da janela, e o vídeo tem **pausa e linha do tempo** para ir a qualquer ponto |
+| **Voz e vídeo** | Nota de voz gravada no microfone, com escuta antes de enviar; áudios e vídeos tocam dentro da janela, e o vídeo tem **pausa e linha do tempo** para ir a qualquer ponto; **transcrição de áudio** em português e inglês, feita no próprio computador, no macOS, no Windows e no Linux, para ler o que não dá para ouvir; por conta, pode ser **automática ao chegar** |
 | **Figurinhas** | Biblioteca única para todas as contas, criar figurinha de qualquer imagem, guardar as que você recebe |
 | **Ligações** | Voz e vídeo pela webcam e pelo microfone do computador, uma por vez, no WhatsApp e no Telegram; no WhatsApp, **também em grupo** (até oito vídeos lado a lado); **cancelamento de eco**, redução de ruído e controle de volume no microfone |
 | **Status** | No WhatsApp: ver o status dos contatos (o que já foi visto sai da faixa), **responder ou curtir** um status, publicar foto, vídeo ou texto com prévia de link, remover o que publicou |
@@ -97,6 +97,7 @@ O Mac é o sistema de origem e o mais completo. O que muda nos outros:
 | **Câmera e H.264 das ligações** | AVFoundation e VideoToolbox | Auxiliar `zapspace-webcam` (Media Foundation e OpenH264) | Auxiliar `zapspace-webcam` (Video4Linux2 e OpenH264) |
 | **Enviar vídeo** | Convertido para o formato do WhatsApp | Vai como vídeo se já for MP4 (H.264) e couber no limite; senão, como documento | Igual ao Windows |
 | **Vídeo recebido** | Toca dentro da janela | Abre no player do sistema | Abre no player do sistema |
+| **Transcrição de áudio** | Reconhecimento de fala do macOS 26 ou mais novo; num macOS anterior, como no Windows | Auxiliar `zapspace-whisper` (whisper.cpp), com um modelo de fala de 181 MB baixado uma vez | Igual ao Windows |
 | **Notificações** | Do próprio ZapSpace; o clique abre a conversa | Do Windows; a barra de tarefas pisca | Do sistema; o clique abre a conversa |
 | **Atalhos** | **⌘** | **Ctrl** no lugar de **⌘** | **Ctrl** no lugar de **⌘** |
 
@@ -154,10 +155,10 @@ O primeiro comando baixa as dependências; o segundo compila, monta o `ZapSpace.
 
 Baixe o instalador `ZapSpace-<versão>-setup.exe` da página de Releases (a cada mudança na `main` ele também sai do fluxo **Windows** do GitHub Actions, como o artefato `zapspace-windows-setup`). Dê dois cliques nele e abra o ZapSpace pelo menu Iniciar. O passo a passo, as pastas e o que fazer se algo falhar estão em [docs/WINDOWS.md](docs/WINDOWS.md).
 
-Para compilar: Rust 1.95 ou mais novo com as ferramentas de compilação do Visual Studio (MSVC), CMake e Perl.
+Para compilar: Rust 1.95 ou mais novo com as ferramentas de compilação do Visual Studio (MSVC), CMake, Perl e o LLVM (`winget install LLVM.LLVM`; a transcrição de áudio usa a `libclang` dele ao compilar).
 
 ```bash
-cargo build --release --locked -p zapspace-ui -p zapspace-webcam
+cargo build --release --locked -p zapspace-ui -p zapspace-webcam -p zapspace-whisper
 ```
 
 O instalador é montado pelo Inno Setup a partir de `packaging/windows/ZapSpace.iss`, como faz `.github/workflows/windows.yml`.
@@ -175,11 +176,11 @@ O passo a passo, as pastas e o que fazer se algo falhar estão em [docs/LINUX.md
 Para compilar no Ubuntu ou no Debian, instale o Rust 1.95 ou mais novo, o CMake e estes pacotes:
 
 ```bash
-sudo apt install pkg-config libdbus-1-dev libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev nasm
+sudo apt install pkg-config libdbus-1-dev libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev nasm libclang-dev
 ```
 
 ```bash
-cargo build --release --locked -p zapspace-ui -p zapspace-webcam
+cargo build --release --locked -p zapspace-ui -p zapspace-webcam -p zapspace-whisper
 ```
 
 ```bash
@@ -274,6 +275,7 @@ Um workspace Cargo com dez crates. O motor não depende da interface, e tudo é 
 | `zapspace-cli` | Ferramenta de linha de comando `zapspace` (demo, link, link --telegram, run) |
 | `zapspace-ui` | A janela, em egui |
 | `zapspace-webcam` | Auxiliar das ligações de vídeo no Windows e no Linux: abre a webcam e codifica e decodifica H.264 |
+| `zapspace-whisper` | Auxiliar da transcrição de áudio no Windows, no Linux e em Macs anteriores ao macOS 26: whisper.cpp, no próprio computador |
 
 Para ir mais fundo: [arquitetura](docs/ARQUITETURA.md) (decisões, medições de memória, riscos) e [mídia](docs/MIDIA.md) (anexos, áudio, vídeo, figurinhas).
 

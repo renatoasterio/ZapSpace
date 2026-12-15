@@ -19,6 +19,10 @@ pub struct Row {
     pub message: Message,
     /// The emojis it was answered with.
     pub reactions: Vec<Reaction>,
+    /// What is said in its sound, once that was written down here.
+    pub transcript: Option<String>,
+    /// Its sound is being written down right now. Owned by the view.
+    pub transcribing: bool,
     /// The calendar day as `yyyymmdd`.
     pub day: i32,
     /// `14:05`, worked out once instead of on every frame.
@@ -54,6 +58,7 @@ impl Row {
             | u8::from(!self.reactions.is_empty()) << 3
             | u8::from(self.show_topic) << 4
             | u8::from(self.revealed) << 5
+            | u8::from(self.transcribing) << 6
     }
 
     /// The topic of the group the message was written in, where the group has them.
@@ -153,6 +158,8 @@ impl Thread {
             seq: stored.seq,
             message: stored.message,
             reactions: stored.reactions,
+            transcript: stored.transcript,
+            transcribing: false,
             day: self.clock.day_key(timestamp),
             time: self.clock.hour_minute(timestamp),
             starts_day: false,
@@ -246,6 +253,11 @@ impl Thread {
                         row.reactions = stored.reactions;
                         updated = true;
                     }
+                    if row.transcript != stored.transcript {
+                        row.transcript = stored.transcript;
+                        row.height = 0.0;
+                        updated = true;
+                    }
                     if row.message != stored.message {
                         if row.message.text != stored.message.text
                             || row.message.kind != stored.message.kind
@@ -320,6 +332,7 @@ mod tests {
     fn stored(chat: &str, seq: i64, at: i64, from_me: bool, sender: &str) -> StoredMessage {
         StoredMessage {
             reactions: Vec::new(),
+            transcript: None,
             seq,
             message: Message {
                 id: MessageId::new(format!("M{seq}")),
@@ -564,6 +577,27 @@ mod tests {
         assert_eq!(Appended(1).then(Appended(2)), Appended(3));
         assert_eq!(Appended(1).then(Reset), Reset);
         assert_eq!(Reset.then(Updated), Reset);
+    }
+
+    #[test]
+    fn a_sound_that_was_written_down_is_measured_again_with_its_words() {
+        let mut thread = thread();
+        thread.merge_newest(page(vec![msg(1, 1), msg(2, 2)], None));
+        for row in thread.rows_mut() {
+            row.height = 40.0;
+        }
+        let mut heard = msg(2, 2);
+        heard.transcript = Some("a reunião ficou para sexta".to_owned());
+        assert_eq!(thread.merge_newest(page(vec![msg(1, 1), heard.clone()], None)), Change::Updated);
+        assert_eq!(thread.rows()[0].height, 40.0);
+        assert_eq!(thread.rows()[1].height, 0.0, "the words need room");
+        assert_eq!(thread.rows()[1].transcript.as_deref(), Some("a reunião ficou para sexta"));
+        // Nothing new: nothing to do.
+        assert_eq!(thread.merge_newest(page(vec![msg(1, 1), heard], None)), Change::Nothing);
+        // While it is being written down the row says so, which takes a line.
+        let before = thread.rows()[0].layout_key();
+        thread.rows_mut()[0].transcribing = true;
+        assert_ne!(thread.rows()[0].layout_key(), before);
     }
 
     fn in_topic(seq: i64, minutes: i64, topic: &str) -> StoredMessage {

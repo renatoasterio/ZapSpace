@@ -224,9 +224,10 @@ const PAGE: &str = "
            d.mime, d.file_name, d.size, d.width, d.height, d.duration, d.animated, d.waveform, m.edited, m.quote, COALESCE(m.forwarded, 0),
            (SELECT group_concat(r.emoji || char(31) || (r.sender = '') || char(31) || r.count, char(30))
             FROM reaction AS r WHERE r.seq = m.seq),
-           m.extra
+           m.extra, t.body
     FROM message AS m
         LEFT JOIN media AS d ON d.seq = m.seq
+        LEFT JOIN transcript AS t ON t.seq = m.seq
         LEFT JOIN contact AS k ON k.jid = m.sender AND m.from_me = 0
         LEFT JOIN contact AS p ON p.jid = k.phone || '@s.whatsapp.net'
     WHERE m.chat = :chat AND (m.ts, m.seq) < (:ts, :seq)
@@ -238,7 +239,7 @@ const STORIES: &str = "
     SELECT m.seq, m.id, m.sender, COALESCE(k.name, p.name, m.sender_name, k.push_name, p.push_name),
            m.from_me, m.ts, m.kind, m.status, m.body,
            d.mime, d.file_name, d.size, d.width, d.height, d.duration, d.animated, d.waveform, m.edited, m.quote, COALESCE(m.forwarded, 0),
-           NULL, m.extra
+           NULL, m.extra, NULL
     FROM message AS m
         LEFT JOIN media AS d ON d.seq = m.seq
         LEFT JOIN contact AS k ON k.jid = m.sender AND m.from_me = 0
@@ -259,9 +260,10 @@ const GET_MESSAGE: &str = "
            d.mime, d.file_name, d.size, d.width, d.height, d.duration, d.animated, d.waveform, m.edited, m.quote, COALESCE(m.forwarded, 0),
            (SELECT group_concat(e.emoji || char(31) || (e.sender = '') || char(31) || e.count, char(30))
             FROM reaction AS e WHERE e.seq = m.seq),
-           m.extra, r.data
+           m.extra, t.body, r.data
     FROM message AS m
         LEFT JOIN media AS d ON d.seq = m.seq
+        LEFT JOIN transcript AS t ON t.seq = m.seq
         LEFT JOIN message_raw AS r ON r.seq = m.seq
         LEFT JOIN contact AS k ON k.jid = m.sender AND m.from_me = 0
         LEFT JOIN contact AS p ON p.jid = k.phone || '@s.whatsapp.net'
@@ -278,7 +280,8 @@ const PENDING_MEDIA: &str = "
     ORDER BY m.ts, m.seq
     LIMIT :limit";
 
-/// What was written, and the names of the files. A message found by both is shown once, by its text.
+/// What was written, the names of the files, and what is said in the sounds that were
+/// transcribed. A message found by more than one is shown once, by its text.
 const SEARCH: &str = "
     SELECT seq, chat, ts, from_me, excerpt FROM (
         SELECT m.seq AS seq, m.chat AS chat, m.ts AS ts, m.from_me AS from_me,
@@ -291,6 +294,12 @@ const SEARCH: &str = "
         FROM file_fts
         JOIN message AS m ON m.seq = file_fts.rowid
         WHERE file_fts MATCH :query AND (:chat IS NULL OR m.chat = :chat)
+          AND m.seq NOT IN (SELECT rowid FROM message_fts WHERE message_fts MATCH :query)
+        UNION ALL
+        SELECT m.seq, m.chat, m.ts, m.from_me, snippet(transcript_fts, 0, '[', ']', '…', 12)
+        FROM transcript_fts
+        JOIN message AS m ON m.seq = transcript_fts.rowid
+        WHERE transcript_fts MATCH :query AND (:chat IS NULL OR m.chat = :chat) AND m.chat != 'status@broadcast'
           AND m.seq NOT IN (SELECT rowid FROM message_fts WHERE message_fts MATCH :query)
     )
     ORDER BY ts DESC, seq DESC
@@ -957,6 +966,41 @@ impl Archive {
             .prepare_cached("UPDATE media SET thumb = ?2 WHERE seq = ?1 AND (?3 OR thumb IS NULL)")?
             .execute((seq, thumb, replace))?;
         Ok((changed > 0).then_some(seq))
+    }
+
+    /// Keeps what is said in the sound of a message, as it was written down on this machine
+    /// in `language` (`pt-BR`, `en-US`). Words kept before give way to these. Only a sound
+    /// that is still here has a transcript: for a message that is not one, that was taken
+    /// back or that this archive does not have, nothing is kept. Returns the message's `seq`
+    /// when the words were stored.
+    pub fn set_transcript(
+        &self,
+        chat: &Jid,
+        id: &MessageId,
+        language: &str,
+        words: &str,
+    ) -> Result<Option<i64>, StoreError> {
+        let words = words.trim();
+        if words.is_empty() {
+            return Ok(None);
+        }
+        let conn = self.write();
+        let seq: Option<i64> = conn
+            .prepare_cached("SELECT seq FROM message WHERE chat = ?1 AND id = ?2 AND kind IN (?3, ?4)")?
+            .query_row(
+                params![chat.as_str(), id.as_str(), MessageKind::Audio.code(), MessageKind::Voice.code()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(seq) = seq else {
+            return Ok(None);
+        };
+        conn.prepare_cached(
+            "INSERT INTO transcript (seq, lang, body) VALUES (?1, ?2, ?3)
+             ON CONFLICT (seq) DO UPDATE SET lang = excluded.lang, body = excluded.body",
+        )?
+        .execute(params![seq, language, words])?;
+        Ok(Some(seq))
     }
 
     /// Applies what the author of a message did to it afterwards: a new text,
@@ -1821,7 +1865,7 @@ impl Archive {
             .prepare_cached(GET_MESSAGE)?
             .query_row(named_params! { ":chat": chat.as_str(), ":id": id.as_str() }, |row| {
                 let mut stored = message_from_row(row, chat)?;
-                stored.message.raw = row.get(22)?;
+                stored.message.raw = row.get(23)?;
                 Ok(stored)
             })
             .optional()?;
@@ -2056,6 +2100,7 @@ fn message_from_row(row: &Row<'_>, chat: &Jid) -> rusqlite::Result<StoredMessage
             extra: row.get::<_, Option<String>>(21)?.as_deref().and_then(extra_from),
         },
         reactions: reactions_from(row.get::<_, Option<String>>(20)?.as_deref()),
+        transcript: row.get(22)?,
     })
 }
 
@@ -2080,6 +2125,7 @@ fn erase(tx: &rusqlite::Transaction<'_>, seq: i64) -> Result<(), StoreError> {
         .execute((seq, MessageKind::Revoked.code()))?;
     tx.prepare_cached("DELETE FROM reaction WHERE seq = ?1")?.execute([seq])?;
     tx.prepare_cached("DELETE FROM media WHERE seq = ?1")?.execute([seq])?;
+    tx.prepare_cached("DELETE FROM transcript WHERE seq = ?1")?.execute([seq])?;
     tx.prepare_cached("DELETE FROM message_raw WHERE seq = ?1")?.execute([seq])?;
     Ok(())
 }
@@ -3276,6 +3322,77 @@ mod tests {
             conn.execute("DELETE FROM message WHERE id = '1'", []).unwrap();
         }
         assert!(archive.search("maca", None, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn what_is_said_in_a_sound_is_kept_read_back_and_searched() {
+        let (_dir, archive) = open_temp();
+        let mut voice = text(ALICE, "V1", 10, false, "");
+        voice.kind = MessageKind::Voice;
+        voice.text = None;
+        voice.raw = Some(vec![7]);
+        voice.media =
+            Some(MediaInfo { mime: "audio/ogg; codecs=opus".to_owned(), duration_ms: 9_000, ..MediaInfo::default() });
+        archive.ingest(Origin::Live, &[voice, text(ALICE, "T1", 11, false, "oi")]).unwrap();
+        let (chat, id) = (Jid::new(ALICE), MessageId::new("V1"));
+
+        // Only a sound this archive has gets one, and no words are no transcript.
+        assert_eq!(archive.set_transcript(&chat, &MessageId::new("T1"), "pt-BR", "oi").unwrap(), None);
+        assert_eq!(archive.set_transcript(&chat, &MessageId::new("nope"), "pt-BR", "oi").unwrap(), None);
+        assert_eq!(archive.set_transcript(&chat, &id, "pt-BR", "  ").unwrap(), None);
+
+        let words = "A reunião ficou para sexta-feira.";
+        let seq = archive.set_transcript(&chat, &id, "pt-BR", &format!(" {words}\n")).unwrap();
+        assert!(seq.is_some());
+        let page = archive.page(&chat, None, 10).unwrap();
+        let said: Vec<_> = page.messages.iter().map(|stored| stored.transcript.as_deref()).collect();
+        assert_eq!(said, [None, Some(words)]);
+        let stored = archive.message(&chat, &id).unwrap().unwrap();
+        assert_eq!(stored.transcript.as_deref(), Some(words));
+        assert_eq!(stored.message.raw, Some(vec![7]), "the record is still read from its own column");
+        assert!(!format!("{stored:?}").contains("sexta"), "the words stay out of the logs");
+
+        // The words are found as the text of a message is, in the chat they were said in.
+        let hits = archive.search("reuniao", None, 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(Some(hits[0].seq), seq);
+        assert!(hits[0].snippet.contains("[reunião]"), "{}", hits[0].snippet);
+        assert!(archive.search("reuniao", Some(&Jid::new(BOB)), 10).unwrap().is_empty());
+
+        // Written down again, the new words take the place of the old ones, in the search too.
+        archive.set_transcript(&chat, &id, "en-US", "The meeting moved to Friday.").unwrap();
+        assert!(archive.search("reuniao", None, 10).unwrap().is_empty());
+        assert_eq!(archive.search("meeting", Some(&chat), 10).unwrap().len(), 1);
+
+        // Taken back by who sent it: nothing of what was said is left.
+        let taken = MessageChange {
+            chat: chat.clone(),
+            id: id.clone(),
+            by: chat.clone(),
+            by_me: false,
+            change: Change::Revoked,
+        };
+        assert!(archive.apply_change(&taken).unwrap());
+        assert!(archive.search("meeting", None, 10).unwrap().is_empty());
+        assert_eq!(archive.message(&chat, &id).unwrap().unwrap().transcript, None);
+        assert_eq!(archive.set_transcript(&chat, &id, "en-US", "again").unwrap(), None);
+    }
+
+    #[test]
+    fn the_words_of_a_sound_go_with_its_chat_when_it_is_deleted() {
+        let (_dir, archive) = open_temp();
+        let mut voice = text(ALICE, "V1", 10, false, "");
+        voice.kind = MessageKind::Voice;
+        voice.text = None;
+        voice.media = Some(MediaInfo { mime: "audio/ogg; codecs=opus".to_owned(), ..MediaInfo::default() });
+        archive.ingest(Origin::Live, &[voice]).unwrap();
+        let chat = Jid::new(ALICE);
+        archive.set_transcript(&chat, &MessageId::new("V1"), "pt-BR", "o contrato chegou").unwrap();
+        assert_eq!(archive.search("contrato", None, 10).unwrap().len(), 1);
+        archive.delete_chat(&chat).unwrap();
+        assert!(archive.search("contrato", None, 10).unwrap().is_empty());
+        let left: i64 = archive.read().query_row("SELECT count(*) FROM transcript", [], |row| row.get(0)).unwrap();
+        assert_eq!(left, 0);
     }
 
     #[test]

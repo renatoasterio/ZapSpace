@@ -499,7 +499,12 @@ impl Attach {
             // The library's own news: the shelf takes them (see `Shelf::apply`).
             Done::Stickers(_) | Done::StickerPreview { .. } | Done::StickerSent(_) => None,
             // What was opened from the conversation: the model takes these.
-            Done::Picture { .. } | Done::Sound { .. } | Done::Saved(_) | Done::Kept(_) | Done::Thumbed { .. } => None,
+            Done::Picture { .. }
+            | Done::Sound { .. }
+            | Done::Saved(_)
+            | Done::Kept(_)
+            | Done::Thumbed { .. }
+            | Done::Transcribed { .. } => None,
         }
     }
 }
@@ -566,7 +571,8 @@ impl Shelf {
             | Done::Sound { .. }
             | Done::Saved(_)
             | Done::Kept(_)
-            | Done::Thumbed { .. } => None,
+            | Done::Thumbed { .. }
+            | Done::Transcribed { .. } => None,
         }
     }
 }
@@ -655,6 +661,10 @@ pub enum Task {
     /// Make the small picture of a sticker that was brought from the server, and keep it
     /// with its message.
     Thumb { account: AccountId, archive: Arc<Archive>, chat: Jid, id: MessageId, path: PathBuf },
+    /// Write down what is said in the sound at `path`, which was brought from the server,
+    /// with the first of `readers` that can, and keep the words with its message. It has a
+    /// thread of its own (see [`Worker`]).
+    Transcribe { key: MediaKey, archive: Arc<Archive>, readers: Vec<crate::scribe::Reader>, path: PathBuf },
 }
 
 /// What the worker found out about a file.
@@ -704,6 +714,11 @@ pub enum Done {
         account: AccountId,
         seq: Option<i64>,
     },
+    /// What is said in a sound was written down and kept with its message, or why it was not.
+    Transcribed {
+        key: MediaKey,
+        outcome: Result<(), crate::scribe::Trouble>,
+    },
 }
 
 /// Called from the worker's thread to hand a message to the window.
@@ -712,6 +727,10 @@ pub type Post = Arc<dyn Fn(Msg) + Send + Sync>;
 /// The thread that does the work, one task at a time.
 pub struct Worker {
     queue: Option<Sender<Task>>,
+    /// Sounds to write down wait in a line of their own, with a thread of its own: the
+    /// first of a language may wait minutes for the system to bring that language's model,
+    /// and a picture to open must not wait behind it.
+    sounds: Option<Sender<Task>>,
     post: Post,
 }
 
@@ -724,14 +743,35 @@ impl Worker {
                 run(task, &*runner);
             }
         });
-        Self { queue: started.is_ok().then_some(queue), post }
+        let (sounds, heard) = mpsc::channel::<Task>();
+        let runner = post.clone();
+        let listening = std::thread::Builder::new().name("zapspace-scribe".into()).spawn(move || {
+            for task in heard {
+                run(task, &*runner);
+            }
+        });
+        Self { queue: started.is_ok().then_some(queue), sounds: listening.is_ok().then_some(sounds), post }
     }
 
     pub fn submit(&self, tasks: Vec<Task>) {
         for task in tasks {
-            if !self.queue.as_ref().is_some_and(|queue| queue.send(task).is_ok()) {
+            let line = if matches!(task, Task::Transcribe { .. }) { &self.sounds } else { &self.queue };
+            if !line.as_ref().is_some_and(|queue| queue.send(task).is_ok()) {
                 (self.post)(Msg::Notice("Não foi possível preparar os arquivos em segundo plano.".to_owned()));
             }
+        }
+    }
+
+    /// Brings the model the recognizer reads (see [`crate::speech`]). On a thread of its
+    /// own: it is a long download, and neither the files nor the sounds wait for it.
+    pub fn bring_speech(&self, order: crate::speech::Order) {
+        let post = self.post.clone();
+        let started = std::thread::Builder::new().name("zapspace-speech".into()).spawn(move || {
+            let brought = catch_unwind(AssertUnwindSafe(|| crate::speech::bring(&order)));
+            post(Msg::Speech(brought.unwrap_or(Err(crate::speech::Trouble::Network.into()))));
+        });
+        if started.is_err() {
+            (self.post)(Msg::Speech(Err(crate::speech::Trouble::Disk.into())));
         }
     }
 
@@ -777,6 +817,9 @@ pub fn run(task: Task, post: &dyn Fn(Msg)) {
         Task::Save { .. } => Done::Saved(Err("erro interno".to_owned())),
         Task::KeepSticker { .. } => Done::Kept(Err("erro interno".to_owned())),
         Task::Thumb { account, .. } => Done::Thumbed { account: *account, seq: None },
+        Task::Transcribe { key, .. } => {
+            Done::Transcribed { key: key.clone(), outcome: Err(crate::scribe::Trouble::Failed) }
+        }
     };
     let done = catch_unwind(AssertUnwindSafe(|| perform(task))).unwrap_or_else(|_| {
         tracing::error!("a picture or a file made the media worker panic");
@@ -804,6 +847,10 @@ fn perform(task: Task) -> Done {
         Task::KeepSticker { workspace, path } => Done::Kept(keep_sticker(&workspace, &path)),
         Task::Thumb { account, archive, chat, id, path } => {
             Done::Thumbed { account, seq: sticker_thumb(&archive, &chat, &id, &path) }
+        }
+        Task::Transcribe { key, archive, readers, path } => {
+            let outcome = write_down(&archive, &key, &readers, &path);
+            Done::Transcribed { key, outcome }
         }
         Task::RemoveSticker { workspace, id } => {
             let removed =
@@ -836,8 +883,50 @@ fn open_for_viewer(path: &Path) -> Option<Arc<ColorImage>> {
     Some(Arc::new(ColorImage::from_rgba_unmultiplied(size, rgba.as_raw())))
 }
 
-/// The longest voice note rewrapped for playing: far more than WhatsApp lets one be.
-#[cfg(target_os = "macos")]
+/// Writes down what is said in the sound at `path`, the file of the message of `key`, and
+/// keeps the words with that message.
+fn write_down(
+    archive: &Archive,
+    key: &MediaKey,
+    readers: &[crate::scribe::Reader],
+    path: &Path,
+) -> Result<(), crate::scribe::Trouble> {
+    let heard = hear(readers, path)?;
+    // A message taken back while its sound was listened to keeps nothing, and that is as it should be.
+    archive.set_transcript(&key.chat, &key.id, &heard.language, &heard.text).map(drop).map_err(|error| {
+        tracing::warn!(%error, "what was said in a sound could not be kept");
+        crate::scribe::Trouble::Failed
+    })
+}
+
+/// What is said in the sound at `path`, as the first of `readers` that can do it here
+/// writes it down. One that says it cannot (a system without a recognizer of its own, a
+/// processor that does not run the other) leaves it to the next.
+fn hear(readers: &[crate::scribe::Reader], path: &Path) -> Result<zapspace_media::Transcript, crate::scribe::Trouble> {
+    use crate::scribe::{LANGUAGES, Trouble};
+    use zapspace_media::TranscribeError;
+
+    // A voice note travels as Opus in an Ogg file, which no recognizer reads as it is.
+    let sound = readable_sound(path).ok_or(Trouble::Failed)?;
+    let mut last = Trouble::Failed;
+    for reader in readers {
+        match zapspace_media::transcribe(&reader.helper, reader.model.as_deref(), &sound, &LANGUAGES, &Cancel::new()) {
+            Ok(Some(heard)) => return Ok(heard),
+            Ok(None) => return Err(Trouble::Silent),
+            Err(TranscribeError::NoRecognizer) => last = Trouble::NoRecognizer,
+            // The one that reads a model has none: it is the window's to bring.
+            Err(TranscribeError::NoModel) if reader.model.is_some() => return Err(Trouble::NeedsModel),
+            Err(TranscribeError::NoModel) => return Err(Trouble::NoModel),
+            Err(error) => {
+                tracing::warn!(%error, "a sound could not be written down");
+                return Err(Trouble::Failed);
+            }
+        }
+    }
+    Err(last)
+}
+
+/// The longest voice note decoded into a WAV: far more than WhatsApp lets one be.
 const PLAYABLE_LIMIT: u64 = 64 * 1024 * 1024;
 
 /// The file the player is given for the sound at `path`: off the Mac the file itself, since
@@ -854,7 +943,7 @@ fn playable_sound(path: &Path) -> Option<PathBuf> {
 /// system cannot turn is played as it is, from the beginning only.
 #[cfg(target_os = "macos")]
 fn playable_sound(path: &Path) -> Option<PathBuf> {
-    use std::io::{Read as _, Write as _};
+    use std::io::Read as _;
 
     let mut file = std::fs::File::open(path).ok()?;
     let mut start = [0u8; 4];
@@ -866,29 +955,44 @@ fn playable_sound(path: &Path) -> Option<PathBuf> {
     if ready.exists() {
         return Some(ready);
     }
+    if read && voice::is_ogg(&start) {
+        return voice_wav(path);
+    }
     // Written whole under another name first: a file half written is never played.
     let partial = path.with_extension("wav.part");
-    if !read || !voice::is_ogg(&start) {
-        let turned = std::process::Command::new("afconvert")
-            .args(["-f", "WAVE", "-d", "LEI16", "-c", "1"])
-            .arg(path)
-            .arg(&partial)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success());
-        if turned && std::fs::rename(&partial, &ready).is_ok() {
-            return Some(ready);
-        }
-        let _ = std::fs::remove_file(&partial);
-        return Some(path.to_owned());
+    let turned = std::process::Command::new("afconvert")
+        .args(["-f", "WAVE", "-d", "LEI16", "-c", "1"])
+        .arg(path)
+        .arg(&partial)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    if turned && std::fs::rename(&partial, &ready).is_ok() {
+        return Some(ready);
     }
-    if file.metadata().ok()?.len() > PLAYABLE_LIMIT {
+    let _ = std::fs::remove_file(&partial);
+    Some(path.to_owned())
+}
+
+/// The voice note at `path` (Opus in an Ogg file) as a WAV, written beside it in the
+/// account's private viewing folder, or the one written there before. `None` when it is
+/// not a voice note, or is one that cannot be decoded.
+fn voice_wav(path: &Path) -> Option<PathBuf> {
+    use std::io::Write as _;
+
+    let ready = path.with_extension("wav");
+    if ready.exists() {
+        return Some(ready);
+    }
+    if std::fs::metadata(path).ok()?.len() > PLAYABLE_LIMIT {
         return None;
     }
     let samples = zapspace_media::codec::decode(&std::fs::read(path).ok()?)?;
     let sound = voice::wav::write(zapspace_media::codec::RATE, &samples);
+    // Written whole under another name first: a file half written is never read.
+    let partial = path.with_extension("wav.part");
     let written = (|| {
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create(true).truncate(true);
@@ -906,6 +1010,30 @@ fn playable_sound(path: &Path) -> Option<PathBuf> {
         return None;
     }
     Some(ready)
+}
+
+/// The file a helper that writes sounds down is given for the sound at `path`. On the Mac,
+/// what the player is given: a WAV. Elsewhere a voice note, which travels as Opus in an
+/// Ogg file that the helper does not read, is decoded into a WAV as the player decodes it;
+/// anything else (an MP3, an `.m4a`, a WAV) the helper reads by itself.
+fn readable_sound(path: &Path) -> Option<PathBuf> {
+    if cfg!(target_os = "macos") {
+        return playable_sound(path);
+    }
+    decoded_voice(path)
+}
+
+/// The sound at `path` with a voice note made a WAV, and anything else as it is.
+fn decoded_voice(path: &Path) -> Option<PathBuf> {
+    use std::io::Read as _;
+
+    let mut start = [0u8; 4];
+    let read = std::fs::File::open(path).ok()?.read_exact(&mut start).is_ok();
+    if read && voice::is_ogg(&start) {
+        // An Ogg file that holds something else (Vorbis) is left to the helper.
+        return voice_wav(path).or_else(|| Some(path.to_owned()));
+    }
+    Some(path.to_owned())
 }
 
 fn save_to_downloads(from: &Path, name: &str) -> Result<String, String> {
@@ -1714,6 +1842,194 @@ mod tests {
             media_error_text(&MediaError::Unsupported("off the Mac this kind of audio can only go as a document")),
             format!("{HERE} este arquivo só pode ir como documento")
         );
+    }
+
+    /// A voice note in which the system's own voice says `words`, as one travels: Opus in an
+    /// Ogg file. `None` where the system has no such voice.
+    #[cfg(target_os = "macos")]
+    fn spoken_note(folder: &Path, name: &str, voice_name: &str, words: &str) -> Option<PathBuf> {
+        let wav = folder.join(format!("{name}.said.wav"));
+        let said = std::process::Command::new("say")
+            .args(["-v", voice_name, "--data-format=LEI16@16000", "-o"])
+            .arg(&wav)
+            .arg(words)
+            .status()
+            .is_ok_and(|status| status.success());
+        let (rate, samples) = voice::wav::samples(&std::fs::read(&wav).ok().filter(|_| said)?)?;
+        let outbox = tempfile::tempdir().ok()?;
+        let note = voice::prepare_recording(rate, &samples, outbox.path(), &Cancel::new()).ok()?;
+        let ogg = folder.join(format!("{name}.ogg"));
+        std::fs::copy(&note.path, &ogg).ok()?;
+        Some(ogg)
+    }
+
+    /// A voice note as one travels (Opus in an Ogg file), of a tone.
+    fn toned_note(folder: &Path) -> PathBuf {
+        let tone: Vec<i16> = (0..32_000).map(|i| ((f64::from(i) * 0.2).sin() * 6000.0) as i16).collect();
+        let outbox = tempfile::tempdir().unwrap();
+        let note = voice::prepare_recording(16_000, &tone, outbox.path(), &Cancel::new()).unwrap();
+        let ogg = folder.join("nota.ogg");
+        std::fs::copy(&note.path, &ogg).unwrap();
+        ogg
+    }
+
+    #[test]
+    fn off_the_mac_a_voice_note_is_made_a_wav_for_the_helper_and_the_rest_goes_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let note = toned_note(dir.path());
+        let given = decoded_voice(&note).unwrap();
+        assert_eq!(given, dir.path().join("nota.wav"));
+        let (rate, samples) = voice::wav::samples(&std::fs::read(&given).unwrap()).unwrap();
+        assert_eq!(rate, zapspace_media::codec::RATE);
+        assert!(samples.len() > 80_000, "two seconds of it, at the rate it is decoded at");
+        assert!(samples.iter().any(|sample| sample.abs() > 1000), "and it is heard");
+        // Asked again, it is the one written before.
+        assert_eq!(decoded_voice(&note).unwrap(), given);
+        assert!(!dir.path().join("nota.wav.part").exists());
+
+        // A WAV, an MP3: the helper reads them by itself.
+        let wav = dir.path().join("som.wav");
+        std::fs::write(&wav, voice::wav::write(16_000, &[0, 1, 2, 3])).unwrap();
+        assert_eq!(decoded_voice(&wav).unwrap(), wav);
+        let other = dir.path().join("musica.mp3");
+        std::fs::write(&other, b"ID3 and what follows").unwrap();
+        assert_eq!(decoded_voice(&other).unwrap(), other);
+        // An Ogg file that is not a voice note is left to the helper too.
+        let vorbis = dir.path().join("outro.ogg");
+        std::fs::write(&vorbis, b"OggS but nothing that decodes").unwrap();
+        assert_eq!(decoded_voice(&vorbis).unwrap(), vorbis);
+        assert_eq!(decoded_voice(&dir.path().join("gone.ogg")), None);
+    }
+
+    /// A stand-in for a helper: a script that answers as one would.
+    #[cfg(unix)]
+    fn stand_in(folder: &Path, name: &str, script: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = folder.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_helper_that_cannot_do_it_here_leaves_the_sound_to_the_next() {
+        use crate::scribe::{Reader, Trouble};
+
+        let dir = tempfile::tempdir().unwrap();
+        let wav = dir.path().join("som.wav");
+        std::fs::write(&wav, voice::wav::write(16_000, &[0; 1600])).unwrap();
+        let model = dir.path().join("modelo.bin");
+        let deaf = Reader { helper: stand_in(dir.path(), "system", "echo unsupported >&2; exit 3"), model: None };
+        let own = |script: &str| Reader { helper: stand_in(dir.path(), "own", script), model: Some(model.clone()) };
+
+        // The system has no recognizer: the one that comes with the program writes it down,
+        // told where its model is.
+        let heard = hear(&[deaf.clone(), own(r#"echo pt-BR; basename "$2""#)], &wav).unwrap();
+        assert_eq!((heard.language.as_str(), heard.text.as_str()), ("pt-BR", "modelo.bin"));
+        // Its model is not there: that is the window's to bring.
+        assert_eq!(hear(&[deaf.clone(), own("echo no-model >&2; exit 4")], &wav), Err(Trouble::NeedsModel));
+        assert_eq!(hear(&[own("echo no-model >&2; exit 4")], &wav), Err(Trouble::NeedsModel));
+        // The system's own has none for the languages: that is another matter.
+        let system = Reader { helper: stand_in(dir.path(), "modelless", "echo no-model >&2; exit 4"), model: None };
+        assert_eq!(hear(&[system, own("echo pt-BR; echo never")], &wav), Err(Trouble::NoModel));
+        // Neither can: there is no recognizer here.
+        assert_eq!(hear(&[deaf.clone(), own("echo unsupported >&2; exit 3")], &wav), Err(Trouble::NoRecognizer));
+        assert_eq!(hear(std::slice::from_ref(&deaf), &wav), Err(Trouble::NoRecognizer));
+        // Nobody speaks in it, or it goes wrong: the next is not asked.
+        assert_eq!(hear(&[own("exit 0"), deaf.clone()], &wav), Err(Trouble::Silent));
+        assert_eq!(hear(&[own("echo failed >&2; exit 1"), deaf], &wav), Err(Trouble::Failed));
+        assert_eq!(hear(&[], &wav), Err(Trouble::Failed));
+    }
+
+    /// With `zapspace-whisper` built and `ZAPSPACE_WHISPER_MODEL` naming its model, this
+    /// goes all the way with the recognizer of Windows and Linux: a voice note as it
+    /// arrives, decoded as it is off the Mac, and written down in the language it is spoken
+    /// in. The voices are the Mac's, so it is here that it is tried.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_recognizer_that_comes_with_the_program_writes_a_voice_note_down() {
+        use crate::scribe::{Reader, Trouble};
+
+        let beside = std::env::current_exe().unwrap();
+        let helper =
+            beside.ancestors().skip(1).take(5).map(|folder| folder.join("zapspace-whisper")).find(|at| at.is_file());
+        let model = std::env::var_os("ZAPSPACE_WHISPER_MODEL").map(PathBuf::from).filter(|model| model.is_file());
+        let (Some(helper), Some(model)) = (helper, model) else {
+            eprintln!("zapspace-whisper or its model is not here (ZAPSPACE_WHISPER_MODEL): nothing was written down");
+            return;
+        };
+        let reader = Reader { helper, model: Some(model) };
+        let dir = tempfile::tempdir().unwrap();
+        let spoken = [
+            ("pt", "Luciana", "pt-BR", "Oi, tudo bem? Preciso confirmar a reunião de amanhã às dez e meia.", "reunião"),
+            ("en", "Samantha", "en-US", "Hi, the build passed this morning. Can you review the migration?", "build"),
+        ];
+        for (name, voice_name, language, words, expected) in spoken {
+            let Some(note) = spoken_note(dir.path(), name, voice_name, words) else {
+                eprintln!("the system has no voice {voice_name}: {language} was not tried");
+                continue;
+            };
+            // As it is done off the Mac: the voice note decoded here, and handed over.
+            let sound = decoded_voice(&note).unwrap();
+            assert_eq!(sound.extension().and_then(|extension| extension.to_str()), Some("wav"));
+            let heard = hear(std::slice::from_ref(&reader), &sound).unwrap();
+            assert_eq!(heard.language, language);
+            assert!(heard.text.to_lowercase().contains(expected), "{} letters heard", heard.text.len());
+        }
+        let tone = toned_note(dir.path());
+        assert_eq!(hear(std::slice::from_ref(&reader), &decoded_voice(&tone).unwrap()), Err(Trouble::Silent));
+        // Without its model it says so.
+        let lost = Reader { model: Some(dir.path().join("nowhere.bin")), ..reader };
+        assert_eq!(hear(&[lost], &decoded_voice(&tone).unwrap()), Err(Trouble::NeedsModel));
+    }
+
+    /// With the helper built (`scripts/build-film-helper.sh`) on a system that has the
+    /// recognizer and the voices, this goes all the way: a voice note as it arrives, made a
+    /// sound the system reads, and written down in the language it is spoken in.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_voice_note_is_written_down_in_the_language_it_is_spoken_in() {
+        use crate::scribe::Trouble;
+
+        // The helper is built beside the window's binary; a test's own is a few folders further in.
+        let beside = std::env::current_exe().unwrap();
+        let helper =
+            beside.ancestors().skip(1).take(5).map(|folder| folder.join("zapspace-transcribe")).find(|at| at.is_file());
+        let Some(helper) = helper else {
+            eprintln!("zapspace-transcribe was not built (scripts/build-film-helper.sh): nothing was written down");
+            return;
+        };
+        let helper = crate::scribe::Reader { helper, model: None };
+        let dir = tempfile::tempdir().unwrap();
+        let spoken = [
+            ("pt", "Luciana", "pt-BR", "Oi, tudo bem? Preciso confirmar a reunião de amanhã às dez e meia.", "reunião"),
+            ("en", "Samantha", "en-US", "Hi, the build passed this morning. Can you review the migration?", "build"),
+        ];
+        for (name, voice_name, language, words, expected) in spoken {
+            let Some(note) = spoken_note(dir.path(), name, voice_name, words) else {
+                eprintln!("the system has no voice {voice_name}: {language} was not tried");
+                continue;
+            };
+            match hear(std::slice::from_ref(&helper), &note) {
+                Ok(heard) => {
+                    assert_eq!(heard.language, language);
+                    assert!(heard.text.to_lowercase().contains(expected), "{} letters heard", heard.text.len());
+                }
+                Err(Trouble::NoRecognizer | Trouble::NoModel) => {
+                    eprintln!("this system cannot write {language} down: only the way there was tried");
+                    return;
+                }
+                Err(trouble) => panic!("{language} was not written down: {trouble:?}"),
+            }
+        }
+
+        // Nobody speaks in a tone: there is nothing to write down, and that is said.
+        let tone: Vec<i16> = (0..48_000).map(|i| ((f64::from(i) * 0.2).sin() * 6000.0) as i16).collect();
+        let wav = dir.path().join("tone.wav");
+        std::fs::write(&wav, voice::wav::write(16_000, &tone)).unwrap();
+        assert_eq!(hear(std::slice::from_ref(&helper), &wav), Err(Trouble::Silent));
+        assert_eq!(hear(std::slice::from_ref(&helper), &dir.path().join("gone.ogg")), Err(Trouble::Failed));
     }
 
     #[cfg(target_os = "macos")]

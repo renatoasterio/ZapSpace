@@ -56,6 +56,9 @@ pub struct AccountProfile {
     /// The sound a message to this number makes, by the word the window knows it by;
     /// `None` for the window's usual one.
     pub sound: Option<String>,
+    /// Whether what is said in the voice notes and audios that arrive is written down
+    /// by itself, where the window can do it.
+    pub transcribe: bool,
     /// The address the account writes under, once the service told it. `None` on a
     /// service where it is the phone number's.
     pub address: Option<crate::Jid>,

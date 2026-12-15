@@ -285,6 +285,19 @@ impl Plan<'_> {
         );
     }
 
+    /// Where the button that has a sound written down is on its card in `rect`: on the line
+    /// under its bars, after the room of the button of the speed.
+    pub fn scribe_button(&self, rect: Rect) -> Option<Rect> {
+        (self.is_sound() && self.phase == Phase::Done)
+            .then(|| Rect::from_min_size(pos2(rect.left() + 54.0 + 86.0, rect.bottom() - 16.0), vec2(28.0, 17.0)))
+    }
+
+    /// Paints the button that has a sound written down, at `button` (see [`Plan::scribe_button`]).
+    pub fn paint_scribe(&self, painter: &Painter, palette: &Palette, button: Rect, hovered: bool) {
+        painter.rect_filled(button, 8.5, palette.text.gamma_multiply(if hovered { 0.22 } else { 0.12 }));
+        icons::draw(painter, button.center(), 11.0, Icon::Transcript, palette.text);
+    }
+
     /// Paints the card of a sound or of a file into `rect`. `accent` is the colour of the account, and
     /// `reserve` the room to leave free at the right end of the card's last line (the time goes there).
     pub fn paint_card(
@@ -742,6 +755,11 @@ mod tests {
         let middle = card.sound_place(rect, pos2(154.0 + width / 2.0, 60.0)).unwrap();
         assert!((middle - 0.5).abs() < 0.01, "{middle}");
         assert_eq!(card.sound_place(rect, pos2(160.0, 92.0)), None, "the line under the bars");
+        // The button that has it written down is on that line too, after the one of the speed.
+        let scribe = card.scribe_button(rect).unwrap();
+        assert!(scribe.left() > card.speed_button(rect).unwrap().right());
+        assert!(scribe.right() < rect.right() - 60.0, "the time has its room at the end of the line");
+        assert_eq!(card.sound_place(rect, scribe.center()), None);
         // The button of the speed is on that line, clear of the bars and of the disc.
         let button = card.speed_button(rect).unwrap();
         assert!(rect.contains_rect(button.shrink(1.0)) && button.left() > 154.0 + 30.0);

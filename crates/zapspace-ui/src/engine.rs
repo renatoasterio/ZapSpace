@@ -187,27 +187,40 @@ impl Control {
         });
     }
 
-    /// Adds an account and starts connecting it; its QR code arrives as events.
-    pub fn add_account(&self, label: String, color: Rgb, phone: Option<String>) {
+    /// Adds an account and starts connecting it; its QR code arrives as events. With
+    /// `transcribe` the sounds that arrive for it are written down by themselves.
+    pub fn add_account(&self, label: String, color: Rgb, phone: Option<String>, transcribe: bool) {
         let workspace = self.workspace.clone();
         let notices = self.notices.clone();
         let wake = self.wake.clone();
         self.handle.spawn(async move {
-            if let Err(error) = workspace.add_account(&label, color, phone).await {
-                let _ = notices.send(Msg::Notice(format!("Não foi possível adicionar a conta: {error}")));
-                wake();
+            match workspace.add_account(&label, color, phone).await {
+                // Not worth a word if it fails: the account is there, and the choice is one
+                // click away in its window.
+                Ok(account) if transcribe => drop(workspace.set_transcribe(account.id(), true)),
+                Ok(_) => {}
+                Err(error) => {
+                    let _ = notices.send(Msg::Notice(format!("Não foi possível adicionar a conta: {error}")));
+                    wake();
+                }
             }
         });
     }
 
     /// Adds a Telegram account and starts entering it: what to type next, or the code to scan,
     /// arrives as events. `credential` is `id:hash`, or `None` to use what another Telegram
-    /// account of this run was given.
-    pub fn add_telegram_account(&self, label: String, color: Rgb, credential: Option<Secret>) {
+    /// account of this run was given. With `transcribe` the sounds that arrive for it are
+    /// written down by themselves.
+    pub fn add_telegram_account(&self, label: String, color: Rgb, credential: Option<Secret>, transcribe: bool) {
         let (workspace, notices, wake) = (self.workspace.clone(), self.notices.clone(), self.wake.clone());
         self.handle.spawn(async move {
             let said = match workspace.add_telegram_account(&label, color, credential).await {
-                Ok(_) => return,
+                Ok(account) => {
+                    if transcribe {
+                        let _ = workspace.set_transcribe(account.id(), true);
+                    }
+                    return;
+                }
                 Err(zapspace_core::CoreError::NoSuchChannel) => NO_TELEGRAM.to_owned(),
                 Err(error) => format!("Não foi possível adicionar a conta: {error}"),
             };

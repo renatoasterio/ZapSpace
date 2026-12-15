@@ -43,6 +43,15 @@ pub enum Event {
         chat: Jid,
         message: MessageId,
     },
+    /// A voice note or an audio from someone else arrived, with no words of its own, on an
+    /// account set to have them written down ([`crate::Workspace::set_transcribe`]). It is
+    /// told of whatever the chat is: muted, archived or on screen. What the phone handed
+    /// over as history is not.
+    SoundArrived {
+        account: AccountId,
+        chat: Jid,
+        message: MessageId,
+    },
     /// How far the first history sync is, 0 to 100.
     HistoryProgress {
         account: AccountId,

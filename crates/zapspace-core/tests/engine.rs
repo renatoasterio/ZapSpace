@@ -2590,3 +2590,47 @@ async fn a_build_without_telegram_refuses_its_accounts_and_whatsapp_has_none_of_
     .await;
     assert_eq!(found, Ok(Some(Jid::new("5511955556666@s.whatsapp.net"))));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sound_that_arrives_is_told_of_on_an_account_set_to_write_them_down() {
+    let mut h = harness().await;
+    let (account, server) = add_online(&mut h, "Empresa").await;
+    let voice = |from_me: bool, words: Option<&str>| {
+        let mut message = incoming(ALICE, "Alice");
+        message.kind = MessageKind::Voice;
+        message.text = words.map(str::to_owned);
+        message.from_me = from_me;
+        message
+    };
+
+    // An account starts without it: the voice note is a message as any other.
+    assert!(!account.profile().transcribe);
+    server.deliver(vec![voice(false, None)]);
+    wait_for(&mut h.events, |e| matches!(e, Event::Notify { .. }).then_some(())).await;
+
+    h.workspace.set_transcribe(account.id(), true).unwrap();
+    let told = wait_for(&mut h.events, |e| match e {
+        Event::ProfileChanged(profile) => Some(profile.transcribe),
+        _ => None,
+    })
+    .await;
+    assert!(told && account.profile().transcribe);
+
+    // Words, a sound that came with words of its own and a sound sent from the phone are
+    // not to be written down. The one before the choice was made is not told of either:
+    // the first sound told of is the last of these.
+    let wanted = voice(false, None);
+    let id = wanted.id.clone();
+    server.deliver(vec![incoming(ALICE, "Alice"), voice(false, Some("ouça")), voice(true, None), wanted]);
+    let (chat, message) = wait_for(&mut h.events, |e| match e {
+        Event::SoundArrived { chat, message, .. } => Some((chat.clone(), message.clone())),
+        _ => None,
+    })
+    .await;
+    assert_eq!((chat, message), (Jid::new(ALICE), id));
+
+    // The choice is kept with the account.
+    h.workspace.set_transcribe(account.id(), false).unwrap();
+    assert!(!account.profile().transcribe);
+    assert!(matches!(h.workspace.set_transcribe(AccountId::new(), true), Err(CoreError::NoSuchAccount)));
+}

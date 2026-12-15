@@ -2683,6 +2683,9 @@ impl Actor {
         let mut seen: HashSet<&Jid> = HashSet::new();
         let mut viewing: Vec<(Jid, Vec<ReadTarget>)> = Vec::new();
         let mut alerts: Vec<(Jid, MessageId)> = Vec::new();
+        // The sounds to write down, where the user asked for that of this account.
+        let listens = self.shared.profile().transcribe;
+        let mut sounds: Vec<(Jid, MessageId)> = Vec::new();
         for &index in &outcome.new_indices {
             let message = &messages[index];
             if seen.insert(&message.chat) {
@@ -2691,6 +2694,13 @@ impl Actor {
             // What people post for a day rings no bell and is not read by being on screen.
             if message.from_me || origin == Origin::History || message.chat.is_status() {
                 continue;
+            }
+            // Written down even when it rings no bell: it is read later all the same.
+            if listens
+                && matches!(message.kind, MessageKind::Voice | MessageKind::Audio)
+                && message.text.as_deref().is_none_or(str::is_empty)
+            {
+                sounds.push((message.chat.clone(), message.id.clone()));
             }
             // Read on the phone before it got here: nothing to read again or to ring for.
             if outcome.read_elsewhere.contains(&index) {
@@ -2732,6 +2742,9 @@ impl Actor {
         }
         for (chat, message) in alerts {
             self.shared.emit(Event::Notify { account, chat, message });
+        }
+        for (chat, message) in sounds {
+            self.shared.emit(Event::SoundArrived { account, chat, message });
         }
         self.refresh_unread().await;
     }
