@@ -107,6 +107,18 @@ pub enum Icon {
     Transcript,
     /// Two links of a chain: a web address.
     Link,
+    /// A heavy letter B: bold words.
+    Bold,
+    /// A leaning letter I: italic words.
+    Italic,
+    /// A letter S with a line through it: struck words.
+    Strike,
+    /// Two angle brackets: a piece of code.
+    Code,
+    /// Three dots, each with its line: a list.
+    List,
+    /// A 1 and a 2, each with its line: a numbered list.
+    Numbered,
 }
 
 /// Draws `icon` as a thing of its own in a layout, `size` points tall.
@@ -280,6 +292,46 @@ pub fn draw(painter: &Painter, center: Pos2, size: f32, icon: Icon, color: Color
                 link.push(link[0]);
                 line(&link);
             }
+        }
+        Icon::Bold => {
+            // The stem twice, side by side, and the two bowls: a letter that weighs.
+            let mut letter = vec![(-0.20, -0.34), (0.04, -0.34)];
+            letter.extend(arc((0.04, -0.17), 0.17, -PI / 2.0, PI / 2.0));
+            letter.push((-0.20, 0.0));
+            line(&letter);
+            let mut lower = vec![(-0.20, 0.0), (0.09, 0.0)];
+            lower.extend(arc((0.09, 0.17), 0.17, -PI / 2.0, PI / 2.0));
+            lower.push((-0.20, 0.34));
+            line(&lower);
+            line(&[(-0.20, -0.34), (-0.20, 0.34)]);
+            line(&[(-0.12, -0.34), (-0.12, 0.34)]);
+        }
+        Icon::Italic => {
+            line(&[(0.10, -0.34), (-0.10, 0.34)]);
+            line(&[(-0.04, -0.34), (0.26, -0.34)]);
+            line(&[(-0.26, 0.34), (0.04, 0.34)]);
+        }
+        Icon::Strike => {
+            let mut letter = arc((0.0, -0.17), 0.17, -PI / 6.0, -PI * 1.5);
+            letter.extend(arc((0.0, 0.17), 0.17, -PI / 2.0, PI * 5.0 / 6.0));
+            line(&letter);
+            line(&[(-0.38, 0.0), (0.38, 0.0)]);
+        }
+        Icon::Code => {
+            line(&[(-0.14, -0.24), (-0.38, 0.0), (-0.14, 0.24)]);
+            line(&[(0.14, -0.24), (0.38, 0.0), (0.14, 0.24)]);
+        }
+        Icon::List => {
+            for y in [-0.26, 0.0, 0.26] {
+                painter.circle_filled(at(-0.32, y), size * 0.055, color);
+                line(&[(-0.12, y), (0.38, y)]);
+            }
+        }
+        Icon::Numbered => {
+            line(&[(-0.40, -0.27), (-0.31, -0.36), (-0.31, -0.06)]);
+            line(&[(-0.42, 0.12), (-0.36, 0.06), (-0.28, 0.06), (-0.23, 0.13), (-0.42, 0.35), (-0.21, 0.35)]);
+            line(&[(-0.04, -0.21), (0.38, -0.21)]);
+            line(&[(-0.04, 0.21), (0.38, 0.21)]);
         }
         Icon::Download => {
             line(&[(0.0, -0.36), (0.0, 0.12)]);

@@ -317,6 +317,12 @@ impl AccountTab {
                 }) {
                     chat.last_text = Some(named);
                 }
+                // And leaves out the signs that dress the words, where they travel in them.
+                if !chat.jid.is_telegram()
+                    && let Some(plain) = chat.last_text.as_deref().and_then(format::without_signs)
+                {
+                    chat.last_text = Some(plain);
+                }
                 ChatRow::new(chat, clock, now)
             })
             .collect();
@@ -585,6 +591,21 @@ pub struct Replying {
     pub quote: Quote,
     /// Who wrote it, as the view names them.
     pub who: String,
+    /// The group the message is in, by its name, when the answer goes to the chat with
+    /// whoever wrote it and not to the group.
+    pub place: Option<String>,
+    /// Its words as the line over the text box shows them: without the signs typed to
+    /// dress them. `None` when they are shown as they are.
+    pub plain: Option<String>,
+}
+
+impl Replying {
+    /// An answer to `message`, of the chat it goes to or of the group named by `place`.
+    fn to(message: &Message, quote: Quote, who: String, place: Option<String>) -> Self {
+        // Only where the signs travel in the words are there any to leave out.
+        let plain = (!message.chat.is_telegram()).then(|| format::without_signs(&quote.text)).flatten();
+        Self { quote, who, place, plain }
+    }
 }
 
 /// A sent message whose words are in the box, being rewritten.
@@ -2099,10 +2120,16 @@ impl Model {
         let Some((index, jid)) = self.current_chat().map(|(index, jid)| (index, jid.clone())) else {
             return;
         };
+        // Words the service dressed in its own way come to the box with the signs that
+        // say the same, so that rewriting them does not undress them.
+        let spans = self.thread.as_ref().and_then(|thread| {
+            let message = thread.rows().iter().map(|row| &row.message).find(|message| message.id == *id)?;
+            Some(message.extra.as_ref()?.spans.clone()).filter(|spans| !spans.is_empty())
+        });
+        let text = spans.map_or_else(|| text.to_owned(), |spans| zapspace_model::markup::write(text, &spans));
         let tab = &mut self.tabs[index];
-        let kept = tab.drafts.insert(jid.clone(), text.to_owned()).unwrap_or_default();
-        self.editing =
-            Some(Editing { account: tab.handle.id(), chat: jid, id: id.clone(), was: text.to_owned(), kept });
+        let kept = tab.drafts.insert(jid.clone(), text.clone()).unwrap_or_default();
+        self.editing = Some(Editing { account: tab.handle.id(), chat: jid, id: id.clone(), was: text, kept });
     }
 
     /// Leaves the message as it is and gives the box back what was being typed.
@@ -2197,12 +2224,73 @@ impl Model {
             let named = message.sender_name.clone().filter(|name| !name.trim().is_empty());
             named.or_else(|| format::phone_text(&message.sender)).unwrap_or_else(|| message.sender.user().to_owned())
         };
-        self.replying = Some(Replying { quote: Quote::of(message), who });
+        self.replying = Some(Replying::to(message, Quote::of(message), who, None));
+    }
+
+    /// Answers a message somebody wrote in the group on screen in the chat with that
+    /// person alone: the chat opens (it is made, when there was none) with the message
+    /// quoted over the text box, and what is sent from there says which group it is of.
+    /// Giving up the answer leaves the chat open. Returns whether the chat opened.
+    pub fn reply_privately(&mut self, id: &MessageId) -> bool {
+        self.cancel_edit();
+        let Some(thread) = self.thread.as_ref() else {
+            return false;
+        };
+        let Some(message) = thread.rows().iter().map(|row| &row.message).find(|message| message.id == *id) else {
+            return false;
+        };
+        if !Quote::can_go_private(message) {
+            return false;
+        }
+        let Some(index) = self.tabs.iter().position(|tab| tab.handle.id() == thread.account) else {
+            return false;
+        };
+        let tab = &self.tabs[index];
+        let (account, archive) = (tab.handle.id(), tab.handle.archive().clone());
+        let named = message.sender_name.clone().filter(|name| !name.trim().is_empty());
+        let who = named
+            .or_else(|| mentioned(&archive, tab.profile.phone.as_deref(), message.sender.user()))
+            .or_else(|| format::phone_text(&message.sender))
+            .unwrap_or_else(|| message.sender.user().to_owned());
+        let place = place_name(tab, &message.chat);
+        let replying = Replying::to(message, Quote::from_elsewhere(message), who.clone(), place);
+        let chat = chat_with(&archive, &message.sender);
+        if let Err(error) = archive.ensure_chat(&chat, Timestamp::now()) {
+            self.notice = Some(format!("Não foi possível abrir a conversa com {who}: {error}"));
+            return false;
+        }
+        // The list is read again first: the chat may have just been made.
+        self.tabs[index].chats_stale = true;
+        self.tabs[index].loaded_at = None;
+        self.refresh();
+        self.show_chat(account, &chat);
+        if !self.is_open(index, &chat) {
+            return false;
+        }
+        self.replying = Some(replying);
+        true
     }
 
     /// Brings into sight the message of the chat on screen that an answer was given to,
     /// reading the history back to it if need be.
     pub fn show_message(&mut self, id: &MessageId) {
+        // One answered from another chat (a message of a group, answered in private) is
+        // shown where it is: that chat opens.
+        let quote = self.thread.as_ref().and_then(|thread| {
+            let answers = thread.rows().iter().filter_map(|row| row.message.quote.as_ref());
+            Some((thread.account, answers.filter(|quote| quote.id == *id).find_map(|quote| quote.origin.clone())?))
+        });
+        if let Some((account, origin)) = quote {
+            let known = self.tabs.iter().find(|tab| tab.handle.id() == account).is_some_and(|tab| {
+                matches!(tab.handle.archive().message(&origin, id), Ok(Some(_)))
+                    && tab.chats.iter().any(|row| row.chat.jid == origin)
+            });
+            if !known {
+                self.notice = Some("A mensagem respondida não está guardada neste Mac.".to_owned());
+                return;
+            }
+            self.show_chat(account, &origin);
+        }
         let Some((tab, chat)) = self.current_chat() else {
             return;
         };
@@ -3065,15 +3153,7 @@ impl Model {
         if text.is_empty() || post.from_me {
             return false;
         }
-        // The chat with the person: the one there already is, under either of their addresses.
-        let archive = tab.handle.archive();
-        let known = |jid: &Jid| matches!(archive.chat(jid), Ok(Some(_)));
-        let by_phone = || {
-            let phone = archive.contact(&post.sender).ok().flatten()?.phone?;
-            Some(Jid::new(format!("{phone}@s.whatsapp.net")))
-        };
-        let chat =
-            if known(&post.sender) { post.sender.clone() } else { by_phone().unwrap_or_else(|| post.sender.clone()) };
+        let chat = chat_with(tab.handle.archive(), &post.sender);
         tab.handle.send_reply(&chat, text, Quote::of(post));
         true
     }
@@ -3974,6 +4054,24 @@ fn mentioned(archive: &zapspace_store::Archive, own_phone: Option<&str>, digits:
 /// Who wrote the messages that messages of a page answer, by the answer's place in the
 /// archive: as the answered message itself says when it is kept here, and by the
 /// address the answer names otherwise.
+/// What the chat at `jid` is called in the list of its account: the name of a group, for
+/// a quote that says where the message it shows is. A topic is called by its group.
+fn place_name(tab: &AccountTab, jid: &Jid) -> Option<String> {
+    let group = jid.forum().unwrap_or_else(|| jid.clone());
+    let title = tab.chats.iter().find(|row| row.chat.jid == group).map(|row| row.title.trim().to_owned());
+    title.filter(|title| !title.is_empty())
+}
+
+/// The chat with one person, for something that goes to them alone: the one there
+/// already is, under either of their addresses, and otherwise the address they wrote from.
+fn chat_with(archive: &zapspace_store::Archive, person: &Jid) -> Jid {
+    if matches!(archive.chat(person), Ok(Some(_))) || person.is_telegram() {
+        return person.clone();
+    }
+    let by_phone = archive.contact(person).ok().flatten().and_then(|contact| contact.phone);
+    by_phone.map_or_else(|| person.clone(), |phone| Jid::new(format!("{phone}@s.whatsapp.net")))
+}
+
 fn name_quotes(page: &zapspace_model::MessagePage, tab: &AccountTab, chat: &Jid) -> Vec<(i64, String)> {
     let (archive, own) = (tab.handle.archive(), tab.profile.phone.as_deref());
     let mut names = Vec::new();
@@ -3981,7 +4079,8 @@ fn name_quotes(page: &zapspace_model::MessagePage, tab: &AccountTab, chat: &Jid)
         let Some(quote) = &stored.message.quote else {
             continue;
         };
-        let who = match archive.message(chat, &quote.id) {
+        // One of another chat (a message of a group answered in private) is looked for there.
+        let who = match archive.message(quote.origin.as_ref().unwrap_or(chat), &quote.id) {
             Ok(Some(answered)) if answered.message.from_me => Some("Você".to_owned()),
             Ok(Some(answered)) => answered.message.sender_name.filter(|name| !name.trim().is_empty()),
             _ => None,
@@ -3990,6 +4089,11 @@ fn name_quotes(page: &zapspace_model::MessagePage, tab: &AccountTab, chat: &Jid)
             .or_else(|| mentioned(archive, own, quote.sender.user()))
             .or_else(|| format::phone_text(&quote.sender))
             .unwrap_or_else(|| quote.sender.user().to_owned());
+        // And it is named with the group it is in.
+        let who = match quote.origin.as_ref().and_then(|origin| place_name(tab, origin)) {
+            Some(place) => format!("{who} · {place}"),
+            None => who,
+        };
         names.push((stored.seq, who));
     }
     names
@@ -5899,6 +6003,70 @@ mod tests {
         fixture.model.toggle_pick(&answer);
         fixture.model.toggle_pick(&asked);
         assert!(fixture.model.picked.is_none(), "letting go of the last one ends the picking");
+    }
+
+    #[test]
+    fn a_message_of_a_group_is_answered_in_the_chat_with_whoever_wrote_it() {
+        let mut fixture = Fixture::new();
+        fixture.settle();
+        let group = jid("120363111111111111@g.us");
+        let carla = jid("5511933330001@s.whatsapp.net");
+        let mut asked = zapspace_wa::mock::fake_incoming(&group, "Carla Obras", Duration::from_secs(60));
+        asked.sender = carla.clone();
+        asked.text = Some("quem leva o bolo?".to_owned());
+        let mut mine = zapspace_wa::mock::fake_incoming(&group, "Eu", Duration::from_secs(30));
+        mine.from_me = true;
+        let (asked_id, mine_id) = (asked.id.clone(), mine.id.clone());
+        fixture.servers[EMPRESA].deliver(vec![asked, mine]);
+        fixture.settle();
+        fixture.model.open_chat(EMPRESA, &group);
+        fixture.model.refresh();
+        let place = fixture.model.tabs[EMPRESA].chats.iter().find(|row| row.chat.jid == group).unwrap().title.clone();
+        assert!(fixture.model.tabs[EMPRESA].chats.iter().all(|row| row.chat.jid != carla), "no chat with her yet");
+
+        // Not what this account wrote, and not a message that is not there.
+        assert!(!fixture.model.reply_privately(&mine_id));
+        assert!(!fixture.model.reply_privately(&MessageId::new("NOPE")));
+        assert!(fixture.model.is_open(EMPRESA, &group) && fixture.model.replying.is_none());
+
+        // The chat with her is made and opens, with the message of the group quoted.
+        assert!(fixture.model.reply_privately(&asked_id));
+        assert!(fixture.model.is_open(EMPRESA, &carla));
+        assert!(fixture.model.tabs[EMPRESA].chats.iter().any(|row| row.chat.jid == carla));
+        let replying = fixture.model.replying.clone().unwrap();
+        assert_eq!((replying.quote.id.clone(), replying.quote.origin.clone()), (asked_id.clone(), Some(group.clone())));
+        assert_eq!((replying.who.as_str(), replying.place.as_deref()), ("Carla Obras", Some(place.as_str())));
+        assert_eq!(replying.quote.text, "quem leva o bolo?");
+
+        // What is sent goes to her alone and says which group the message is of.
+        *fixture.model.draft_mut().unwrap() = "eu levo".into();
+        assert!(fixture.model.send_draft());
+        assert!(fixture.model.replying.is_none());
+        fixture.settle();
+        let sent = fixture.servers[EMPRESA].sent();
+        let last = sent.last().unwrap();
+        assert_eq!((last.chat.clone(), last.text.as_str()), (carla.clone(), "eu levo"));
+        assert_eq!((last.answers.clone(), last.answers_in.clone()), (Some(asked_id.clone()), Some(group.clone())));
+        // The bubble shows the quote though the message is not in this chat, with the group named.
+        fixture.model.refresh();
+        let row = fixture.model.thread.as_ref().unwrap().rows().last().unwrap().clone();
+        assert_eq!(row.message.quote.as_ref().and_then(|quote| quote.origin.clone()), Some(group.clone()));
+        assert_eq!(row.message.quote.as_ref().map(|quote| quote.text.as_str()), Some("quem leva o bolo?"));
+        assert_eq!(row.quote_who, Some(format!("Carla Obras · {place}")));
+        // A click on the quote goes to the message, where it is.
+        fixture.model.show_message(&asked_id);
+        assert!(fixture.model.is_open(EMPRESA, &group));
+        assert!(fixture.model.find_goal.is_some());
+
+        // Giving the answer up leaves the chat with her open, with nothing quoted.
+        assert!(fixture.model.reply_privately(&asked_id));
+        fixture.model.replying = None;
+        assert!(fixture.model.is_open(EMPRESA, &carla));
+        *fixture.model.draft_mut().unwrap() = "até lá".into();
+        assert!(fixture.model.send_draft());
+        fixture.settle();
+        let sent = fixture.servers[EMPRESA].sent();
+        assert_eq!((sent.last().unwrap().answers.clone(), sent.last().unwrap().answers_in.clone()), (None, None));
     }
 
     #[test]

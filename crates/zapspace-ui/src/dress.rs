@@ -21,6 +21,8 @@ pub struct Look {
     pub spoiler: bool,
     /// Words of somebody else, set apart.
     pub quote: bool,
+    /// Somebody of the chat, pointed at by name.
+    pub pointed: bool,
     /// What a click on it does.
     pub tap: Option<Tap>,
 }
@@ -64,7 +66,14 @@ pub struct Piece {
 /// The text cut where any span starts or ends, in order and with nothing left out. A span
 /// that does not fit the text (past its end, or cutting a letter in two) is pulled back to
 /// where it fits; spans may overlap, and each piece takes all that cover it.
+#[cfg(test)]
 pub fn pieces(text: &str, spans: &[Span]) -> Vec<Piece> {
+    pieces_pointing(text, spans, &[])
+}
+
+/// The same, with the stretches (in bytes) where the text points at somebody of the chat:
+/// they are cut apart and marked like the spans.
+pub fn pieces_pointing(text: &str, spans: &[Span], pointed: &[Range<usize>]) -> Vec<Piece> {
     if text.is_empty() {
         return Vec::new();
     }
@@ -75,12 +84,17 @@ pub fn pieces(text: &str, spans: &[Span]) -> Vec<Piece> {
         }
         at
     };
-    let stretches: Vec<(Range<usize>, &SpanStyle)> = spans
+    let people = pointed.iter().map(|span| {
+        let start = fit(span.start as u64);
+        (start..fit(span.end as u64).max(start), None)
+    });
+    let stretches: Vec<(Range<usize>, Option<&SpanStyle>)> = spans
         .iter()
         .map(|span| {
             let start = fit(u64::from(span.start));
-            (start..fit(u64::from(span.start) + u64::from(span.len)).max(start), &span.style)
+            (start..fit(u64::from(span.start) + u64::from(span.len)).max(start), Some(&span.style))
         })
+        .chain(people)
         .filter(|(stretch, _)| !stretch.is_empty())
         .collect();
     let mut cuts: Vec<usize> = stretches.iter().flat_map(|(stretch, _)| [stretch.start, stretch.end]).collect();
@@ -96,7 +110,10 @@ pub fn pieces(text: &str, spans: &[Span]) -> Vec<Piece> {
         let mut look = Look::default();
         for (stretch, style) in &stretches {
             if stretch.start <= bytes.start && bytes.end <= stretch.end {
-                wear(&mut look, style, &text[stretch.clone()]);
+                match style {
+                    Some(style) => wear(&mut look, style, &text[stretch.clone()]),
+                    None => look.pointed = true,
+                }
             }
         }
         let count = words.chars().count();
@@ -229,6 +246,19 @@ mod tests {
 
     fn cut<'t>(text: &'t str, pieces: &[Piece]) -> Vec<&'t str> {
         pieces.iter().map(|piece| &text[piece.bytes.clone()]).collect()
+    }
+
+    #[test]
+    fn somebody_pointed_at_is_a_piece_of_its_own_with_what_else_dresses_it() {
+        let text = "fale com @Ana Souza hoje";
+        let pointed = std::iter::once(9..19).collect::<Vec<_>>();
+        let found = pieces_pointing(text, &[span(0, 19, SpanStyle::Bold)], &pointed);
+        assert_eq!(cut(text, &found), ["fale com ", "@Ana Souza", " hoje"]);
+        assert!(found[0].look.bold && !found[0].look.pointed);
+        assert!(found[1].look.bold && found[1].look.pointed && found[1].look.tap.is_none());
+        assert_eq!(found[2].look, Look::default());
+        // With nobody pointed at it is the same as the plain cut.
+        assert_eq!(pieces_pointing(text, &[], &[]), pieces(text, &[]));
     }
 
     #[test]

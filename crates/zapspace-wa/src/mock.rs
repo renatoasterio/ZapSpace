@@ -94,6 +94,8 @@ pub struct SentText {
     pub answers: Option<MessageId>,
     /// What it answers is a status.
     pub answers_status: bool,
+    /// The chat the message it answers is in, when it is not the one it went to.
+    pub answers_in: Option<Jid>,
     /// The page of its address that went with it.
     pub link: Option<LinkPreview>,
     /// It was to go without the page of its address.
@@ -1369,6 +1371,7 @@ async fn on_command(
                 let mut inner = server.lock();
                 inner.send_order.push(id.clone());
                 let answers_status = reply.as_ref().is_some_and(|reply| reply.from_status);
+                let answers_in = reply.as_ref().and_then(|reply| reply.quote.origin.clone());
                 let answers = reply.map(|reply| reply.quote.id);
                 inner.sent.push(SentText {
                     chat: chat.clone(),
@@ -1376,6 +1379,7 @@ async fn on_command(
                     text,
                     answers,
                     answers_status,
+                    answers_in,
                     link,
                     bare_link,
                 });
@@ -1400,6 +1404,7 @@ async fn on_command(
                     text,
                     answers: None,
                     answers_status: false,
+                    answers_in: None,
                     link: None,
                     bare_link: false,
                 });

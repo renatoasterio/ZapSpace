@@ -682,7 +682,8 @@ async fn a_text_goes_out_under_a_number_made_of_its_id_and_comes_back_numbered()
         Ok(sent.into())
     });
     let mut run = start(Folder::new().signed_in().await, wire).online().await;
-    let quote = Quote { id: MessageId::new("10"), sender: ana(), kind: MessageKind::Text, text: "oi".to_owned() };
+    let quote =
+        Quote { id: MessageId::new("10"), sender: ana(), kind: MessageKind::Text, text: "oi".to_owned(), origin: None };
     run.tell(Command::SendText {
         chat: ana(),
         id: MessageId::new("LOCAL1"),
@@ -696,6 +697,132 @@ async fn a_text_goes_out_under_a_number_made_of_its_id_and_comes_back_numbered()
     assert_eq!((id.as_str(), server_id), ("LOCAL1", Some(MessageId::new("77"))));
     assert_eq!(Note::decode(&raw.unwrap()), Some(Note { chat: ANA, message: 77, file: None }));
     assert_eq!(timestamp, Timestamp::from_millis(1_700_000_500_077));
+}
+
+#[tokio::test]
+async fn an_answer_given_in_private_names_the_group_and_goes_bare_when_the_group_keeps_its_messages() {
+    let wire = line();
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = asked.clone();
+    wire.on(move |request: &tl::functions::messages::SendMessage| {
+        let answered = match &request.reply_to {
+            Some(tl::enums::InputReplyTo::Message(answered)) => {
+                let group = matches!(
+                    &answered.reply_to_peer_id,
+                    Some(tl::enums::InputPeer::Chat(chat)) if chat.chat_id == GROUP
+                );
+                Some((answered.reply_to_msg_id, group))
+            }
+            _ => None,
+        };
+        assert!(matches!(&request.peer, tl::enums::InputPeer::User(user) if user.user_id == ANA));
+        let mut seen = seen.lock().unwrap();
+        seen.push((request.message.clone(), answered));
+        // The second message is of a group that does not let its messages be quoted outside.
+        if request.message == "protegida" && answered.is_some() {
+            return Err(rpc(400, "CHAT_FORWARDS_RESTRICTED"));
+        }
+        let sent = tl::types::UpdateShortSentMessage {
+            out: true,
+            id: 90 + seen.len() as i32,
+            pts: 0,
+            pts_count: 1,
+            date: 1_700_000_500,
+            media: None,
+            entities: None,
+            ttl_period: None,
+        };
+        Ok(sent.into())
+    });
+    let mut run = start(Folder::new().signed_in().await, wire).online().await;
+    let text = |id: &str, words: &str| Command::SendText {
+        chat: ana(),
+        id: MessageId::new(id),
+        text: words.to_owned(),
+        reply: Some(Reply {
+            quote: Quote {
+                id: MessageId::new("10"),
+                sender: ana(),
+                kind: MessageKind::Text,
+                text: "quem leva o bolo?".to_owned(),
+                origin: Some(Jid::tg_chat(GROUP)),
+            },
+            raw: None,
+            from_status: false,
+        }),
+        link: None,
+        bare_link: false,
+    };
+    run.tell(text("LOCAL1", "eu levo")).await;
+    assert_eq!(run.until(accepted).await.0.as_str(), "LOCAL1");
+    run.tell(text("LOCAL2", "protegida")).await;
+    assert_eq!(run.until(accepted).await.0.as_str(), "LOCAL2");
+    assert_eq!(
+        *asked.lock().unwrap(),
+        [
+            ("eu levo".to_owned(), Some((10, true))),
+            ("protegida".to_owned(), Some((10, true))),
+            // Refused with the quote, it went without it: the number alone would name
+            // another message, one of the chat of two.
+            ("protegida".to_owned(), None),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn words_typed_with_signs_go_dressed_and_are_kept_as_the_service_keeps_them() {
+    let wire = line();
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = asked.clone();
+    wire.on(move |request: &tl::functions::messages::SendMessage| {
+        let dressed: Vec<(i32, i32)> = request
+            .entities
+            .iter()
+            .flatten()
+            .filter_map(|entity| match entity {
+                tl::enums::MessageEntity::Bold(bold) => Some((bold.offset, bold.length)),
+                _ => None,
+            })
+            .collect();
+        seen.lock().unwrap().push((request.message.clone(), request.entities.is_some(), dressed));
+        let sent = tl::types::UpdateShortSentMessage {
+            out: true,
+            id: 60 + seen.lock().unwrap().len() as i32,
+            pts: 0,
+            pts_count: 1,
+            date: 1_700_000_500,
+            media: None,
+            entities: None,
+            ttl_period: None,
+        };
+        Ok(sent.into())
+    });
+    let mut run = start(Folder::new().signed_in().await, wire).online().await;
+    let text = |id: &str, words: &str| Command::SendText {
+        chat: ana(),
+        id: MessageId::new(id),
+        text: words.to_owned(),
+        reply: None,
+        link: None,
+        bare_link: false,
+    };
+    run.tell(text("LOCAL1", "até *amanhã*")).await;
+    assert_eq!(run.until(accepted).await.1, Some(MessageId::new("61")));
+    // The message kept under the number the service gave is told as the service has it.
+    let changes = run.until(changes_of).await;
+    assert_eq!(changes[0].id, MessageId::new("61"));
+    let Change::Rewritten { text: Some(words), extra: Some(extra), edited: false } = &changes[0].change else {
+        panic!("the words were not told again: {:?}", changes[0].change);
+    };
+    assert_eq!(words, "até amanhã");
+    assert_eq!(extra.spans, [zapspace_model::Span { start: 5, len: 7, style: zapspace_model::SpanStyle::Bold }]);
+    // Words with no sign go as they always did, and nothing is told again.
+    run.tell(text("LOCAL2", "2*3*4")).await;
+    assert_eq!(run.until(accepted).await.1, Some(MessageId::new("62")));
+    assert_eq!(
+        *asked.lock().unwrap(),
+        [("até amanhã".to_owned(), true, vec![(4, 6)]), ("2*3*4".to_owned(), false, vec![])]
+    );
 }
 
 #[tokio::test]

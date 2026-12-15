@@ -1629,7 +1629,8 @@ impl Actor {
         // picture too. Not finding it is no reason not to answer.
         let reply = match quote {
             Some(quote) => {
-                let (of, answered) = (chat.clone(), quote.id.clone());
+                // A message of a group answered in private is kept with the group.
+                let (of, answered) = (quote.origin.clone().unwrap_or_else(|| chat.clone()), quote.id.clone());
                 // An answer to a status goes to its author's chat, but the status is kept
                 // with the statuses.
                 let found = self

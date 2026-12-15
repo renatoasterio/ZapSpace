@@ -13,6 +13,7 @@ mod extras;
 mod forward;
 mod icons;
 mod linkcard;
+mod markbox;
 mod media;
 mod menu;
 mod paint;

@@ -486,11 +486,15 @@ pub fn quote_of(message: &wa::Message, chat: &Jid) -> Option<Quote> {
     )?;
     let id = non_empty(context.stanza_id.as_deref())?;
     let (kind, text) = context.quoted_message.as_option().and_then(describe).unwrap_or((MessageKind::Text, None));
+    // An answer given in private to a message of a group says which group it is in.
+    let origin =
+        non_empty(context.remote_jid.as_deref()).map(Jid::new).filter(|origin| origin.is_group() && origin != chat);
     Some(Quote {
         id: MessageId::new(id),
         sender: non_empty(context.participant.as_deref()).map(Jid::from).unwrap_or_else(|| chat.clone()),
         kind,
         text: text.unwrap_or_default().chars().take(Quote::LONGEST).collect(),
+        origin,
     })
 }
 

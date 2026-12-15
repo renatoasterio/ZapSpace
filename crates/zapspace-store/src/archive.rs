@@ -2113,19 +2113,34 @@ fn media_from_row(row: &Row<'_>) -> rusqlite::Result<Option<MediaInfo>> {
 }
 
 /// A quote in the one column it is kept in: id, author, kind and words, parted by a
-/// character no address or id has. The words come last, so they may hold anything.
+/// character no address or id has. The words come last, so they may hold anything. The
+/// conversation the answered message is in, when it is another, goes after the author,
+/// parted from it by a character of the same kind: a quote kept before that was
+/// possible reads as one of the conversation itself.
 fn quote_column(quote: &Quote) -> String {
-    format!("{}\u{1f}{}\u{1f}{}\u{1f}{}", quote.id.as_str(), quote.sender.as_str(), quote.kind.code(), quote.text)
+    let origin = quote.origin.as_ref().map(|origin| format!("\u{1e}{}", origin.as_str())).unwrap_or_default();
+    format!(
+        "{}\u{1f}{}{origin}\u{1f}{}\u{1f}{}",
+        quote.id.as_str(),
+        quote.sender.as_str(),
+        quote.kind.code(),
+        quote.text
+    )
 }
 
 fn quote_from(column: &str) -> Option<Quote> {
     let mut parts = column.splitn(4, '\u{1f}');
     let (id, sender, kind, text) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+    let (sender, origin) = match sender.split_once('\u{1e}') {
+        Some((sender, origin)) => (sender, (!origin.is_empty()).then(|| Jid::new(origin))),
+        None => (sender, None),
+    };
     Some(Quote {
         id: MessageId::new(id),
         sender: Jid::new(sender),
         kind: MessageKind::from_code(kind.parse().ok()?),
         text: text.to_owned(),
+        origin,
     })
 }
 
@@ -2286,6 +2301,27 @@ mod tests {
         let page = archive.page(&Jid::new(ALICE), None, 10).unwrap();
         assert_eq!(page.messages.iter().filter(|stored| stored.message.quote.is_some()).count(), 1);
         assert_eq!(archive.pending_outgoing(10).unwrap()[0].quote, Some(Quote::of(&asked)));
+    }
+
+    #[test]
+    fn an_answer_given_in_private_keeps_where_the_message_it_answers_is() {
+        let (_dir, archive) = open_temp();
+        let mut asked = text(GROUP, "G1", 10, false, "quem leva o bolo?");
+        asked.sender = Jid::new(ALICE);
+        let mut answer = text(ALICE, "A1", 11, true, "eu levo");
+        answer.quote = Some(Quote::from_elsewhere(&asked));
+        archive.ingest(Origin::Live, &[asked.clone(), answer]).unwrap();
+        // The message is not in the chat of the answer, and the answer still shows it.
+        assert!(archive.message(&Jid::new(ALICE), &MessageId::new("G1")).unwrap().is_none());
+        let kept = archive.message(&Jid::new(ALICE), &MessageId::new("A1")).unwrap().unwrap().message.quote.unwrap();
+        assert_eq!(kept, Quote::from_elsewhere(&asked));
+        assert_eq!(kept.origin, Some(Jid::new(GROUP)));
+        assert_eq!((kept.sender, kept.text.as_str()), (Jid::new(ALICE), "quem leva o bolo?"));
+        assert_eq!(archive.pending_outgoing(10).unwrap()[0].quote, Some(Quote::from_elsewhere(&asked)));
+        // What was kept before a quote could say where is read as it always was.
+        let old = "G1\u{1f}5511999990001@s.whatsapp.net\u{1f}0\u{1f}oi";
+        assert_eq!(quote_from(old).unwrap().origin, None);
+        assert_eq!(quote_from(&quote_column(&Quote::of(&asked))).unwrap(), Quote::of(&asked));
     }
 
     fn text(chat: &str, id: &str, secs: i64, from_me: bool, body: &str) -> Message {

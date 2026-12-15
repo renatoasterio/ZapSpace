@@ -7,7 +7,7 @@
 use grammers_client::tl;
 use zapspace_model::{
     Button, ButtonAction, DeliveryStatus, Extra, Jid, Keyboard, LinkPreview, MediaInfo, Message, MessageId,
-    MessageKind, Reaction, Span, SpanStyle, Timestamp, card_text,
+    MessageKind, Reaction, Span, SpanStyle, Timestamp, card_text, markup,
 };
 use zapspace_wa::Sponsored;
 
@@ -17,8 +17,11 @@ use crate::peers::{Book, dialog_id};
 /// A message, and what it points at that it does not carry.
 pub struct Parsed {
     pub message: Message,
-    /// The message it answers, in the same chat.
+    /// The message it answers: in the same chat, unless `answers_in` says another.
     pub answers: Option<i32>,
+    /// The chat the answered message is in, when it is not the one of the answer: a
+    /// message of a group answered in private.
+    pub answers_in: Option<Jid>,
     /// The part of the answered message that was picked, when one was.
     pub answered_text: Option<String>,
     pub reactions: Option<Vec<Reaction>>,
@@ -91,6 +94,12 @@ fn plain(message: &tl::types::Message, book: &Book<'_>) -> Option<Parsed> {
         }
         Some(media) => attachment(media, caption),
     };
+    let answers_in = match &message.reply_to {
+        Some(tl::enums::MessageReplyHeader::Header(header)) => {
+            header.reply_to_peer_id.as_ref().and_then(|peer| book.jid(peer)).filter(|elsewhere| *elsewhere != chat)
+        }
+        _ => None,
+    };
     let (answers, answered_text, topic) = match &message.reply_to {
         Some(tl::enums::MessageReplyHeader::Header(header)) => {
             let text = header.quote_text.as_deref().and_then(non_empty);
@@ -138,6 +147,7 @@ fn plain(message: &tl::types::Message, book: &Book<'_>) -> Option<Parsed> {
             extra: extra.or_none(),
         },
         answers,
+        answers_in,
         answered_text,
         reactions: message.reactions.as_ref().map(reactions),
     })
@@ -331,6 +341,52 @@ pub fn spans(text: &str, entities: &[tl::enums::MessageEntity]) -> Vec<Span> {
         .collect()
 }
 
+/// The formatting of a text as the service takes it: the other way round of [`spans`].
+/// What the service has no name for in a message that is sent (an address, a name
+/// pointed at: it finds those itself) is left out.
+pub fn entities(text: &str, spans: &[Span]) -> Vec<tl::enums::MessageEntity> {
+    use tl::types as t;
+    // How many UTF-16 units come before a byte of the text.
+    let units = |byte: u32| {
+        let mut byte = (byte as usize).min(text.len());
+        while !text.is_char_boundary(byte) {
+            byte -= 1;
+        }
+        i32::try_from(text[..byte].encode_utf16().count()).unwrap_or(i32::MAX)
+    };
+    spans
+        .iter()
+        .filter_map(|span| {
+            let offset = units(span.start);
+            let length = units(span.start.saturating_add(span.len)) - offset;
+            if length <= 0 {
+                return None;
+            }
+            Some(match span.style {
+                SpanStyle::Bold => t::MessageEntityBold { offset, length }.into(),
+                SpanStyle::Italic => t::MessageEntityItalic { offset, length }.into(),
+                SpanStyle::Underline => t::MessageEntityUnderline { offset, length }.into(),
+                SpanStyle::Strike => t::MessageEntityStrike { offset, length }.into(),
+                SpanStyle::Code => t::MessageEntityCode { offset, length }.into(),
+                SpanStyle::Pre => t::MessageEntityPre { offset, length, language: String::new() }.into(),
+                SpanStyle::Spoiler => t::MessageEntitySpoiler { offset, length }.into(),
+                SpanStyle::Quote => t::MessageEntityBlockquote { collapsed: false, offset, length }.into(),
+                SpanStyle::Link(_) | SpanStyle::Mention | SpanStyle::Command | SpanStyle::Url => return None,
+            })
+        })
+        .collect()
+}
+
+/// Words typed with the signs that dress them ("*bold*"), as the service takes them:
+/// without the signs, with what they say beside the words. The lines of a list stay as
+/// they were typed: the service has no lists. `None` when no sign counts, and the words
+/// go as they are.
+pub fn signed(text: &str) -> Option<(String, Vec<Span>, Vec<tl::enums::MessageEntity>)> {
+    let marked = markup::read(text, markup::Lists::Kept)?;
+    let entities = entities(&marked.text, &marked.spans);
+    Some((marked.text, marked.spans, entities))
+}
+
 /// The buttons under a message and the keyboard it puts over the box, if any.
 pub fn markup(markup: &tl::enums::ReplyMarkup) -> (Vec<Vec<Button>>, Option<Keyboard>) {
     use tl::enums::{ButtonType, InlineButtonType as Inline, ReplyMarkup as Markup};
@@ -480,6 +536,7 @@ fn notice(service: &tl::types::MessageService, book: &Book<'_>) -> Option<Parsed
             extra: None,
         },
         answers: None,
+        answers_in: None,
         answered_text: None,
         reactions: None,
     })
@@ -563,6 +620,53 @@ mod tests {
         let mine = tl::types::Message { out: true, ..fixtures::message(11, fixtures::peer_user(ANA), "olá") };
         let message = parse(mine.into(), &people(), &[]).unwrap().message;
         assert_eq!((message.sender, message.from_me, message.status), (Jid::tg_user(ME), true, DeliveryStatus::Sent));
+    }
+
+    #[test]
+    fn signs_typed_around_words_become_what_the_service_calls_them_and_come_back() {
+        // Emoji and accents: the service counts in UTF-16 units, the text is kept in UTF-8.
+        let typed = "olá 👋 *você*, _veja_ ~isto~ e `x = 1`\n> ela disse\n```\nfn a() {}\n```";
+        let (words, spans, entities) = signed(typed).unwrap();
+        assert_eq!(words, "olá 👋 você, veja isto e x = 1\nela disse\nfn a() {}");
+        let said: Vec<(&str, i32, i32)> = entities
+            .iter()
+            .map(|entity| match entity {
+                tl::enums::MessageEntity::Bold(e) => ("bold", e.offset, e.length),
+                tl::enums::MessageEntity::Italic(e) => ("italic", e.offset, e.length),
+                tl::enums::MessageEntity::Strike(e) => ("strike", e.offset, e.length),
+                tl::enums::MessageEntity::Code(e) => ("code", e.offset, e.length),
+                tl::enums::MessageEntity::Blockquote(e) => ("quote", e.offset, e.length),
+                tl::enums::MessageEntity::Pre(e) => ("pre", e.offset, e.length),
+                _ => ("other", 0, 0),
+            })
+            .collect();
+        // "olá 👋 " is seven units: the hand takes two.
+        assert_eq!(
+            said,
+            [("bold", 7, 4), ("italic", 13, 4), ("strike", 18, 4), ("code", 25, 5), ("quote", 31, 9), ("pre", 41, 9)]
+        );
+        // Read back as the service would send them, they are the same stretches.
+        assert_eq!(super::spans(&words, &entities), spans);
+        let units: Vec<u16> = words.encode_utf16().collect();
+        assert_eq!(String::from_utf16(&units[7..11]).unwrap(), "você");
+        assert_eq!(String::from_utf16(&units[41..50]).unwrap(), "fn a() {}");
+
+        // A list is plain words to the service, and words with no sign go as they are.
+        let (words, _, entities) = signed("- leite\n- *pão*").unwrap();
+        assert_eq!((words.as_str(), entities.len()), ("- leite\n- pão", 1));
+        assert!(signed("- leite\n- pão").is_none() && signed("2*3*4 e nome_de_arquivo").is_none());
+        // What the service finds by itself, and a stretch that is not there, are not told.
+        let odd = [
+            Span { start: 0, len: 3, style: SpanStyle::Url },
+            Span { start: 0, len: 3, style: SpanStyle::Link("https://a.b".into()) },
+            Span { start: 9, len: 3, style: SpanStyle::Bold },
+            Span { start: 1, len: 0, style: SpanStyle::Bold },
+        ];
+        assert!(entities_of("abc", &odd).is_empty());
+    }
+
+    fn entities_of(text: &str, spans: &[Span]) -> Vec<tl::enums::MessageEntity> {
+        super::entities(text, spans)
     }
 
     #[test]
@@ -899,6 +1003,24 @@ mod tests {
         };
         let parsed = parse(answer.into(), &people(), &[]).unwrap();
         assert_eq!((parsed.answers, parsed.answered_text.as_deref()), (Some(7), Some("só isto")));
+        assert_eq!(parsed.answers_in, None);
+
+        // An answer given in private to a message of a group says which group it is in.
+        let groups = [fixtures::group(3, "Família").into()];
+        let private = tl::types::Message {
+            reply_to: Some(
+                tl::types::MessageReplyHeader {
+                    reply_to_peer_id: Some(fixtures::peer_chat(3)),
+                    quote_text: Some("quem leva o bolo?".to_owned()),
+                    ..fixtures::answering(7)
+                }
+                .into(),
+            ),
+            ..fixtures::message(23, fixtures::peer_user(ANA), "eu levo")
+        };
+        let parsed = parse(private.into(), &people(), &groups).unwrap();
+        assert_eq!((parsed.answers, parsed.answers_in), (Some(7), Some(Jid::tg_chat(3))));
+        assert_eq!(parsed.answered_text.as_deref(), Some("quem leva o bolo?"));
 
         let chats = [tl::types::Channel { forum: true, ..fixtures::channel(11, "Turma", false) }.into()];
         // Written under a topic: the topic stands where an answered message would.

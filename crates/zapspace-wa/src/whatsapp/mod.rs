@@ -169,6 +169,10 @@ fn answered(reply: &Reply) -> wa::ContextInfo {
     if reply.from_status {
         // Where the answered message lives: among the statuses, not in this chat.
         context.remote_jid = Some(Jid::STATUS.to_owned());
+    } else if let Some(origin) = &reply.quote.origin {
+        // A message of a group, answered in the chat with whoever wrote it: the other
+        // side shows the quote with the name of the group.
+        context.remote_jid = Some(origin.as_str().to_owned());
     }
     context.quoted_message = MessageField::some(quoted);
     context
@@ -2712,6 +2716,7 @@ mod tests {
             sender: Jid::new("5511911110001@s.whatsapp.net"),
             kind: MessageKind::Text,
             text: "qual é o prazo?".into(),
+            origin: None,
         };
         let mut extended = wa::message::ExtendedTextMessage::default();
         extended.text = Some("sexta".into());
@@ -2722,6 +2727,53 @@ mod tests {
         let chat = Jid::new("120363000000000001@g.us");
         assert_eq!(super::convert::quote_of(&message, &chat), Some(quote));
         assert_eq!(super::convert::quote_of(&wa::Message::text("oi".to_owned()), &chat), None);
+    }
+
+    #[test]
+    fn an_answer_given_in_private_says_which_group_the_message_is_in() {
+        use whatsapp_rust::waproto::protobuf::MessageField;
+        use whatsapp_rust::waproto::whatsapp as wa;
+        use zapspace_model::{Jid, MessageId, MessageKind, Quote};
+
+        let group = Jid::new("120363000000000001@g.us");
+        let ana = Jid::new("5511911110001@s.whatsapp.net");
+        let quote = Quote {
+            id: MessageId::new("3EB0ABCDEF"),
+            sender: ana.clone(),
+            kind: MessageKind::Text,
+            text: "quem leva o bolo?".into(),
+            origin: Some(group.clone()),
+        };
+        let context = answered(&crate::Reply { quote: quote.clone(), raw: None, from_status: false });
+        // Which message, whose, and where it is: the three the other side needs.
+        assert_eq!(context.stanza_id.as_deref(), Some("3EB0ABCDEF"));
+        assert_eq!(context.participant.as_deref(), Some(ana.as_str()));
+        assert_eq!(context.remote_jid.as_deref(), Some(group.as_str()));
+        let words = context.quoted_message.as_option().and_then(|quoted| quoted.conversation.clone());
+        assert_eq!(words.as_deref(), Some("quem leva o bolo?"));
+
+        let mut extended = wa::message::ExtendedTextMessage::default();
+        extended.text = Some("eu levo".into());
+        extended.context_info = MessageField::some(context);
+        let mut message = wa::Message::default();
+        message.extended_text_message = MessageField::some(extended);
+        // Read in the chat of two, it is a quote of the group; read in the group itself
+        // (an answer there that names its own chat), it is one of the chat.
+        assert_eq!(super::convert::quote_of(&message, &ana), Some(quote.clone()));
+        assert_eq!(super::convert::quote_of(&message, &group), Some(Quote { origin: None, ..quote }));
+    }
+
+    #[test]
+    fn an_answer_in_the_same_chat_names_no_other() {
+        use zapspace_model::{Jid, MessageId, MessageKind, Quote};
+        let quote = Quote {
+            id: MessageId::new("3EB0ABCDEF"),
+            sender: Jid::new("5511911110001@s.whatsapp.net"),
+            kind: MessageKind::Text,
+            text: "oi".into(),
+            origin: None,
+        };
+        assert_eq!(answered(&crate::Reply { quote, raw: None, from_status: false }).remote_jid, None);
     }
 
     #[test]

@@ -11,6 +11,7 @@ mod account;
 mod channel;
 mod chat;
 mod ids;
+pub mod markup;
 mod media;
 mod message;
 mod paths;

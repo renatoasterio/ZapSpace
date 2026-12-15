@@ -23,8 +23,22 @@ pub async fn handle<W: Wire>(ctx: Arc<Ctx<W>>, command: Command) {
     let ctx = &*ctx;
     match command {
         Command::Edit { chat, id, text } => {
-            let done = edit(ctx, &chat, &id, &text).await;
-            changed(ctx, chat, id, done.then_some(Change::Edited(text))).await;
+            // Words with signs that dress them go without the signs, with what they say
+            // beside them, and are kept the same way.
+            let signed = convert::signed(&text);
+            let (words, entities) = match &signed {
+                Some((words, _, entities)) => (words.as_str(), Some(entities.clone())),
+                None => (text.as_str(), None),
+            };
+            let done = edit(ctx, &chat, &id, words, entities).await;
+            let change = match signed {
+                Some((words, spans, _)) => {
+                    let extra = zapspace_model::Extra { spans, ..Default::default() };
+                    Change::Rewritten { text: Some(words), extra: Some(extra), edited: true }
+                }
+                None => Change::Edited(text),
+            };
+            changed(ctx, chat, id, done.then_some(change)).await;
         }
         Command::Revoke { chat, id } => {
             let done = revoke(ctx, &chat, &id).await;
@@ -136,7 +150,13 @@ async fn changed<W: Wire>(ctx: &Ctx<W>, chat: Jid, id: MessageId, change: Option
     ctx.tell(event).await;
 }
 
-async fn edit<W: Wire>(ctx: &Ctx<W>, chat: &Jid, id: &MessageId, text: &str) -> bool {
+async fn edit<W: Wire>(
+    ctx: &Ctx<W>,
+    chat: &Jid,
+    id: &MessageId,
+    text: &str,
+    entities: Option<Vec<tl::enums::MessageEntity>>,
+) -> bool {
     let (Some(peer), Some(number)) = (ctx.peer(chat), convert::number_of(id)) else { return false };
     let request = tl::functions::messages::EditMessage {
         no_webpage: false,
@@ -146,7 +166,7 @@ async fn edit<W: Wire>(ctx: &Ctx<W>, chat: &Jid, id: &MessageId, text: &str) -> 
         message: Some(text.to_owned()),
         media: None,
         reply_markup: None,
-        entities: None,
+        entities: entities.filter(|entities| !entities.is_empty()),
         schedule_date: None,
         schedule_repeat_period: None,
         quick_reply_shortcut_id: None,

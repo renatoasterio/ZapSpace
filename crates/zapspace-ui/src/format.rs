@@ -190,6 +190,14 @@ pub fn kind_label(kind: MessageKind) -> &'static str {
     }
 }
 
+/// The words of a text without the signs typed to dress them ("*bold*" reads "bold"), for
+/// where they are shown on one line and plain: the line under a chat's name, a quote.
+/// `None` when no sign counts, and the text is shown as it is.
+pub fn without_signs(text: &str) -> Option<String> {
+    use zapspace_model::markup::{Lists, read};
+    read(text, Lists::Dots).map(|marked| marked.text)
+}
+
 /// A web address written in a text: where it is (in characters, as a text is laid out)
 /// and what opens when it is clicked.
 #[derive(Clone, Debug, PartialEq, Eq)]

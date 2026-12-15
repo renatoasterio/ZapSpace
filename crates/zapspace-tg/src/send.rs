@@ -94,11 +94,31 @@ pub async fn run<W: Wire>(ctx: Arc<Ctx<W>>, mut queue: mpsc::UnboundedReceiver<C
             Command::SendText { text, link: None, bare_link: false, .. } => Some(text.clone()),
             _ => None,
         };
+        // Words that go with signs that dress them ("*bold*") are kept, once sent, as the
+        // service keeps them: without the signs, with what they say beside the words.
+        let dressed = match &command {
+            Command::SendText { text, link, bare_link, .. } => convert::signed(text).map(|(text, spans, _)| {
+                (text, Extra { spans, link: link.clone().map(Box::new), bare_link: *bare_link, ..Extra::default() })
+            }),
+            Command::SendMedia { media, .. } => {
+                let signed = media.caption.as_deref().and_then(convert::signed);
+                signed.map(|(text, spans, _)| (text, Extra { spans, ..Extra::default() }))
+            }
+            _ => None,
+        };
         let outcome = if ctx.state().cancelled.remove(&id) { Err(Failure::Rejected) } else { one(&ctx, command).await };
         ctx.state().cancelled.remove(&id);
         let mut page = None;
+        let mut rewritten = None;
         let event = match outcome {
             Ok(sent) => {
+                rewritten = dressed.zip(sent.number).map(|((text, mut extra), number)| {
+                    // The page the service made of the address in them comes along.
+                    if extra.link.is_none() && !extra.bare_link {
+                        extra.link = sent.page.clone().map(Box::new);
+                    }
+                    (chat.clone(), text, extra, number)
+                });
                 page = sent.page.zip(words).zip(sent.number).map(|found| (chat.clone(), found));
                 Event::Accepted {
                     chat,
@@ -114,7 +134,13 @@ pub async fn run<W: Wire>(ctx: Arc<Ctx<W>>, mut queue: mpsc::UnboundedReceiver<C
         if !ctx.tell(event).await {
             return;
         }
-        if let Some((chat, ((link, text), number))) = page {
+        if let Some((chat, text, extra, number)) = rewritten {
+            let change = Change::Rewritten { text: Some(text), extra: Some(extra), edited: false };
+            let change = MessageChange { chat, id: convert::id_of(number), by: ctx.me_jid(), by_me: true, change };
+            if !ctx.tell(Event::Changes { changes: vec![change], committed: None }).await {
+                return;
+            }
+        } else if let Some((chat, ((link, text), number))) = page {
             let extra = Extra { link: Some(Box::new(link)), ..Extra::default() };
             let change = Change::Rewritten { text: Some(text), extra: Some(extra), edited: false };
             let change = MessageChange { chat, id: convert::id_of(number), by: ctx.me_jid(), by_me: true, change };
@@ -156,14 +182,23 @@ fn topic_of(chat: &Jid) -> Option<i32> {
 }
 
 /// What a message answers: the message picked, inside the topic it is written in.
-fn answering(chat: &Jid, reply: Option<&Reply>) -> Option<tl::enums::InputReplyTo> {
-    let answered = reply.and_then(|reply| convert::number_of(&reply.quote.id));
+/// `elsewhere` names the chat the answered message is in when it is another one (a
+/// message of a group answered in private); without it such an answer goes as a
+/// message that answers nothing, since its number means nothing in this chat.
+fn answering(
+    chat: &Jid,
+    reply: Option<&Reply>,
+    elsewhere: Option<tl::enums::InputPeer>,
+) -> Option<tl::enums::InputReplyTo> {
+    let abroad = reply.is_some_and(|reply| reply.quote.origin.is_some());
+    let answered =
+        reply.filter(|_| !abroad || elsewhere.is_some()).and_then(|reply| convert::number_of(&reply.quote.id));
     let topic = topic_of(chat);
     Some(
         tl::types::InputReplyToMessage {
             reply_to_msg_id: answered.or(topic)?,
             top_msg_id: topic,
-            reply_to_peer_id: None,
+            reply_to_peer_id: elsewhere.filter(|_| answered.is_some()),
             quote_text: None,
             quote_entities: None,
             quote_offset: None,
@@ -185,18 +220,28 @@ async fn text_message<W: Wire>(
     bare_link: bool,
 ) -> Result<Sent, Failure> {
     let peer = ctx.peer(chat).ok_or(Failure::Refused(SendRefusal::NotAllowed))?;
-    let request = tl::functions::messages::SendMessage {
+    // The group a message answered in private is in, as the service names it.
+    let elsewhere = reply
+        .as_ref()
+        .and_then(|reply| reply.quote.origin.as_ref())
+        .and_then(|origin| ctx.peer(&origin.forum().unwrap_or_else(|| origin.clone())));
+    let abroad = elsewhere.is_some();
+    let (text, entities) = match convert::signed(&text) {
+        Some((words, _, entities)) => (words, Some(entities).filter(|entities| !entities.is_empty())),
+        None => (text, None),
+    };
+    let mut request = tl::functions::messages::SendMessage {
         // The page of an address is made by the service: all there is to say is not to.
         no_webpage: bare_link,
         silent: false,
         background: false,
         clear_draft: true,
         peer,
-        reply_to: answering(chat, reply.as_ref()),
+        reply_to: answering(chat, reply.as_ref(), elsewhere),
         message: text,
         random_id: random_id(id),
         reply_markup: None,
-        entities: None,
+        entities,
         schedule_date: None,
         schedule_repeat_period: None,
         send_as: None,
@@ -210,7 +255,18 @@ async fn text_message<W: Wire>(
         suggested_post: None,
         rich_message: None,
     };
-    let answer = ctx.wire.invoke(&request).await.map_err(|error| failure(&error))?;
+    let answer = match ctx.wire.invoke(&request).await {
+        Ok(answer) => answer,
+        // A group that does not let its messages out (protected content, a private group
+        // the other side is not in) refuses the quote: the words go without it.
+        Err(error)
+            if abroad && matches!(error, InvocationError::Rpc(_)) && matches!(failure(&error), Failure::Rejected) =>
+        {
+            request.reply_to = answering(chat, None, None);
+            ctx.wire.invoke(&request).await.map_err(|error| failure(&error))?
+        }
+        Err(error) => return Err(failure(&error)),
+    };
     Ok(taken(ctx, chat, id, answer).await)
 }
 
@@ -222,6 +278,10 @@ async fn with_media<W: Wire>(
     caption: String,
 ) -> Result<Sent, Failure> {
     let peer = ctx.peer(chat).ok_or(Failure::Refused(SendRefusal::NotAllowed))?;
+    let (caption, entities) = match convert::signed(&caption) {
+        Some((words, _, entities)) => (words, Some(entities).filter(|entities| !entities.is_empty())),
+        None => (caption, None),
+    };
     let request = tl::functions::messages::SendMedia {
         silent: false,
         background: false,
@@ -231,12 +291,12 @@ async fn with_media<W: Wire>(
         invert_media: false,
         allow_paid_floodskip: false,
         peer,
-        reply_to: answering(chat, None),
+        reply_to: answering(chat, None, None),
         media,
         message: caption,
         random_id: random_id(id),
         reply_markup: None,
-        entities: None,
+        entities,
         schedule_date: None,
         schedule_repeat_period: None,
         send_as: None,

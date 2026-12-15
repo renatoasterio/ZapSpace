@@ -806,6 +806,39 @@ fn pretend_pages(talk: &mut [Message]) {
     }
 }
 
+/// Words dressed with the signs people type, at the newest end of a conversation: bold,
+/// italic, struck, code inside a line and as a block, the two kinds of list, a line of
+/// somebody else's words, an address among them, and signs that do not count.
+fn pretend_signs(talk: &mut [Message]) {
+    let words = [
+        (false, "*Pauta de amanhã*\n1. Abertura\n2. Números do mês\n3. _Próximos passos_"),
+        (true, "Levo:\n- o relatório ~antigo~ *novo*\n- a planilha\n- a pauta: https://exemplo.com.br/pauta_final"),
+        (
+            false,
+            "> Levo o relatório novo\nPerfeito! Para gerar, rode `cargo run`:\n```\nfn main() {\n    println!(\"oi\");\n}\n```",
+        ),
+        (true, "Fechado. _Até amanhã_, *9h em ponto*! 🎉\nO nome_de_arquivo.txt e a conta 2*3*4 ficam como estão."),
+    ];
+    let count = talk.len();
+    if count < words.len() {
+        return;
+    }
+    let theirs = talk.iter().find(|message| !message.from_me).cloned();
+    for (message, (mine, text)) in talk[count - words.len()..].iter_mut().zip(words) {
+        message.kind = MessageKind::Text;
+        message.text = Some(text.to_owned());
+        (message.media, message.quote, message.extra) = (None, None, None);
+        message.from_me = mine;
+        match (&theirs, mine) {
+            (Some(theirs), false) => {
+                (message.sender, message.sender_name) = (theirs.sender.clone(), theirs.sender_name.clone());
+                message.status = DeliveryStatus::Delivered;
+            }
+            _ => (message.sender_name, message.status) = (None, DeliveryStatus::Read),
+        }
+    }
+}
+
 /// A pretend group conversation: members talk, the account owner answers now and then.
 fn group_history(group: &Jid, members: &[(Jid, String)], count: usize, days: u64) -> Vec<Message> {
     let span = Duration::from_secs(days * 86_400);
@@ -886,6 +919,9 @@ async fn open_demo(
             }
             if index == 1 {
                 pretend_pages(&mut talk);
+            }
+            if index == 2 {
+                pretend_signs(&mut talk);
             }
             server.queue_history(talk);
         }

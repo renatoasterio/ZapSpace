@@ -23,6 +23,7 @@ use zapspace_wa::Sponsored;
 use super::extras;
 use super::icons::{self, Icon};
 use super::linkcard;
+use super::markbox;
 use super::media::{self, Movers, Previews, Thumbs};
 use super::menu;
 use super::paint;
@@ -65,6 +66,8 @@ const VIEWS_MARK: f32 = 26.0;
 /// What the conversation remembers between frames.
 #[derive(Default)]
 pub struct View {
+    /// The signs that dress the words of the text box: what was read of them, and what is selected.
+    signs: markbox::Signs,
     key: Option<(AccountId, Jid)>,
     /// The bubble width the row heights were measured for.
     wrap: f32,
@@ -1100,9 +1103,18 @@ fn composer(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, 
                     let edge = Rect::from_min_size(block.min, vec2(3.5, QUOTE_HEIGHT));
                     painter.rect_filled(edge, egui::CornerRadius { nw: 7, sw: 7, ne: 0, se: 0 }, who.color);
                     let inner = room - QUOTE_INSET - 8.0;
-                    let wrote = format!("Respondendo a {}", replying.who);
+                    // One of a group, answered here in private, says which group.
+                    let wrote = match &replying.place {
+                        Some(place) => format!("Respondendo a {} · {place}", replying.who),
+                        None => format!("Respondendo a {}", replying.who),
+                    };
                     let wrote = painter.layout_job(one_line(wrote, fonts::semibold(12.5), who.color, inner));
-                    let said = one_line(quote_words(&replying.quote), fonts::regular(13.0), palette.weak, inner);
+                    let said = one_line(
+                        quote_words(&replying.quote, replying.plain.as_deref()),
+                        fonts::regular(13.0),
+                        palette.weak,
+                        inner,
+                    );
                     let said = painter.layout_job(said);
                     painter.galley(block.min + vec2(QUOTE_INSET, 5.0), wrote, palette.text);
                     painter.galley(block.min + vec2(QUOTE_INSET, 23.0), said, palette.weak);
@@ -1211,6 +1223,14 @@ fn composer(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, 
                                         view.command_closed = true;
                                     }
                                 }
+                                // The keys that dress what is selected, and the one that goes on
+                                // with a list, are taken before the box sees them too.
+                                let mut signs = std::mem::take(&mut view.signs);
+                                wrote |= signs.keys(ui, draft, most, Modifiers::SHIFT);
+                                let size = font.size;
+                                let mut dressed = |ui: &Ui, text: &dyn egui::TextBuffer, wrap: f32| {
+                                    signs.layout(ui, text.as_str(), wrap, size, palette)
+                                };
                                 let mut edit = TextEdit::multiline(&mut *draft)
                                     .id_salt("composer_text")
                                     .font(font)
@@ -1218,6 +1238,7 @@ fn composer(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, 
                                     .desired_rows(1)
                                     .desired_width(f32::INFINITY)
                                     .frame(egui::Frame::NONE)
+                                    .layouter(&mut dressed)
                                     .return_key(Some(KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter)));
                                 if let Some(most) = most {
                                     edit = edit.char_limit(most);
@@ -1225,6 +1246,9 @@ fn composer(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, 
                                 let output = edit.show(ui);
                                 let response = output.response.response;
                                 wrote |= response.changed();
+                                // The right click on the box: the same, from a menu.
+                                wrote |= signs.menu(ui, &response, draft, most, palette);
+                                view.signs = signs;
                                 if let Some(index) = view.point_cursor.take() {
                                     let cursor = egui::text::CCursor::new(index);
                                     let mut state = output.state;
@@ -1758,7 +1782,12 @@ impl<'a> Bubble<'a> {
             let who = row.quote_who.clone().unwrap_or_default();
             (
                 painter.layout_job(one_line(who, fonts::semibold(12.5), palette.link(), room)),
-                painter.layout_job(one_line(quote_words(quote), fonts::regular(13.0), palette.weak, room)),
+                painter.layout_job(one_line(
+                    quote_words(quote, row.quote_plain.as_deref()),
+                    fonts::regular(13.0),
+                    palette.weak,
+                    room,
+                )),
             )
         });
         let quote_room = if quote.is_some() { QUOTE_HEIGHT + QUOTE_GAP } else { 0.0 };
@@ -1778,9 +1807,28 @@ impl<'a> Bubble<'a> {
             .filter(|text| link.is_none_or(|link| text.trim() != link.url));
         // Words the service dressed say themselves what is an address; in the others it is looked for.
         let spans = extra.map(|extra| extra.spans.as_slice()).filter(|spans| !spans.is_empty());
-        let links = if spans.is_some() { Vec::new() } else { words.map(format::links).unwrap_or_default() };
+        // Words with signs typed to dress them were read when the message came: what is
+        // laid out is the words without the signs, with their addresses already marked.
+        let typed = row.typed.as_ref().filter(|_| spans.is_none());
+        let links = match (spans, typed) {
+            (None, None) => words.map(format::links).unwrap_or_default(),
+            _ => Vec::new(),
+        };
         let (mut taps, mut quotes) = (Vec::new(), Vec::new());
         let body = words.map(|text| {
+            if let Some(typed) = typed {
+                // People pointed at are found where they are among the words without signs.
+                let people: Vec<_> = row
+                    .mentions
+                    .iter()
+                    .filter(|span| text.get((*span).clone()).is_some())
+                    .map(|span| typed.place(span.start)..typed.place(span.end))
+                    .collect();
+                let dressed = extras::dressed_pointing(&typed.text, &typed.spans, &people, false, BODY, inner, palette);
+                taps = dressed.taps;
+                quotes = dressed.quotes;
+                return painter.layout_job(dressed.job);
+            }
             if let Some(spans) = spans {
                 let dressed = extras::dressed(text, spans, row.revealed, BODY, inner, palette);
                 taps = dressed.taps;
@@ -2077,8 +2125,8 @@ pub(super) fn one_line(text: String, font: egui::FontId, color: Color32, room: f
 }
 
 /// What a quote says on its one line: the words, or what kind of thing it was.
-fn quote_words(quote: &zapspace_model::Quote) -> String {
-    let words = quote.text.split_whitespace().collect::<Vec<_>>().join(" ");
+fn quote_words(quote: &zapspace_model::Quote, plain: Option<&str>) -> String {
+    let words = plain.unwrap_or(&quote.text).split_whitespace().collect::<Vec<_>>().join(" ");
     let kind = format::kind_label(quote.kind);
     match (words.is_empty(), kind.is_empty()) {
         (false, true) => words,
@@ -2341,6 +2389,7 @@ fn messages(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, 
                 model.begin_reply(&id);
                 view.focus_composer = true;
             }
+            RowAct::ReplyPrivately(id) => view.focus_composer |= model.reply_privately(&id),
             RowAct::Jump(id) => model.show_message(&id),
             RowAct::Pick(id) => model.toggle_pick(&id),
             RowAct::ChatWith(phone) => model.chat_with_card(&phone),
@@ -2549,6 +2598,8 @@ enum RowAct {
     Ask(Asked),
     /// Make the next text an answer to this one.
     Reply(MessageId),
+    /// Answer it in the chat with whoever wrote it, not in the group it is in.
+    ReplyPrivately(MessageId),
     /// Go to the message this one answers.
     Jump(MessageId),
     /// Pick it to be sent on with others, or let go of it.
@@ -2965,6 +3016,13 @@ fn draw_rows(
             if there && plain {
                 if menu::item(ui, palette, Icon::Undo, "Responder") {
                     acts.push(RowAct::Reply(message.id.clone()));
+                    ui.close();
+                }
+                // What somebody wrote in a group can be answered to them alone.
+                if zapspace_model::Quote::can_go_private(message)
+                    && menu::item(ui, palette, Icon::Person, "Responder no particular")
+                {
+                    acts.push(RowAct::ReplyPrivately(message.id.clone()));
                     ui.close();
                 }
                 // What reached the server can be sent on to other chats.
