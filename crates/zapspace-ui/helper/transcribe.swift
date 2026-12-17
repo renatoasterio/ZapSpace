@@ -8,7 +8,8 @@
 // that is not here yet is downloaded by the system the first time it is needed.
 //
 // A sound does not say which language it is in. It is written down in each of the languages
-// given (`pt-BR`, `en-US`…) and the one the recognizer was surest of wins.
+// given (`pt-BR`, `en-US`…). The first one is the language the sounds are expected in: it
+// is kept unless another was heard clearly, and more surely than it (see `chosen`).
 //
 // On the standard output: the language that won on the first line, then the words. Nothing
 // at all when no speech was recognized. When it does not work, one word of why on the
@@ -34,6 +35,29 @@ struct Reading {
 
 /// The language could not be used: the system has no model for it, here or to download.
 struct NoModel: Error {}
+
+/// How sure the recognizer has to be of a language that is not the expected one for it to
+/// win. The recognizer of a language makes words of that language out of any sound: a short
+/// "é", or Portuguese under noise, comes out of the English one as "Yeah." or "That's
+/// awesome.", and with a confidence that passes the right reading's often enough (one in
+/// ten such sounds, measured on recordings of people talking). What is really spoken in the
+/// other language is heard with more than this: 0.84 and up on English, against 0.78 at the
+/// most on what English made of Portuguese.
+let clear = 0.8
+
+/// The reading to keep. `expected` is what the first language given made of the sound, when
+/// it could be used, and `others` what the rest made of it, in the order they were given.
+/// One of the others wins only when it is surer than the expected one and was heard clearly;
+/// with no expected reading to weigh against, the surest of the others is all there is.
+func chosen(expected: Reading?, others: [Reading]) -> Reading? {
+    var best = expected
+    for reading in others where reading.confidence > (best?.confidence ?? 0) {
+        if expected == nil || reading.confidence >= clear {
+            best = reading
+        }
+    }
+    return best
+}
 
 @available(macOS 26.0, *)
 func read(_ url: URL, in language: String) async throws -> Reading {
@@ -93,14 +117,17 @@ guard FileManager.default.isReadableFile(atPath: source.path) else {
 }
 
 if #available(macOS 26.0, *), SpeechTranscriber.isAvailable {
-    var best: Reading?
+    var expected: Reading?
+    var others: [Reading] = []
     var (heard, missing) = (0, 0)
-    for language in arguments.dropFirst() {
+    for (place, language) in arguments.dropFirst().enumerated() {
         do {
             let reading = try await read(source, in: language)
             heard += 1
-            if reading.confidence > (best?.confidence ?? 0) {
-                best = reading
+            if place == 0 {
+                expected = reading
+            } else {
+                others.append(reading)
             }
         } catch is NoModel {
             missing += 1
@@ -111,7 +138,7 @@ if #available(macOS 26.0, *), SpeechTranscriber.isAvailable {
     guard heard > 0 else {
         missing > 0 ? fail("no-model", status: 4) : fail("failed")
     }
-    if let best = best, !best.text.isEmpty {
+    if let best = chosen(expected: expected, others: others), best.confidence > 0, !best.text.isEmpty {
         print(best.language)
         print(best.text)
     }

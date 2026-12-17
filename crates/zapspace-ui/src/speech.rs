@@ -20,21 +20,27 @@ use std::time::Duration;
 use sha2::{Digest as _, Sha256};
 
 /// The name the model is kept under.
-const FILE: &str = "ggml-small-q5_1.bin";
+const FILE: &str = "ggml-large-v3-turbo-q5_0.bin";
 
-/// Where it is brought from: the "small" model of Whisper, in five bits, as the authors of
-/// whisper.cpp publish it, at the revision this program was tried with.
+/// Where it is brought from: the "large-v3-turbo" model of Whisper, in five bits, as the
+/// authors of whisper.cpp publish it, at the revision this program was tried with. On
+/// people talking in Portuguese it gets half as many words wrong as the "small" one that
+/// came before it (see docs/MIDIA.md), for three times the file and four times the wait.
 const ADDRESS: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/\
-                       5359861c739e955e79d9a303bcbc70fb988958b1/ggml-small-q5_1.bin";
+                       5359861c739e955e79d9a303bcbc70fb988958b1/ggml-large-v3-turbo-q5_0.bin";
+
+/// The names earlier versions kept their model under. Nothing reads them any more: they
+/// are taken away when the model of this one arrives.
+const FORMER: [&str; 1] = ["ggml-small-q5_1.bin"];
 
 /// Who it is brought from, as the user is told.
 pub const HOST: &str = "huggingface.co";
 
 /// How big it is.
-pub const SIZE: u64 = 190_085_487;
+pub const SIZE: u64 = 574_041_195;
 
 /// What it is: anything else that arrives is thrown away.
-const SHA256: &str = "ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb";
+const SHA256: &str = "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2";
 
 /// Where the model is kept: in the folder of the program's data, `data`, unless
 /// `ZAPSPACE_WHISPER_MODEL` names a file of the user's own choosing.
@@ -151,7 +157,19 @@ pub fn bring(order: &Order) -> Result<(), Stopped> {
     }
     outcome?;
     std::fs::rename(&part, &order.file).map_err(|_| Trouble::Disk)?;
+    // A folder the user named is the user's: only the program's own is tidied.
+    if !named() {
+        forget_former(folder);
+    }
     Ok(())
+}
+
+/// Takes the model of an earlier version away from `folder`, where the program keeps its
+/// own: a file as big as that one is not left behind with nothing to read it.
+fn forget_former(folder: &Path) {
+    for name in FORMER {
+        let _ = std::fs::remove_file(folder.join(name));
+    }
 }
 
 fn download(part: &Path, bringing: &Bringing) -> Result<(), Stopped> {
@@ -263,6 +281,23 @@ mod tests {
         if !named() {
             assert_eq!(file(Path::new("/dados")), Path::new("/dados").join("fala").join(FILE));
         }
+    }
+
+    #[test]
+    fn the_model_of_an_earlier_version_is_taken_away_and_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let former = dir.path().join(FORMER[0]);
+        let model = dir.path().join(FILE);
+        let other = dir.path().join("outro.bin");
+        for file in [&former, &model, &other] {
+            std::fs::write(file, b"x").unwrap();
+        }
+        forget_former(dir.path());
+        assert!(!former.exists());
+        assert!(model.is_file() && other.is_file());
+        // With nothing to take away, nothing happens.
+        forget_former(dir.path());
+        assert!(!FORMER.contains(&FILE));
     }
 
     #[test]
