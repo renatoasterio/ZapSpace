@@ -255,6 +255,8 @@ const KINDS: &[EventKind] = &[
     EventKind::ConnectFailure,
     EventKind::StreamReplaced,
     EventKind::Messages,
+    // What only the phone was given, something to be seen a single time among it.
+    EventKind::UndecryptableMessage,
     EventKind::Receipt,
     EventKind::HistorySync,
     EventKind::SelfPushNameUpdated,
@@ -2856,6 +2858,13 @@ async fn mark_opened(client: &Client, chat: &Jid, message: &ReadTarget) {
 #[cfg(test)]
 mod tests {
     use super::{Again, again, answered, pointed_digits, send_options, tries_again, upright_turns};
+
+    /// The library hands over only the kinds it was asked for: what is seen once and
+    /// stayed on the phone comes as one of them, and unasked it would never be shown.
+    #[test]
+    fn what_stayed_on_the_phone_is_listened_for() {
+        assert!(super::KINDS.contains(&super::EventKind::UndecryptableMessage));
+    }
 
     #[test]
     fn a_send_the_connection_did_not_carry_is_tried_again_and_not_given_up_on() {
