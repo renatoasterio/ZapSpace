@@ -31,8 +31,8 @@ use zapspace_model::{AccountId, FetchError, Jid, MessageId};
 
 use crate::open::MediaKey;
 
-/// The languages a sound may be in. It is written down in each, and the one the recognizer
-/// was surest of is kept.
+/// The languages a sound may be in. The first is the one the sounds are expected in: the
+/// helpers keep it unless they hear another clearly, and more surely than it.
 pub const LANGUAGES: [&str; 2] = ["pt-BR", "en-US"];
 
 /// A program that writes sounds down.

@@ -46,7 +46,7 @@ pub async fn turn_down(command: Command, events: &mpsc::Sender<Event>) {
         Command::PostStatus { id, .. } | Command::PostStatusText { id, .. } => {
             let _ = events.send(Event::Rejected { chat: Jid::new(Jid::STATUS), id }).await;
         }
-        Command::Edit { chat, id, .. } | Command::Revoke { chat, id } => {
+        Command::Edit { chat, id, .. } | Command::Revoke { chat, id } | Command::Remove { chat, id, .. } => {
             let _ = events.send(Event::ChangeRefused { chat, id }).await;
         }
         Command::Fetch { reply, .. } => {

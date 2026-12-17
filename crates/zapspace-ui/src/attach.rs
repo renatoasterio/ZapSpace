@@ -35,8 +35,9 @@ use crate::format;
 use crate::open::{self, MediaKey};
 use crate::state::Msg;
 
-/// Most files in one sheet. More than that is a lot to look at, and to keep decoded.
-pub const MAX_ITEMS: usize = 10;
+/// Most files in one sheet: what a folder of photos of one occasion comes to. Each picture
+/// is kept decoded for its preview, so there has to be an end to it.
+pub const MAX_ITEMS: usize = 50;
 /// The longest side of the picture the sheet shows, in pixels.
 const PREVIEW_SIDE: u32 = 960;
 
@@ -1462,10 +1463,11 @@ mod tests {
     }
 
     #[test]
-    fn a_sheet_has_room_for_ten_files() {
+    fn a_sheet_has_room_for_fifty_files_and_no_more() {
         let work = tempfile::tempdir().unwrap();
         let mut attach = Attach::default();
-        let many = (0..12).map(|number| file(Path::new(&format!("/a/{number}.png")))).collect();
+        assert_eq!(MAX_ITEMS, 50);
+        let many = (0..MAX_ITEMS + 2).map(|number| file(Path::new(&format!("/a/{number}.png")))).collect();
         let staged = attach.stage(&target(), many, work.path()).unwrap();
         assert_eq!((staged.tasks.len(), staged.left_out), (MAX_ITEMS, 2));
         let more = attach.stage(&target(), vec![file(Path::new("/a/x.png"))], work.path()).unwrap();

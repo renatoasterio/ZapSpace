@@ -308,6 +308,16 @@ pub enum Command {
         chat: Jid,
         id: MessageId,
     },
+    /// Take a message out of this account's own copy of the chat, on every device of
+    /// the account; the others in the chat keep it. `author` is who wrote it, when it
+    /// was not this account, and `sent` when it was sent. Answered as [`Command::Edit`]
+    /// is, with [`Change::Removed`](zapspace_model::Change::Removed).
+    Remove {
+        chat: Jid,
+        id: MessageId,
+        author: Option<Jid>,
+        sent: Timestamp,
+    },
     /// Answer a message with an emoji, or, with none, take the answer back. `author` is
     /// who wrote the message, when it was not this account. Answered like an edit: by
     /// [`Event::Changes`] or [`Event::ChangeRefused`].

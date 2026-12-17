@@ -97,7 +97,7 @@ O Mac é o sistema de origem e o mais completo. O que muda nos outros:
 | **Câmera e H.264 das ligações** | AVFoundation e VideoToolbox | Auxiliar `zapspace-webcam` (Media Foundation e OpenH264) | Auxiliar `zapspace-webcam` (Video4Linux2 e OpenH264) |
 | **Enviar vídeo** | Convertido para o formato do WhatsApp | Vai como vídeo se já for MP4 (H.264) e couber no limite; senão, como documento | Igual ao Windows |
 | **Vídeo recebido** | Toca dentro da janela | Abre no player do sistema | Abre no player do sistema |
-| **Transcrição de áudio** | Reconhecimento de fala do macOS 26 ou mais novo; num macOS anterior, como no Windows | Auxiliar `zapspace-whisper` (whisper.cpp), com um modelo de fala de 181 MB baixado uma vez | Igual ao Windows |
+| **Transcrição de áudio** | Reconhecimento de fala do macOS 26 ou mais novo; num macOS anterior, como no Windows | Auxiliar `zapspace-whisper` (whisper.cpp), com um modelo de fala de 547 MB baixado uma vez | Igual ao Windows |
 | **Notificações** | Do próprio ZapSpace; o clique abre a conversa | Do Windows; a barra de tarefas pisca | Do sistema; o clique abre a conversa |
 | **Atalhos** | **⌘** | **Ctrl** no lugar de **⌘** | **Ctrl** no lugar de **⌘** |
 
@@ -184,7 +184,7 @@ cargo build --release --locked -p zapspace-ui -p zapspace-webcam -p zapspace-whi
 ```
 
 ```bash
-packaging/linux/build-deb.sh 1.1.1 target/release target/installer
+packaging/linux/build-deb.sh 1.2.0 target/release target/installer
 ```
 
 ### Vincular um número do WhatsApp

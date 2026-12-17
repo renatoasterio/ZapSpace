@@ -37,6 +37,10 @@ pub struct AccountRecord {
     /// they are: lists from before there was a choice have it off.
     #[serde(default, skip_serializing_if = "is_off")]
     pub transcribe: bool,
+    /// Whether the messages that arrive for this number are not told of. Written only when
+    /// they are not: lists from before there was a choice tell of them.
+    #[serde(default, skip_serializing_if = "is_off")]
+    pub quiet: bool,
 }
 
 fn is_off(on: &bool) -> bool {
@@ -126,6 +130,17 @@ impl Registry {
         Ok(true)
     }
 
+    /// Has the messages that arrive for an account told of (a banner, a sound), or not any
+    /// more. `false` when there is no such account.
+    pub fn set_quiet(&mut self, id: AccountId, quiet: bool) -> Result<bool, CoreError> {
+        let Some(record) = self.accounts.iter_mut().find(|record| record.id == id) else {
+            return Ok(false);
+        };
+        record.quiet = quiet;
+        self.save()?;
+        Ok(true)
+    }
+
     /// Writes a temporary file, flushes it, and renames it over the real one,
     /// so a crash leaves either the old list or the new one, never half.
     fn save(&self) -> Result<(), CoreError> {
@@ -174,6 +189,7 @@ mod tests {
             channel: Channel::WhatsApp,
             sound: None,
             transcribe: false,
+            quiet: false,
         }
     }
 
@@ -277,6 +293,29 @@ mod tests {
         assert!(registry.set_transcribe(id, false).unwrap());
         assert!(!fs::read_to_string(&path).unwrap().contains("transcribe"));
         assert!(!registry.set_transcribe(AccountId::from_u128(8), true).unwrap());
+    }
+
+    #[test]
+    fn a_number_left_quiet_is_kept_so_and_an_older_list_tells_of_its_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("accounts.json");
+        let id = AccountId::from_u128(7);
+        let mut registry = Registry::load(&path).unwrap();
+        registry.add(record(7, "Empresa")).unwrap();
+        registry.add(record(9, "Pessoal")).unwrap();
+        // Told of, the list is written as it was before there was a choice.
+        assert!(!fs::read_to_string(&path).unwrap().contains("quiet"));
+        assert!(registry.set_quiet(id, true).unwrap());
+        let kept = Registry::load(&path).unwrap();
+        assert_eq!(kept.accounts().iter().map(|record| record.quiet).collect::<Vec<_>>(), [true, false]);
+        // The other choices of the account are not touched by it, nor it by them.
+        assert!(registry.set_transcribe(id, true).unwrap());
+        assert!(registry.update(id, "Vendas", Rgb(4, 5, 6)).unwrap());
+        let kept = Registry::load(&path).unwrap();
+        assert!(kept.accounts()[0].quiet && kept.accounts()[0].transcribe);
+        assert!(registry.set_quiet(id, false).unwrap());
+        assert!(!fs::read_to_string(&path).unwrap().contains("quiet"));
+        assert!(!registry.set_quiet(AccountId::from_u128(8), true).unwrap());
     }
 
     #[test]

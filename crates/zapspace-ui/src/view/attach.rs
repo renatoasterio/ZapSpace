@@ -44,6 +44,9 @@ pub struct State {
     textures: HashMap<u64, TextureHandle>,
     /// The file whose caption has had the cursor put in it.
     focused_for: Option<u64>,
+    /// The file the strip of small pictures was last brought to: with more files than fit
+    /// across the sheet, the one on show is not left out of sight.
+    strip_at: Option<u64>,
     /// The list of people open over the caption, while an "@" word is written for a group.
     point: Option<Pointing>,
     /// The "@" whose list the user closed: it stays closed while that word is written.
@@ -74,6 +77,7 @@ pub fn show(ctx: &Context, model: &mut Model, state: &mut State) -> Outcome {
         None => {
             state.textures.clear();
             state.focused_for = None;
+            state.strip_at = None;
             state.point = None;
             state.point_closed = None;
             return Outcome::Stay;
@@ -579,7 +583,7 @@ fn pill(
 fn strip(
     ui: &mut Ui,
     sheet: &Sheet,
-    state: &State,
+    state: &mut State,
     palette: &Palette,
     accent: Color32,
 ) -> (Option<usize>, Option<usize>) {
@@ -606,6 +610,10 @@ fn strip(
                     }
                 }
                 let selected = index == sheet.current;
+                if selected && state.strip_at != Some(item.id) {
+                    state.strip_at = Some(item.id);
+                    response.scroll_to_me(Some(Align::Center));
+                }
                 if selected {
                     painter.rect_stroke(rect.expand(1.5), 11.5, Stroke::new(2.5, accent), egui::StrokeKind::Outside);
                 } else if !response.hovered() {

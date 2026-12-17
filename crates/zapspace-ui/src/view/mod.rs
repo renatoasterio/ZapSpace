@@ -146,6 +146,7 @@ impl ZapApp {
         model.pretend_sound |= options.play.is_some();
         model.chimes.quiet = options.play.is_some();
         model.calls_silent = crate::theme::silent_calls();
+        model.messages_silent = crate::theme::silent_messages();
         Self {
             model,
             inbox,
@@ -346,6 +347,7 @@ impl ZapApp {
             // The key first leaves what is being done in the conversation.
             || self.model.picked.is_some()
             || self.model.revoke_asked.is_some()
+            || self.model.remove_asked.is_some()
             || self.model.reached.is_some()
             || self.model.service.alert.is_some()
             || self.model.service.open_asked.is_some()
@@ -494,6 +496,8 @@ impl eframe::App for ZapApp {
                 Some(rail::Action::Settings(index)) => self.dialogs.settings(&mut self.model, index),
                 Some(rail::Action::Remove(index)) => self.dialogs.remove(&self.model, index),
                 Some(rail::Action::Broken(index)) => self.dialogs.broken(&self.model, index),
+                Some(rail::Action::Quiet(index, quiet)) => self.model.set_quiet(index, quiet),
+                Some(rail::Action::QuietAll(quiet)) => self.model.set_messages_silent(quiet),
                 None => {}
             }
 

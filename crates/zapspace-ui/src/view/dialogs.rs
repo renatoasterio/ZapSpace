@@ -118,6 +118,8 @@ pub struct Dialogs {
     /// Whether the sounds that arrive for the account added or edited are written down by
     /// themselves.
     transcribe: bool,
+    /// Whether the messages that arrive for the account edited are told of.
+    notify: bool,
     /// Also take this device off the phone's linked devices when removing.
     unlink: bool,
     /// The user ticked that an account that did not open is to be removed all the same.
@@ -184,6 +186,8 @@ enum Outcome {
     Folder(usize, zapspace_core::FolderChange),
     /// Let calls ring when they arrive, or make them arrive silently.
     SilentCalls(bool),
+    /// Tell of the messages that arrive (a banner, a sound), or of none, whatever the number.
+    SilentMessages(bool),
     /// Bring the model the recognizer reads.
     BringSpeech,
     /// Give its bringing up.
@@ -214,6 +218,7 @@ impl Default for Dialogs {
             color: ACCOUNT_COLORS[0],
             chime: Chime::default(),
             transcribe: false,
+            notify: true,
             unlink: false,
             sure: false,
             focus_name: false,
@@ -283,6 +288,7 @@ impl Dialogs {
         self.wheel.close();
         self.chime = Chime::from_word(account.profile.sound.as_deref());
         self.transcribe = account.profile.transcribe;
+        self.notify = !account.profile.quiet;
         self.focus_name = true;
     }
 
@@ -526,9 +532,11 @@ impl Dialogs {
                 model.chimes.play(chime);
             }
             Outcome::SilentCalls(silent) => model.set_calls_silent(silent),
+            Outcome::SilentMessages(silent) => model.set_messages_silent(silent),
             Outcome::Save(tab) => {
                 model.set_appearance(tab, self.label.trim(), self.color);
                 model.set_chime(tab, self.chime);
+                model.set_quiet(tab, !self.notify);
                 // Left as it is where it is not offered: the choice was not on screen.
                 if model.scribe.can() {
                     model.set_transcribe(tab, self.transcribe);
@@ -1633,6 +1641,7 @@ impl Dialogs {
         let name = self.name_field(ui, palette);
         self.color_field(ui, palette);
         let heard = self.chime_field(ui, palette);
+        self.notify_field(ui, model, palette);
         self.transcribe_field(ui, model, palette);
         ui.add_space(8.0);
         let ready = !self.label.trim().is_empty();
@@ -1784,6 +1793,24 @@ impl Dialogs {
 }
 
 impl Dialogs {
+    /// Whether the messages that arrive for the account are told of: a banner and a sound.
+    fn notify_field(&mut self, ui: &mut Ui, model: &Model, palette: &Palette) {
+        field_label(ui, palette, "Notificações");
+        let accent = account_color(self.color);
+        let about = if model.messages_silent {
+            "Desligadas para todas as contas, em Contas."
+        } else {
+            "Desligado, chegam sem aviso do sistema e sem som."
+        };
+        egui::Frame::new().fill(palette.raised).corner_radius(14).inner_margin(egui::Margin::symmetric(14, 4)).show(
+            ui,
+            |ui| {
+                switch_line(ui, palette, accent, "Avisar das mensagens desta conta", about, &mut self.notify);
+            },
+        );
+        ui.add_space(6.0);
+    }
+
     /// Whether the voice notes and audios that arrive for the account are written down by
     /// themselves. Nothing is shown where sounds cannot be written down at all.
     fn transcribe_field(&mut self, ui: &mut Ui, model: &Model, palette: &Palette) {
@@ -2368,6 +2395,26 @@ fn manage_list(ui: &mut Ui, model: &Model, palette: &Palette, update_asked: &mut
             outcome = chosen;
         }
         ui.add_space(8.0);
+    }
+    ui.add_space(8.0);
+    field_label(ui, palette, "Mensagens");
+    // For every number at once; one number is left quiet in its own menu, or where it is edited.
+    let mut told = !model.messages_silent;
+    egui::Frame::new().fill(palette.raised).corner_radius(14).inner_margin(egui::Margin::symmetric(14, 4)).show(
+        ui,
+        |ui| {
+            switch_line(
+                ui,
+                palette,
+                palette.accent,
+                "Avisar quando chegar mensagem",
+                "Desligado, nenhuma conta mostra aviso do sistema nem toca som.",
+                &mut told,
+            );
+        },
+    );
+    if told == model.messages_silent {
+        outcome = Outcome::SilentMessages(!told);
     }
     ui.add_space(8.0);
     field_label(ui, palette, "Ligações");

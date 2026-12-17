@@ -23,6 +23,13 @@ env:
   # OpenSSL (for SQLCipher) is configured by a Perl script that needs a native Windows
   # Perl, not the one Git for Windows brings along.
   OPENSSL_SRC_PERL: C:\Strawberry\perl\bin\perl.exe
+  # whisper.cpp (the transcription of audio) is compiled by CMake through the `cmake`
+  # crate, which with Visual Studio writes the compiler's options of a release build
+  # itself and leaves the optimisation out of them: the recognizer came out some twenty
+  # times slower than on Linux (5 minutes for 11 seconds of speech on this runner). These
+  # are CMake's own options for a release build, which whisper-rs-sys hands over as given.
+  CMAKE_C_FLAGS_RELEASE: /MD /O2 /Ob2 /DNDEBUG
+  CMAKE_CXX_FLAGS_RELEASE: /MD /O2 /Ob2 /DNDEBUG
 
 jobs:
   build:

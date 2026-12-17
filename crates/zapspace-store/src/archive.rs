@@ -1045,6 +1045,9 @@ impl Archive {
     /// Taking a message back removes everything it was: its text, its place in
     /// the search, the facts and preview of its attachment and the keys to
     /// download it. The row stays, as a mark that something was there.
+    ///
+    /// The exception is [`Change::Removed`], which is the account clearing its own
+    /// copy: any message may go, and no mark is left.
     pub fn apply_change(&self, change: &MessageChange) -> Result<bool, StoreError> {
         let mut conn = self.write();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1060,6 +1063,17 @@ impl Archive {
         let Some((seq, sender, from_me, kind, body, extra, was_edited)) = found else {
             return Ok(false);
         };
+        // The account's own copy is the account's to thin out, whoever wrote the message
+        // and whatever became of it: the row goes, and all that hangs from it.
+        if change.change == Change::Removed {
+            if !change.by_me {
+                return Ok(false);
+            }
+            tx.prepare_cached("DELETE FROM message WHERE seq = ?1")?.execute([seq])?;
+            summarize_chat(&tx, &change.chat)?;
+            tx.commit()?;
+            return Ok(true);
+        }
         // The service's own totals: they replace what was kept, whoever is told to have asked.
         if let Change::ReactionsSet(totals) = &change.change {
             if reactions_from(packed_reactions(&tx, seq)?.as_deref()) == sorted(totals) {
@@ -1153,7 +1167,7 @@ impl Archive {
                 tx.prepare_cached("UPDATE message SET body = ?2, extra = ?3, edited = ?4 WHERE seq = ?1")?
                     .execute((seq, text, now, edited))?;
             }
-            Change::Reacted(_) | Change::ReactionsSet(_) | Change::Seen(_) => return Ok(false),
+            Change::Reacted(_) | Change::ReactionsSet(_) | Change::Seen(_) | Change::Removed => return Ok(false),
             Change::Revoked => erase(&tx, seq)?,
         }
         summarize_chat(&tx, &change.chat)?;
@@ -4065,6 +4079,34 @@ mod tests {
         assert_eq!((gone.message.kind, gone.message.text, gone.message.media), (MessageKind::Revoked, None, None));
         assert_eq!(archive.thumbnail(gone.seq).unwrap(), None);
         assert!(archive.search("contrato", None, 10).unwrap().is_empty(), "neither its words nor its file name");
+    }
+
+    #[test]
+    fn a_message_taken_out_of_this_account_leaves_nothing_whoever_wrote_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = Archive::open(&dir.path().join("a.db"), &key()).unwrap();
+        let alice = Jid::new(ALICE);
+        let mut got = text(ALICE, "T1", 100, false, "segredo dela");
+        got.raw = Some(b"keys".to_vec());
+        archive.ingest(Origin::Live, &[got, text(ALICE, "T2", 200, true, "resposta minha")]).unwrap();
+        archive.ingest(Origin::Live, &[text(ALICE, "T3", 300, false, "por último")]).unwrap();
+
+        // Only the account clears its own copy: nobody else can ask for it.
+        assert!(!archive.apply_change(&change(ALICE, "T1", ALICE, false, Change::Removed)).unwrap());
+        // Hers and ours go alike, without a mark; what is not there changes nothing.
+        for id in ["T1", "T2"] {
+            assert!(archive.apply_change(&change(ALICE, id, ALICE, true, Change::Removed)).unwrap());
+            assert!(archive.message(&alice, &MessageId::new(id)).unwrap().is_none());
+            assert!(!archive.apply_change(&change(ALICE, id, ALICE, true, Change::Removed)).unwrap());
+        }
+        assert!(archive.search("segredo", None, 10).unwrap().is_empty());
+        assert!(archive.search("resposta", None, 10).unwrap().is_empty());
+        // One taken back for everyone goes too, mark and all; the list shows what is left.
+        assert!(archive.apply_change(&change(ALICE, "T3", ALICE, false, Change::Revoked)).unwrap());
+        assert_eq!(archive.chat(&alice).unwrap().unwrap().last_kind, MessageKind::Revoked);
+        assert!(archive.apply_change(&change(ALICE, "T3", ALICE, true, Change::Removed)).unwrap());
+        assert!(archive.message(&alice, &MessageId::new("T3")).unwrap().is_none());
+        assert_eq!(archive.chat(&alice).unwrap().unwrap().last_text, None);
     }
 
     #[test]

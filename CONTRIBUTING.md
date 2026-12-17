@@ -13,7 +13,7 @@ Obrigado pelo interesse. Este guia diz o que o projeto aceita e como deixar uma 
 Dá para desenvolver nos três sistemas. Em todos: Rust 1.95 ou mais novo, CMake e a `libclang` (o `bindgen` lê com ela os cabeçalhos do whisper.cpp, da transcrição de áudio).
 
 - **macOS:** as ferramentas de linha de comando do Xcode (que trazem a `libclang`) e `brew install cmake`.
-- **Windows:** as ferramentas de compilação do Visual Studio (MSVC), Perl e o LLVM (`winget install LLVM.LLVM`).
+- **Windows:** as ferramentas de compilação do Visual Studio (MSVC), Perl e o LLVM (`winget install LLVM.LLVM`). Para uma compilação `--release`, defina antes `CMAKE_C_FLAGS_RELEASE` e `CMAKE_CXX_FLAGS_RELEASE` como `/MD /O2 /Ob2 /DNDEBUG` (como faz `.github/workflows/windows.yml`): sem elas o whisper.cpp sai sem otimização e a transcrição fica umas vinte vezes mais lenta.
 - **Linux (Ubuntu, Debian):** os pacotes listados em [README](README.md#linux).
 
 **Os três sistemas são premissa.** Todo recurso tem que funcionar no macOS, no Windows e no Linux: nenhum entra com "não há" em um deles. Quando o caminho de um sistema não serve aos outros (um framework da Apple, por exemplo), o recurso ganha um caminho para cada um, com o mesmo comportamento na janela, e o empacotamento e a CI dos três acompanham.

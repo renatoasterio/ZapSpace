@@ -242,6 +242,7 @@ impl Workspace {
             channel,
             sound: None,
             transcribe: false,
+            quiet: false,
         };
         lock(&self.inner.state).registry.add(record.clone())?;
 
@@ -339,6 +340,17 @@ impl Workspace {
         let handle = self.account(id).ok_or(CoreError::NoSuchAccount)?;
         lock(&self.inner.state).registry.set_transcribe(id, on)?;
         let profile = handle.shared.change_profile(|profile| profile.transcribe = on);
+        self.inner.emit(Event::ProfileChanged(profile));
+        Ok(())
+    }
+
+    /// Has the messages that arrive for an account told of, or not any more. It is kept
+    /// with the label and the colour. The messages become an [`Event::Notify`] either way:
+    /// whether a banner and a sound are made of it is the window's to see to.
+    pub fn set_quiet(&self, id: AccountId, quiet: bool) -> Result<(), CoreError> {
+        let handle = self.account(id).ok_or(CoreError::NoSuchAccount)?;
+        lock(&self.inner.state).registry.set_quiet(id, quiet)?;
+        let profile = handle.shared.change_profile(|profile| profile.quiet = quiet);
         self.inner.emit(Event::ProfileChanged(profile));
         Ok(())
     }
@@ -481,6 +493,7 @@ fn load_profile(record: &AccountRecord, archive: &Archive) -> AccountProfile {
         business: meta("profile.business").as_deref() == Some("1"),
         sound: record.sound.clone(),
         transcribe: record.transcribe,
+        quiet: record.quiet,
         address: meta("profile.address").map(zapspace_model::Jid::from),
     }
 }

@@ -13,8 +13,9 @@
 //!
 //! Nothing of the sound or of the words leaves the computer with either.
 //!
-//! A sound does not say which language it is in: the helper chooses among the
-//! languages asked for the one the recognizer is surest of.
+//! A sound does not say which language it is in. The first of the languages asked
+//! for is the one it is expected in: the helper keeps it unless the recognizer
+//! hears another clearly, and more surely than it.
 
 use std::ffi::OsStr;
 use std::fmt;
@@ -61,8 +62,8 @@ pub enum TranscribeError {
 }
 
 /// Writes down what is said in `sound` (a WAV, or anything else the system reads), in
-/// whichever of `languages` it is spoken. `None` when no speech was recognized: music,
-/// noise, silence.
+/// whichever of `languages` it is spoken; the first is the one it is expected in. `None`
+/// when no speech was recognized: music, noise, silence.
 ///
 /// `helper` is the program that does it, and `model` the file it reads, for the one that
 /// has none of its own (`zapspace-whisper`). It blocks for as long as the sound takes: call

@@ -567,6 +567,9 @@ pub enum Change {
     Edited(String),
     /// It was taken back, for everyone.
     Revoked,
+    /// The account took it out of its own copy of the chat, whoever wrote it: the
+    /// others keep theirs. Nothing of it stays here, not even a mark.
+    Removed,
     /// Somebody (not necessarily the author) answered it with an emoji, or, with `None`,
     /// took their emoji back. One person has one reaction on a message.
     Reacted(Option<String>),
@@ -596,6 +599,7 @@ impl fmt::Debug for Change {
         f.write_str(match self {
             Self::Edited(_) => "Edited",
             Self::Revoked => "Revoked",
+            Self::Removed => "Removed",
             Self::Reacted(_) => "Reacted",
             Self::Rewritten { .. } => "Rewritten",
             Self::ReactionsSet(_) => "ReactionsSet",

@@ -35,6 +35,10 @@ pub enum Action {
     /// Say why the account at this position among the ones that did not open is not
     /// working, and offer to remove it.
     Broken(usize),
+    /// Stop telling of the messages of the account at this position, or tell of them again.
+    Quiet(usize, bool),
+    /// The same, for every account at once.
+    QuietAll(bool),
 }
 
 pub fn show(ui: &mut Ui, model: &mut Model) -> Option<Action> {
@@ -55,8 +59,12 @@ pub fn show(ui: &mut Ui, model: &mut Model) -> Option<Action> {
         .auto_shrink([false, false])
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
         .show(&mut accounts_ui, |ui| {
-            if all_accounts(ui, model, &palette).clicked() {
+            let (all, menu) = all_accounts(ui, model, &palette);
+            if all.clicked() {
                 go = Some(Scope::All);
+            }
+            if let Some(chosen) = menu {
+                action = Some(chosen);
             }
             for index in 0..model.tabs.len() {
                 let (response, menu) = account(ui, model, index, &palette);
@@ -158,7 +166,7 @@ fn selection_ring(ui: &Ui, tile: Rect, color: Color32) {
 }
 
 /// The tile that stands for every account at once.
-fn all_accounts(ui: &mut Ui, model: &Model, palette: &Palette) -> Response {
+fn all_accounts(ui: &mut Ui, model: &Model, palette: &Palette) -> (Response, Option<Action>) {
     let selected = model.scope == Scope::All;
     let (response, tile) = item(ui, selected, palette, palette.text);
     response.widget_info(|| WidgetInfo::selected(Role::Tab, true, selected, "Todas as contas"));
@@ -174,12 +182,40 @@ fn all_accounts(ui: &mut Ui, model: &Model, palette: &Palette) -> Response {
         if unread > 0 {
             badge(ui, tile, unread, palette);
         }
+        if model.messages_silent {
+            quiet_mark(ui, tile, palette);
+        }
     }
-    response.on_hover_text(match model.unread_chats() {
+    let mut about = match model.unread_chats() {
         0 => "Todas as contas".to_owned(),
         1 => "Todas as contas\n1 conversa não lida".to_owned(),
         count => format!("Todas as contas\n{count} conversas não lidas"),
-    })
+    };
+    if model.messages_silent {
+        about.push_str("\nNotificações desligadas em todas as contas");
+    }
+    let response = response.on_hover_text(about);
+    let mut chosen = None;
+    menu::context(&response, palette, menu::WIDE, |ui| {
+        let (icon, words) = if model.messages_silent {
+            (Icon::Bell, "Ativar notificações de todas as contas")
+        } else {
+            (Icon::Muted, "Silenciar notificações de todas as contas")
+        };
+        if menu::item(ui, palette, icon, words) {
+            chosen = Some(Action::QuietAll(!model.messages_silent));
+            ui.close();
+        }
+    });
+    (response, chosen)
+}
+
+/// The mark of a tile whose messages are not told of: a struck bell at the corner the
+/// other marks leave free.
+fn quiet_mark(ui: &Ui, tile: Rect, palette: &Palette) {
+    let mark = tile.left_top() + vec2(2.0, 2.0);
+    ui.painter().circle_filled(mark, 9.0, palette.rail);
+    icons::draw(ui.painter(), mark, 12.0, Icon::Muted, palette.weak);
 }
 
 /// The tile of an account that did not open: faded, with a red mark. A click says why.
@@ -241,8 +277,11 @@ fn account(ui: &mut Ui, model: &Model, index: usize, palette: &Palette) -> (Resp
             ui.painter().circle_filled(mark, 9.0, palette.rail);
             super::brand::draw(ui.painter(), mark, 14.0, tab.profile.channel);
         }
+        if tab.profile.quiet || model.messages_silent {
+            quiet_mark(ui, tile, palette);
+        }
     }
-    let response = response.on_hover_text(hover_text(tab));
+    let response = response.on_hover_text(hover_text(tab, model.messages_silent));
     let mut chosen = None;
     menu::context(&response, palette, menu::NARROW, |ui| {
         if !tab.link.is_online() && menu::item(ui, palette, Icon::Play, "Conectar") {
@@ -255,6 +294,15 @@ fn account(ui: &mut Ui, model: &Model, index: usize, palette: &Palette) -> (Resp
             ui.close();
         }
         menu::rule(ui, palette);
+        let (icon, words) = if tab.profile.quiet {
+            (Icon::Bell, "Ativar notificações")
+        } else {
+            (Icon::Muted, "Silenciar notificações")
+        };
+        if menu::item(ui, palette, icon, words) {
+            chosen = Some(Action::Quiet(index, !tab.profile.quiet));
+            ui.close();
+        }
         if tab.profile.channel.caps().remote_settings
             && menu::item(ui, palette, Icon::Gear, "Configurações do WhatsApp…")
         {
@@ -294,7 +342,7 @@ fn badge(ui: &Ui, tile: Rect, count: u32, palette: &Palette) {
     paint::pill(painter, pos2(tile.right() + 8.0, tile.top() + 6.0), &text, palette.alert, Color32::WHITE);
 }
 
-fn hover_text(tab: &AccountTab) -> String {
+fn hover_text(tab: &AccountTab, all_quiet: bool) -> String {
     let mut text = tab.profile.label.clone();
     if tab.profile.channel != zapspace_model::Channel::WhatsApp {
         text.push('\n');
@@ -311,6 +359,11 @@ fn hover_text(tab: &AccountTab) -> String {
     });
     if tab.unread.chats > 0 {
         text.push_str(&format!("\n{} conversa(s) não lida(s), {} mensagem(ns)", tab.unread.chats, tab.unread.messages));
+    }
+    if all_quiet {
+        text.push_str("\nNotificações desligadas em todas as contas");
+    } else if tab.profile.quiet {
+        text.push_str("\nNotificações desligadas");
     }
     text
 }

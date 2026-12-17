@@ -8149,7 +8149,7 @@ dependencies = [
 
 [[package]]
 name = "zapspace-cli"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "qrcode",
  "tempfile",
@@ -8166,7 +8166,7 @@ dependencies = [
 
 [[package]]
 name = "zapspace-core"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "async-channel",
  "dbus-secret-service-keyring-store",
@@ -8190,7 +8190,7 @@ dependencies = [
 
 [[package]]
 name = "zapspace-editor"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "ab_glyph",
  "image",
@@ -8200,7 +8200,7 @@ dependencies = [
 
 [[package]]
 name = "zapspace-media"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "fastrand",
  "image",
@@ -8213,7 +8213,7 @@ dependencies = [
 
 [[package]]
 name = "zapspace-model"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -8223,7 +8223,7 @@ dependencies = [
 
 [[package]]
 name = "zapspace-store"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "libsqlite3-sys",
  "rusqlite",
@@ -8236,7 +8236,7 @@ dependencies = [
 
 [[package]]
 name = "zapspace-tg"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "aes 0.8.4",
  "async-channel",
@@ -8262,7 +8262,7 @@ dependencies = [
 
 [[package]]
 name = "zapspace-ui"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "async-channel",
  "cpal",
@@ -8295,7 +8295,7 @@ dependencies = [
 
 [[package]]
 name = "zapspace-wa"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "async-channel",
  "diesel",
@@ -8311,7 +8311,7 @@ dependencies = [
 
 [[package]]
 name = "zapspace-webcam"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "image",
  "linuxvideo",
@@ -8321,7 +8321,7 @@ dependencies = [
 
 [[package]]
 name = "zapspace-whisper"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "symphonia",
  "whisper-rs",

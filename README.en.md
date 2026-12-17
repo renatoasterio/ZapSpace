@@ -95,7 +95,7 @@ The Mac is where the app started and is the most complete. What changes on the o
 | **Camera and H.264 of calls** | AVFoundation and VideoToolbox | `zapspace-webcam` helper (Media Foundation and OpenH264) | `zapspace-webcam` helper (Video4Linux2 and OpenH264) |
 | **Sending a video** | Converted to WhatsApp's format | Goes as a video when it is already MP4 (H.264) and fits the limit; otherwise as a document | Same as Windows |
 | **A video received** | Plays inside the window | Opens in the system's player | Opens in the system's player |
-| **Audio transcription** | Speech recognition of macOS 26 or later; on an earlier macOS, as on Windows | `zapspace-whisper` helper (whisper.cpp), with a 181 MB speech model downloaded once | Same as Windows |
+| **Audio transcription** | Speech recognition of macOS 26 or later; on an earlier macOS, as on Windows | `zapspace-whisper` helper (whisper.cpp), with a 547 MB speech model downloaded once | Same as Windows |
 | **Notifications** | ZapSpace's own; a click opens the chat | Windows'; the taskbar button flashes | The system's; a click opens the chat |
 | **Shortcuts** | **⌘** | **Ctrl** in place of **⌘** | **Ctrl** in place of **⌘** |
 
@@ -182,7 +182,7 @@ cargo build --release --locked -p zapspace-ui -p zapspace-webcam -p zapspace-whi
 ```
 
 ```bash
-packaging/linux/build-deb.sh 1.1.1 target/release target/installer
+packaging/linux/build-deb.sh 1.2.0 target/release target/installer
 ```
 
 ### Link a WhatsApp number

@@ -21,6 +21,18 @@ const LONGEST: usize = 3 * 60 * 60 * RATE as usize;
 /// Under this, at its loudest, a sound is silence: about -54 dB of full scale.
 const QUIET: f32 = 0.002;
 
+/// The stretches a sound is cut into to see how its loudness goes: a twentieth of a second.
+const STRETCH: usize = RATE as usize / 20;
+
+/// A sound shorter than this many stretches (a second and a half) is not judged by how its
+/// loudness goes: one "é" held from end to end is as even as a hum.
+const FEWEST: usize = 30;
+
+/// A sound whose loudness stays within this many decibels is not somebody speaking. Hiss,
+/// hum and tones stay within 4; people talking, with other voices and noise behind them,
+/// went over 8 in every recording measured (see docs/MIDIA.md).
+const EVEN: f32 = 4.0;
+
 /// Reads the sound at `path`. `None` when it is not a sound this program reads, or holds
 /// nothing.
 pub fn read(path: &Path) -> Option<Vec<f32>> {
@@ -32,6 +44,27 @@ pub fn read(path: &Path) -> Option<Vec<f32>> {
 /// Whether there is nothing to hear in `sound`: the recognizer makes words up for silence.
 pub fn is_silent(sound: &[f32]) -> bool {
     sound.iter().all(|sample| sample.abs() < QUIET)
+}
+
+/// Whether `sound` is as loud from end to end, as a hiss, a hum or a tone is and a voice
+/// never is: speech comes in syllables and pauses. The loudest and the quietest twentieth
+/// of the stretches are left out, so that one knock does not make a hum into speech.
+pub fn is_steady(sound: &[f32]) -> bool {
+    let mut loudness: Vec<f32> = sound
+        .as_chunks::<STRETCH>()
+        .0
+        .iter()
+        .map(|stretch| {
+            let power = stretch.iter().map(|sample| sample * sample).sum::<f32>() / STRETCH as f32;
+            10.0 * (power + 1e-12).log10()
+        })
+        .collect();
+    if loudness.len() < FEWEST {
+        return false;
+    }
+    loudness.sort_by(f32::total_cmp);
+    let at = |part: f32| loudness[((loudness.len() - 1) as f32 * part) as usize];
+    at(0.95) - at(0.10) < EVEN
 }
 
 /// Decodes the first track of sound in the file to one channel, at the rate it was recorded.
@@ -176,6 +209,38 @@ mod tests {
         assert_eq!(read(&kept("words.wav", b"these are words, not a sound")), None);
         assert_eq!(read(&kept("empty.wav", &wav(RATE, 1, &[]))), None);
         assert_eq!(read(Path::new("/nowhere/at/all.wav")), None);
+    }
+
+    #[test]
+    fn a_sound_as_loud_from_end_to_end_is_told_from_a_voice() {
+        let seconds = |count: f32| (RATE as f32 * count) as usize;
+        let hum: Vec<f32> =
+            (0..seconds(3.0)).map(|n| (n as f32 * 60.0 * std::f32::consts::TAU / RATE as f32).sin() * 0.1).collect();
+        assert!(is_steady(&hum));
+        // A hiss: no two samples alike, and as loud all along.
+        let mut seed = 7_u32;
+        let hiss: Vec<f32> = (0..seconds(3.0))
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 8) as f32 / (1 << 24) as f32 * 0.02 - 0.01
+            })
+            .collect();
+        assert!(is_steady(&hiss));
+        // One knock in it does not make it a voice.
+        let mut knocked = hiss.clone();
+        knocked[seconds(1.0)..seconds(1.05)].iter_mut().for_each(|sample| *sample *= 40.0);
+        assert!(is_steady(&knocked));
+
+        // Syllables: loud a fifth of a second, nearly quiet the next, over the same hiss.
+        let voice: Vec<f32> = hiss
+            .iter()
+            .enumerate()
+            .map(|(n, hiss)| if n / seconds(0.2) % 2 == 0 { hum[n] * 3.0 + hiss } else { *hiss })
+            .collect();
+        assert!(!is_steady(&voice));
+        // Too short to tell: it is left to the recognizer.
+        assert!(!is_steady(&hum[..seconds(1.0)]));
+        assert!(!is_steady(&[]));
     }
 
     #[test]

@@ -162,6 +162,29 @@ pub fn keep_silent_calls(silent: bool) {
     }
 }
 
+/// The file beside the look's that says messages arrive with no banner and no sound.
+fn silent_messages_file() -> Option<PathBuf> {
+    KEPT.get()?.as_ref().map(|file| file.with_file_name("mensagens-sem-aviso"))
+}
+
+/// Whether messages were left to arrive without being told of in the last run.
+pub fn silent_messages() -> bool {
+    silent_messages_file().is_some_and(|file| file.is_file())
+}
+
+/// Keeps for the next runs whether messages arrive without being told of.
+pub fn keep_silent_messages(silent: bool) {
+    let Some(file) = silent_messages_file() else {
+        return;
+    };
+    let kept = if silent { std::fs::write(&file, "1") } else { std::fs::remove_file(&file) };
+    if let Err(error) = kept
+        && (silent || error.kind() != std::io::ErrorKind::NotFound)
+    {
+        tracing::warn!(%error, "whether messages are told of could not be kept");
+    }
+}
+
 /// Changes the look of the window, now and for the next runs.
 pub fn set_look(ctx: &Context, look: Look) {
     use_look(ctx, look);

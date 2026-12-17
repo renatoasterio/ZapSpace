@@ -113,6 +113,27 @@ fn threads() -> usize {
     (all / 2).clamp(1, 8)
 }
 
+/// How sure the recognizer has to be that the sound is in a language other than the expected
+/// one for that language to be taken. Over a short "é" or a voice under noise its ear is
+/// spread thin over a hundred languages, and whichever of the ones asked for is a hair ahead
+/// says nothing: taken at its word, one sound in ten spoken in Portuguese was written down
+/// as English (measured on recordings of people talking). What really is in another
+/// language is heard as such almost without doubt: 0.97 and more.
+const CLEARLY_ANOTHER: f32 = 0.8;
+
+/// Which of `languages` the sound is taken to be in, given how sure the recognizer is of
+/// each (0 to 1), and that sureness. The first is the language the sounds are expected in:
+/// it is kept unless another is heard clearly, and more surely than it.
+fn pick(languages: &[String], sure: impl Fn(&str) -> f32) -> Option<(&str, f32)> {
+    let (expected, others) = languages.split_first()?;
+    let other = others.iter().max_by(|a, b| sure(a).total_cmp(&sure(b)));
+    let heard = match other {
+        Some(other) if sure(other) >= CLEARLY_ANOTHER && sure(other) > sure(expected) => other,
+        _ => expected,
+    };
+    Some((heard.as_str(), sure(heard)))
+}
+
 /// Which of `languages` the sound is in, by the recognizer's own ear, and how sure it is
 /// that the sound is in that language and no other (0 to 1). Speech in one of them is
 /// heard as such almost without doubt; music and noise are not.
@@ -124,14 +145,13 @@ fn language<'a>(
 ) -> Result<(&'a str, f32), Trouble> {
     state.pcm_to_mel(sound, threads).map_err(|_| Trouble::Failed)?;
     let (_, sureness) = state.lang_detect(0, threads).map_err(|_| Trouble::Failed)?;
-    let sure = |tag: &String| {
+    let sure = |tag: &str| {
         whisper_rs::get_lang_id(&short(tag))
             .and_then(|id| usize::try_from(id).ok())
             .and_then(|id| sureness.get(id).copied())
             .unwrap_or(0.0)
     };
-    let heard = languages.iter().max_by(|a, b| sure(a).total_cmp(&sure(b))).ok_or(Trouble::Failed)?;
-    Ok((heard.as_str(), sure(heard)))
+    pick(languages, sure).ok_or(Trouble::Failed)
 }
 
 /// Writes down the sound: the language it was taken to be in and the words, or `None` when
@@ -156,6 +176,12 @@ fn write_down(asked: &Asked) -> Result<Option<(String, String)>, Trouble> {
     let mut state = context.create_state().map_err(|_| Trouble::Failed)?;
     let threads = threads();
     let (tag, sure) = language(&mut state, &sound, &asked.languages, threads)?;
+    // A hiss, a hum or a tone, in which no language is heard: the recognizer would write
+    // an "Obrigado." for it all the same, as sure of it as of what people say, and the
+    // bigger models never say of a stretch that nobody speaks in it.
+    if sure < words::CLEAR && sound::is_steady(&sound) {
+        return Ok(None);
+    }
     let spoken = short(tag);
 
     // One guess at a time, not five side by side: on voices of people, clean and under
@@ -238,6 +264,35 @@ mod tests {
         assert_eq!(short("pt-BR"), "pt");
         assert_eq!(short("en_US"), "en");
         assert_eq!(short("EN"), "en");
+    }
+
+    #[test]
+    fn the_expected_language_is_kept_unless_another_is_heard_clearly() {
+        let languages = vec!["pt-BR".to_owned(), "en-US".to_owned()];
+        let heard = |pt: f32, en: f32| {
+            pick(&languages, |tag| if tag == "pt-BR" { pt } else { en }).map(|(tag, sure)| (tag.to_owned(), sure))
+        };
+        let (pt, en) = (|sure| Some(("pt-BR".to_owned(), sure)), |sure| Some(("en-US".to_owned(), sure)));
+        assert_eq!(heard(0.97, 0.01), pt(0.97));
+        assert_eq!(heard(0.002, 0.99), en(0.99));
+        // A short word under noise: the ear is spread over many languages, and a hair ahead says nothing.
+        assert_eq!(heard(0.14, 0.21), pt(0.14));
+        assert_eq!(heard(0.05, 0.79), pt(0.05));
+        assert_eq!(heard(0.05, 0.8), en(0.8));
+        // Clear, but no surer than the expected one.
+        assert_eq!(heard(0.9, 0.9), pt(0.9));
+
+        // One language asked for is the one there is; none is none.
+        assert_eq!(pick(&languages[1..], |_| 0.0), Some(("en-US", 0.0)));
+        assert_eq!(pick(&[], |_| 1.0), None);
+        // Of the others, the surest is the one weighed.
+        let three = vec!["pt-BR".to_owned(), "en-US".to_owned(), "es-ES".to_owned()];
+        let spanish = pick(&three, |tag| match tag {
+            "es-ES" => 0.92,
+            "en-US" => 0.85,
+            _ => 0.01,
+        });
+        assert_eq!(spanish, Some(("es-ES", 0.92)));
     }
 
     #[test]

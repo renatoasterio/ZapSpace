@@ -1202,7 +1202,8 @@ async fn changing_a_message_is_confirmed_by_the_account_itself_or_refused() {
         if edits == 1 { Ok(updates()) } else { Err(rpc(400, "MESSAGE_EDIT_TIME_EXPIRED")) }
     });
     wire.on(|request: &tl::functions::messages::DeleteMessages| {
-        assert!(request.revoke && request.id == [9]);
+        // Nine is taken back for everyone; eleven goes from this account only.
+        assert!(request.id == [9] && request.revoke || request.id == [11] && !request.revoke);
         Ok(affected())
     });
     wire.on(|request: &tl::functions::channels::DeleteMessages| {
@@ -1247,6 +1248,21 @@ async fn changing_a_message_is_confirmed_by_the_account_itself_or_refused() {
     run.tell(Command::Revoke { chat: news(), id: MessageId::new("100") }).await;
     assert!(matches!(run.until(changes_of).await[0].change, Change::Revoked));
     assert_eq!((run.wire.count("DeleteMessages"), 2), (2, 2));
+
+    // Out of this account only, whoever wrote it: where the service keeps a copy for each.
+    let remove = |chat: Jid| Command::Remove {
+        chat,
+        id: MessageId::new("11"),
+        author: Some(ana()),
+        sent: zapspace_model::Timestamp::from_millis(1),
+    };
+    run.tell(remove(ana())).await;
+    assert!(matches!(run.until(changes_of).await[0].change, Change::Removed));
+    assert_eq!(run.wire.count("DeleteMessages"), 3);
+    // A channel is one copy for everybody: nothing is asked of the service.
+    run.tell(remove(news())).await;
+    assert_eq!(run.until(refused).await, MessageId::new("11"));
+    assert_eq!(run.wire.count("DeleteMessages"), 3);
 
     let react = |emoji: Option<&str>| Command::React {
         chat: ana(),
@@ -1457,6 +1473,18 @@ async fn a_file_is_brought_and_its_proof_renewed_when_it_ran_out() {
         .filter(|name| name.starts_with("falhou"))
         .collect();
     assert!(left.is_empty(), "{left:?}");
+
+    // A line that breaks half way is tried once more; one that stays broken says so.
+    run.wire.file_errors.lock().unwrap().push("DROPPED");
+    let retried = run.folder.dir.path().join("outra vez.pdf");
+    let (command, answer) = fetch(&note, retried.clone(), MediaPart::Main);
+    run.tell(command).await;
+    assert_eq!(heard(answer).await, Ok(()));
+    assert_eq!(std::fs::read(&retried).unwrap(), b"pdf");
+    run.wire.file_errors.lock().unwrap().extend(["DROPPED", "DROPPED"]);
+    let (command, answer) = fetch(&note, failed.clone(), MediaPart::Main);
+    run.tell(command).await;
+    assert_eq!(heard(answer).await, Err(FetchError::Offline));
 
     // What has no file, or no such part, is said to have none.
     let (command, answer) = fetch(&Note { file: None, ..note.clone() }, failed.clone(), MediaPart::Main);
