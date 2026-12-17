@@ -17,7 +17,7 @@ use crate::peers::{GENERAL, dialog_id, input_channel, input_user};
 use crate::send::peer_of_dialog;
 use crate::session::Ctx;
 use crate::sync;
-use crate::wire::Wire;
+use crate::wire::{Wire, is_connection};
 
 pub async fn handle<W: Wire>(ctx: Arc<Ctx<W>>, command: Command) {
     let ctx = &*ctx;
@@ -43,6 +43,10 @@ pub async fn handle<W: Wire>(ctx: Arc<Ctx<W>>, command: Command) {
         Command::Revoke { chat, id } => {
             let done = revoke(ctx, &chat, &id).await;
             changed(ctx, chat, id, done.then_some(Change::Revoked)).await;
+        }
+        Command::Remove { chat, id, .. } => {
+            let done = remove(ctx, &chat, &id).await;
+            changed(ctx, chat, id, done.then_some(Change::Removed)).await;
         }
         Command::React { chat, id, emoji, .. } => {
             if react(ctx, &chat, &id, emoji.as_deref()).await {
@@ -193,6 +197,18 @@ async fn revoke<W: Wire>(ctx: &Ctx<W>, chat: &Jid, id: &MessageId) -> bool {
     }
 }
 
+/// Takes a message out of the account's own list, on every device of it. The service
+/// has this only for the conversations with people and the small groups: what is said
+/// in a big group or in a channel is one copy for everybody, and stays.
+async fn remove<W: Wire>(ctx: &Ctx<W>, chat: &Jid, id: &MessageId) -> bool {
+    let Some(number) = convert::number_of(id) else { return false };
+    if !matches!(chat.server(), Jid::TG_USER | Jid::TG_CHAT) || ctx.peer(chat).is_none() {
+        return false;
+    }
+    let request = tl::functions::messages::DeleteMessages { revoke: false, id: vec![number] };
+    ctx.wire.invoke(&request).await.is_ok()
+}
+
 async fn react<W: Wire>(ctx: &Ctx<W>, chat: &Jid, id: &MessageId, emoji: Option<&str>) -> bool {
     let (Some(peer), Some(number)) = (ctx.peer(chat), convert::number_of(id)) else { return false };
     let reaction =
@@ -258,6 +274,11 @@ async fn fetch<W: Wire>(ctx: &Ctx<W>, raw: &[u8], part: MediaPart, into: &Path) 
     partial.push(".part");
     let partial = Path::new(&partial);
     let mut outcome = ctx.wire.download(&file.remote(), partial).await;
+    if outcome.as_ref().is_err_and(is_connection) {
+        // A line that broke with the file half way: the next request makes another.
+        let _ = tokio::fs::remove_file(partial).await;
+        outcome = ctx.wire.download(&file.remote(), partial).await;
+    }
     if outcome.as_ref().is_err_and(|error| error.is("FILE_REFERENCE_*")) {
         let _ = tokio::fs::remove_file(partial).await;
         outcome = match renewed(ctx, &note).await {
@@ -277,7 +298,10 @@ async fn fetch<W: Wire>(ctx: &Ctx<W>, raw: &[u8], part: MediaPart, into: &Path) 
     match outcome {
         Ok(()) if moved => Ok(()),
         Ok(()) => Err(FetchError::Failed),
-        Err(error) => Err(fetch_error(&error)),
+        Err(error) => {
+            tracing::warn!(%error, photo = file.photo, dc = file.dc, "a file of Telegram could not be downloaded");
+            Err(fetch_error(&error))
+        }
     }
 }
 

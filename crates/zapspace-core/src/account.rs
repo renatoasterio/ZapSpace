@@ -640,6 +640,12 @@ impl AccountHandle {
         let _ = self.commands.send(Cmd::Change { chat: chat.clone(), id: id.clone(), change });
     }
 
+    /// Takes a message, sent or received, out of this account's own copy of the chat.
+    /// The others in the chat keep it. Answered as [`AccountHandle::revoke_message`] is.
+    pub fn remove_message(&self, chat: &Jid, id: &MessageId) {
+        let _ = self.commands.send(Cmd::Change { chat: chat.clone(), id: id.clone(), change: Change::Removed });
+    }
+
     /// Takes back, for everyone in the chat, a message this account sent. It works like
     /// [`AccountHandle::edit_message`]; what the message was is then erased here too.
     pub fn revoke_message(&self, chat: &Jid, id: &MessageId) {
@@ -1334,6 +1340,16 @@ impl Actor {
                     Change::Revoked => Some(Command::Revoke { chat: chat.clone(), id: id.clone() }),
                     // What a service says of a message: nothing the user can ask for.
                     Change::Rewritten { .. } | Change::ReactionsSet(_) | Change::Seen(_) => None,
+                    Change::Removed => {
+                        // The other devices find it by who wrote it and when.
+                        let (of, which) = (chat.clone(), id.clone());
+                        let found = self.blocking(move |archive| archive.message(&of, &which)).await;
+                        self.checked(found).flatten().map(|stored| {
+                            let sent = stored.message.timestamp;
+                            let author = (!stored.message.from_me).then_some(stored.message.sender);
+                            Command::Remove { chat: chat.clone(), id: id.clone(), author, sent }
+                        })
+                    }
                     Change::Reacted(emoji) => {
                         // The server wants to know whose message it is.
                         let (of, which) = (chat.clone(), id.clone());

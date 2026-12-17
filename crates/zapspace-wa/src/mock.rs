@@ -1482,6 +1482,10 @@ async fn on_command(
             let reply = own_change(server, chat, id, Change::Revoked);
             events.send(reply).await.ok()?;
         }
+        Command::Remove { chat, id, .. } => {
+            let reply = own_change(server, chat, id, Change::Removed);
+            events.send(reply).await.ok()?;
+        }
         Command::React { chat, id, emoji, author: _ } => {
             let reply = own_change(server, chat, id, Change::Reacted(emoji));
             events.send(reply).await.ok()?;

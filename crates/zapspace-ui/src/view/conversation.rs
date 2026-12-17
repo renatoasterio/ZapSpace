@@ -351,6 +351,7 @@ pub fn show(ui: &mut Ui, model: &mut Model, view: &mut View) -> Option<Action> {
     }
     messages(ui, model, view, &palette, &who);
     revoke_question(ui.ctx(), model, &palette);
+    remove_question(ui.ctx(), model, &palette);
     reached_sheet(ui.ctx(), model, &palette);
     extras::sheets(ui.ctx(), model, &palette, who.color);
     action
@@ -361,38 +362,78 @@ fn revoke_question(ctx: &egui::Context, model: &mut Model, palette: &Palette) {
     let Some(count) = model.revoke_asked.as_ref().map(Vec::len) else {
         return;
     };
+    let (title, detail) = if count == 1 {
+        (
+            "Apagar esta mensagem para todos?".to_owned(),
+            "Ela some desta conversa para você e para quem a recebeu. Não dá para desfazer.",
+        )
+    } else {
+        (
+            format!("Apagar {count} mensagens para todos?"),
+            "Elas somem desta conversa para você e para quem as recebeu. Não dá para desfazer.",
+        )
+    };
+    match erase_question(ctx, palette, "revoke-question", &title, detail, "Apagar para todos") {
+        Some(true) => model.confirm_revoke(),
+        Some(false) => model.revoke_asked = None,
+        None => {}
+    }
+}
+
+/// "Are you sure?", before messages go from this account only: they do not come back.
+fn remove_question(ctx: &egui::Context, model: &mut Model, palette: &Palette) {
+    let Some(count) = model.remove_asked.as_ref().map(Vec::len) else {
+        return;
+    };
+    let (title, detail) = if count == 1 {
+        (
+            "Apagar esta mensagem para você?".to_owned(),
+            "Ela some desta conversa só para você, em todos os seus aparelhos. As outras pessoas continuam \
+             com ela. Não dá para desfazer.",
+        )
+    } else {
+        (
+            format!("Apagar {count} mensagens para você?"),
+            "Elas somem desta conversa só para você, em todos os seus aparelhos. As outras pessoas continuam \
+             com elas. Não dá para desfazer.",
+        )
+    };
+    match erase_question(ctx, palette, "remove-question", &title, detail, "Apagar para mim") {
+        Some(true) => model.confirm_remove(),
+        Some(false) => model.remove_asked = None,
+        None => {}
+    }
+}
+
+/// The question before messages are erased, one way or the other: `Some(true)` when
+/// the user said yes, `Some(false)` when they left it.
+fn erase_question(
+    ctx: &egui::Context,
+    palette: &Palette,
+    id: &'static str,
+    title: &str,
+    detail: &str,
+    yes: &str,
+) -> Option<bool> {
     let (mut go, mut leave) = (false, false);
     let frame = egui::Frame::popup(&ctx.global_style()).inner_margin(22);
-    let shown = egui::Modal::new(egui::Id::unique("revoke-question")).frame(frame).show(ctx, |ui| {
+    let shown = egui::Modal::new(egui::Id::unique(id)).frame(frame).show(ctx, |ui| {
         ui.set_width(380.0);
-        let (title, detail) = if count == 1 {
-            (
-                "Apagar esta mensagem para todos?".to_owned(),
-                "Ela some desta conversa para você e para quem a recebeu. Não dá para desfazer.",
-            )
-        } else {
-            (
-                format!("Apagar {count} mensagens para todos?"),
-                "Elas somem desta conversa para você e para quem as recebeu. Não dá para desfazer.",
-            )
-        };
         ui.label(egui::RichText::new(title).font(fonts::semibold(16.0)).color(palette.text));
         ui.add_space(6.0);
         ui.label(egui::RichText::new(detail).font(fonts::regular(13.5)).color(palette.weak));
         ui.add_space(16.0);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let danger = Color32::from_rgb(214, 69, 65);
-            go = super::dialogs::primary(ui, "Apagar para todos", danger, true).clicked();
+            go = super::dialogs::primary(ui, yes, palette.alert, true).clicked();
             leave = super::dialogs::secondary(ui, "Cancelar").clicked();
         });
     });
-    if shown.should_close() {
-        leave = true;
-    }
     if go {
-        model.confirm_revoke();
-    } else if leave {
-        model.revoke_asked = None;
+        Some(true)
+    } else if leave || shown.should_close() {
+        Some(false)
+    } else {
+        None
     }
 }
 
@@ -465,8 +506,9 @@ fn pick_bar(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, 
     let count = model.picked.as_ref().map_or(0, Vec::len);
     // Taken here, so that the same key does not go on to close the conversation.
     // While the question is up, the key answers the question.
-    let mut leave =
-        model.revoke_asked.is_none() && ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape));
+    let mut leave = model.revoke_asked.is_none()
+        && model.remove_asked.is_none()
+        && ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape));
     egui::Panel::bottom("pick_bar")
         .frame(egui::Frame::new().fill(palette.canvas).inner_margin(Margin {
             left: 20,
@@ -520,6 +562,29 @@ fn pick_bar(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, 
                         && let Some(ids) = revocable
                     {
                         model.ask_revoke(ids);
+                    }
+                    // Anybody's, out of this account's own copy only.
+                    let removable = model.picked_removable();
+                    let mine = ui
+                        .add_enabled(
+                            removable.is_some(),
+                            egui::Button::new(
+                                egui::RichText::new("Apagar para mim…").font(fonts::medium(14.0)).color(palette.alert),
+                            )
+                            .corner_radius(18)
+                            .min_size(vec2(96.0, 36.0)),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_disabled_hover_text(if count > crate::state::REVOKE_MOST {
+                            "Dá para apagar até 50 mensagens de cada vez."
+                        } else {
+                            "Não dá para apagar só para você mensagens que ainda não saíram, avisos da conversa, \
+                             nem o que está em um canal ou supergrupo do Telegram."
+                        });
+                    if mine.clicked()
+                        && let Some(ids) = removable
+                    {
+                        model.ask_remove(ids);
                     }
                     if super::dialogs::secondary(ui, "Cancelar").clicked() {
                         leave = true;
@@ -2381,6 +2446,7 @@ fn messages(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, 
                 view.focus_composer = true;
             }
             RowAct::Revoke(id) => model.ask_revoke(vec![id]),
+            RowAct::Remove(id) => model.ask_remove(vec![id]),
             RowAct::Preview(id) => model.preview_sticker(&id),
             RowAct::PagePicture(id) => model.want_link_picture(&id),
             RowAct::React(id, emoji) => model.react(&id, emoji),
@@ -2588,6 +2654,7 @@ enum RowAct {
     Edit(MessageId, String),
     /// Take back, for everyone, one that was sent.
     Revoke(MessageId),
+    Remove(MessageId),
     /// Bring the file of a sticker or a photo that has no picture, to show it.
     Preview(MessageId),
     /// Bring the picture of the page that came with its words.
@@ -3112,8 +3179,19 @@ fn draw_rows(
             }
             // What went out can still be changed for a while: WhatsApp's own limits, kept a little short.
             let age = now.as_millis().saturating_sub(message.timestamp.as_millis());
-            if crate::state::can_revoke(message, now) {
+            if message.from_me && there && plain {
                 menu::rule(ui, palette);
+                if menu::item(ui, palette, Icon::Check, "Dados da mensagem") {
+                    acts.push(RowAct::Reached(message.id.clone()));
+                    ui.close();
+                }
+            }
+            let (revocable, removable) = (crate::state::can_revoke(message, now), crate::state::can_remove(message));
+            if revocable || removable {
+                menu::rule(ui, palette);
+            }
+            // What cannot be undone comes last.
+            if revocable {
                 if let (MessageKind::Text, Some(text), true) = (message.kind, &body_text, age < CAN_EDIT_MS)
                     && menu::item(ui, palette, Icon::Pencil, "Editar")
                 {
@@ -3126,12 +3204,10 @@ fn draw_rows(
                     ui.close();
                 }
             }
-            if message.from_me && there && plain {
-                menu::rule(ui, palette);
-                if menu::item(ui, palette, Icon::Check, "Dados da mensagem") {
-                    acts.push(RowAct::Reached(message.id.clone()));
-                    ui.close();
-                }
+            // Anybody's message, out of this account's own copy only.
+            if removable && menu::danger(ui, palette, Icon::Trash, "Apagar para mim…") {
+                acts.push(RowAct::Remove(message.id.clone()));
+                ui.close();
             }
             menu::rule(ui, palette);
             menu::note(ui, palette, &thread.clock().full(message.timestamp));

@@ -59,6 +59,9 @@ pub struct AccountProfile {
     /// Whether what is said in the voice notes and audios that arrive is written down
     /// by itself, where the window can do it.
     pub transcribe: bool,
+    /// Whether the messages that arrive for this number are not told of: no banner and no
+    /// sound. They arrive and count as unread all the same.
+    pub quiet: bool,
     /// The address the account writes under, once the service told it. `None` on a
     /// service where it is the phone number's.
     pub address: Option<crate::Jid>,

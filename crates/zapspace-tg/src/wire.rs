@@ -121,6 +121,21 @@ pub fn flood_wait(error: &InvocationError) -> Option<u32> {
     }
 }
 
+/// The error as the server gave it. The library writes a small file through a path
+/// that only carries errors of the disk, and puts the server's answer inside one: left
+/// like that, a proof that ran out reads as a line that broke.
+fn unwrapped(error: InvocationError) -> InvocationError {
+    match error {
+        InvocationError::Io(io) if io.get_ref().is_some_and(|inner| inner.is::<InvocationError>()) => {
+            match io.into_inner().map(|inner| inner.downcast::<InvocationError>()) {
+                Some(Ok(inner)) => unwrapped(*inner),
+                _ => InvocationError::Dropped("an error lost what it carried"),
+            }
+        }
+        other => other,
+    }
+}
+
 fn session_error(error: impl std::error::Error + Send + Sync + 'static) -> InvocationError {
     InvocationError::Session(Box::new(error))
 }
@@ -263,7 +278,7 @@ impl Wire for Live {
     }
 
     async fn download(&self, file: &Remote, into: &Path) -> Result<(), InvocationError> {
-        self.client.download_media(file, into).await
+        self.client.download_media(file, into).await.map_err(unwrapped)
     }
 
     async fn fetch(&self, file: &Remote) -> Result<Vec<u8>, InvocationError> {
@@ -453,11 +468,34 @@ pub mod testing {
             if errors.is_empty() {
                 return Ok(self.file.lock().unwrap().clone());
             }
-            Err(rpc(400, errors.remove(0)))
+            match errors.remove(0) {
+                // The line broke with the file half way.
+                "DROPPED" => Err(InvocationError::Dropped("the line broke")),
+                name => Err(rpc(400, name)),
+            }
         }
 
         async fn close(&self) {
             *self.closed.lock().unwrap() = true;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testing::rpc;
+    use super::*;
+
+    #[test]
+    fn an_answer_of_the_server_is_read_through_an_error_of_the_disk() {
+        let wrapped = InvocationError::Io(std::io::Error::other(rpc(400, "FILE_REFERENCE_EXPIRED")));
+        assert!(!wrapped.is("FILE_REFERENCE_*"));
+        let read = unwrapped(wrapped);
+        assert!(read.is("FILE_REFERENCE_*") && !is_connection(&read));
+        // What is of the disk or of the line stays what it is.
+        let disk = unwrapped(InvocationError::Io(std::io::Error::other("no room")));
+        assert!(matches!(disk, InvocationError::Io(_)));
+        let line = unwrapped(InvocationError::Io(std::io::Error::other(InvocationError::Dropped("gone"))));
+        assert!(matches!(line, InvocationError::Dropped(_)));
     }
 }

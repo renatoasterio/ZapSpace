@@ -262,6 +262,7 @@ const KINDS: &[EventKind] = &[
     EventKind::MuteUpdate,
     EventKind::ArchiveUpdate,
     EventKind::MarkChatAsReadUpdate,
+    EventKind::DeleteMessageForMeUpdate,
     EventKind::ContactUpdate,
     EventKind::PictureUpdate,
     EventKind::GroupUpdate,
@@ -808,6 +809,17 @@ impl Bridge {
             WaEvent::MarkChatAsReadUpdate(update) => {
                 self.emit(Event::Chats(vec![convert::read_meta(update)])).await;
             }
+            // Another device of the account took a message out of its copy: so does this one.
+            WaEvent::DeleteMessageForMeUpdate(update) => {
+                let change = MessageChange {
+                    chat: convert::jid(&update.chat_jid),
+                    id: MessageId::new(update.message_id.as_str()),
+                    by: Jid::new(""),
+                    by_me: true,
+                    change: Change::Removed,
+                };
+                self.emit(Event::Changes { changes: vec![change], committed: None }).await;
+            }
             WaEvent::ContactUpdate(update) => self.gather(convert::contact_update(update)),
             WaEvent::PictureUpdate(update) => {
                 self.emit(Event::AvatarChanged(convert::jid(&update.jid))).await;
@@ -1243,6 +1255,18 @@ async fn session(context: AccountContext, mut commands: mpsc::Receiver<Command>,
                 }
                 Some(Command::Revoke { chat, id }) => {
                     refuse_if_full(&controls, &bridge, chat, id, Change::Revoked, None).await;
+                }
+                Some(Command::Remove { chat, id, author, sent }) => {
+                    let (client, bridge) = (client.clone(), bridge.clone());
+                    tokio::spawn(async move {
+                        let event = if remove_for_me(&client, &chat, &id, author.as_ref(), sent).await {
+                            let change = MessageChange { chat, id, by: Jid::new(""), by_me: true, change: Change::Removed };
+                            Event::Changes { changes: vec![change], committed: None }
+                        } else {
+                            Event::ChangeRefused { chat, id }
+                        };
+                        bridge.emit(event).await;
+                    });
                 }
                 Some(Command::React { chat, id, author, emoji }) => {
                     refuse_if_full(&controls, &bridge, chat, id, Change::Reacted(emoji), author).await;
@@ -2692,6 +2716,33 @@ async fn set_chat(client: &Client, meta: &ChatMeta) -> bool {
     }
 }
 
+/// Takes a message out of the account's own copy of a chat, on every device of the
+/// account, with its attachment. Nobody else in the chat is told. One attempt.
+async fn remove_for_me(client: &Client, chat: &Jid, id: &MessageId, author: Option<&Jid>, sent: Timestamp) -> bool {
+    let Some(to) = convert::wa_jid(chat) else {
+        return false;
+    };
+    let Ok(id) = whatsapp_rust::MessageId::new(id.as_str()) else {
+        return false;
+    };
+    let author = author.and_then(convert::wa_jid);
+    let Ok(target) = whatsapp_rust::MessageRef::new(&to, id, author.as_ref(), author.is_none()) else {
+        return false;
+    };
+    let seconds = sent.as_millis() / 1000;
+    match timeout(NUMBER_WAIT, client.chat_actions().delete_message_for_me(&target, true, Some(seconds))).await {
+        Ok(Ok(())) => true,
+        Ok(Err(error)) => {
+            warn!(%error, "a message could not be removed from this account");
+            false
+        }
+        Err(_) => {
+            warn!("removing a message from this account took too long");
+            false
+        }
+    }
+}
+
 /// Changes the words of a message this account sent, or takes it back for
 /// everyone; or answers any message with an emoji. One attempt: the user sees it
 /// did not happen and may ask again.
@@ -2716,8 +2767,9 @@ async fn change_own(client: &Client, chat: &Jid, id: &MessageId, change: &Change
             timeout(SEND_ATTEMPT, client.edit_message(request)).await
         }
         Change::Revoked => timeout(SEND_ATTEMPT, client.revoke_message(&target)).await,
-        // What a service says of a message, not something an account asks for.
-        Change::Rewritten { .. } | Change::ReactionsSet(_) | Change::Seen(_) => return false,
+        // What a service says of a message, not something an account asks for; and
+        // what goes to the account's own devices, which `remove_for_me` tells.
+        Change::Rewritten { .. } | Change::ReactionsSet(_) | Change::Seen(_) | Change::Removed => return false,
     };
     match sent {
         Ok(Ok(_)) => true,

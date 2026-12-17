@@ -540,6 +540,16 @@ pub fn can_revoke(message: &Message, now: Timestamp) -> bool {
         && now.as_millis().saturating_sub(message.timestamp.as_millis()) < CAN_REVOKE_MS
 }
 
+/// Whether `message` can be taken out of this account's own copy of its chat, whoever
+/// wrote it. What never went out is discarded instead; a status has its own way; and a
+/// big group or a channel of Telegram is one copy for everybody, with nothing of one's own
+/// to take from.
+pub fn can_remove(message: &Message) -> bool {
+    let waiting = message.from_me && matches!(message.status, DeliveryStatus::Pending | DeliveryStatus::Failed);
+    let shared = matches!(message.chat.server(), Jid::TG_SUPER | Jid::TG_CHANNEL | Jid::TG_TOPIC);
+    !waiting && !shared && !message.chat.is_status() && message.kind != zapspace_model::MessageKind::System
+}
+
 /// The call answered or placed here: one at a time.
 pub struct Talk {
     pub account: AccountId,
@@ -655,6 +665,8 @@ pub struct Model {
     /// Messages of the chat on screen the user asked to take back for everyone, until
     /// the answer to "are you sure?": it cannot be undone.
     pub revoke_asked: Option<Vec<MessageId>>,
+    /// The messages the user is being asked about before they go from this account only.
+    pub remove_asked: Option<Vec<MessageId>>,
     /// Who a message of the chat on screen reached, while the user is looking at that.
     pub reached: Option<ReachedInfo>,
     /// What changed in the thread since the view last looked.
@@ -689,6 +701,9 @@ pub struct Model {
     pub editing: Option<Editing>,
     /// Messages that deserve a banner, until the window hands them to the system.
     alerts: Vec<Alert>,
+    /// Messages arrive with no banner and no sound, whatever number they are for. A number
+    /// can be left so by itself: that is its profile's `quiet`.
+    pub messages_silent: bool,
     /// Stickers whose file was asked for so that the conversation can show them. One that
     /// could not be brought stays here, so that it is not asked for again and again.
     previewing: std::collections::HashSet<(AccountId, MessageId)>,
@@ -792,6 +807,7 @@ impl Model {
             replying: None,
             picked: None,
             revoke_asked: None,
+            remove_asked: None,
             reached: None,
             list_stale: true,
             all_selected: None,
@@ -815,6 +831,7 @@ impl Model {
             sending: HashMap::new(),
             editing: None,
             alerts: Vec::new(),
+            messages_silent: false,
             previewing: std::collections::HashSet::new(),
             sticker_files: HashMap::new(),
             thumbed: Vec::new(),
@@ -1547,7 +1564,11 @@ impl Model {
                 }
             }
             Event::Notify { account, chat, .. } => {
-                if let Some(tab) = self.tabs.iter().find(|tab| tab.handle.id() == account) {
+                // Asked of the account here: the choice may have changed on the way.
+                let told = |tab: &&AccountTab| tab.handle.id() == account && !tab.profile.quiet;
+                if !self.messages_silent
+                    && let Some(tab) = self.tabs.iter().find(told)
+                {
                     // Read here, not from the list: the list is not kept fresh while the window is hidden.
                     let archive = tab.handle.archive();
                     let mut title = match archive.chat(&chat) {
@@ -1963,6 +1984,7 @@ impl Model {
         self.replying = None;
         self.picked = None;
         self.revoke_asked = None;
+        self.remove_asked = None;
         if let Some(place) = &wanted {
             self.service.chat_opened(place);
         }
@@ -2173,6 +2195,48 @@ impl Model {
         }
         if let Some((tab, chat)) = self.current_chat() {
             self.tabs[tab].handle.revoke_message(chat, id);
+        }
+    }
+
+    /// The picked messages, when every one of them can be taken out of this account's
+    /// own copy of the chat and they are not too many for one go.
+    pub fn picked_removable(&self) -> Option<Vec<MessageId>> {
+        let picked = self.picked_messages();
+        let fine = !picked.is_empty()
+            && picked.len() <= REVOKE_MOST
+            && picked.len() == self.picked.as_ref().map_or(0, Vec::len)
+            && picked.iter().all(can_remove);
+        fine.then(|| picked.into_iter().map(|message| message.id).collect())
+    }
+
+    /// Asks the user whether these messages of the chat on screen are to go from this
+    /// account only. Nothing is sent before [`Model::confirm_remove`].
+    pub fn ask_remove(&mut self, ids: Vec<MessageId>) {
+        if !ids.is_empty() && self.current_chat().is_some() {
+            self.remove_asked = Some(ids);
+        }
+    }
+
+    /// Takes the messages the user was asked about out of this account's own copy of
+    /// the chat on screen. The others in the chat keep them.
+    pub fn confirm_remove(&mut self) {
+        let Some(ids) = self.remove_asked.take() else {
+            return;
+        };
+        if self.editing.as_ref().is_some_and(|editing| ids.contains(&editing.id)) {
+            self.cancel_edit();
+        }
+        if self.replying.as_ref().is_some_and(|replying| ids.contains(&replying.quote.id)) {
+            self.replying = None;
+        }
+        if let Some((tab, chat)) = self.current_chat() {
+            for id in &ids {
+                self.tabs[tab].handle.remove_message(chat, id);
+            }
+        }
+        // What was picked for this is done with.
+        if self.picked.as_ref().is_some_and(|picked| picked.iter().all(|id| ids.contains(id))) {
+            self.picked = None;
         }
     }
 
@@ -2484,10 +2548,11 @@ impl Model {
             Ok(staged) => {
                 self.tasks.extend(staged.tasks);
                 if staged.left_out > 0 {
-                    self.notice = Some(format!(
-                        "Dá para enviar até {MAX_ITEMS} arquivos por vez: {} ficaram de fora.",
-                        staged.left_out
-                    ));
+                    let left_out = match staged.left_out {
+                        1 => "1 ficou de fora".to_owned(),
+                        many => format!("{many} ficaram de fora"),
+                    };
+                    self.notice = Some(format!("Dá para enviar até {MAX_ITEMS} arquivos por vez: {left_out}."));
                 }
             }
             Err(reason) => self.notice = Some(reason),
@@ -3638,6 +3703,35 @@ impl Model {
         }
     }
 
+    /// Has the messages of every number told of when they arrive (a banner, a sound), or
+    /// none of them, now and in the next runs. What each number is set to is not touched.
+    pub fn set_messages_silent(&mut self, silent: bool) {
+        self.messages_silent = silent;
+        if silent {
+            self.alerts.clear();
+        }
+        crate::theme::keep_silent_messages(silent);
+    }
+
+    /// Has the messages that arrive for one number told of, or not any more. It is kept
+    /// with the account's name and colour.
+    pub fn set_quiet(&mut self, tab: usize, quiet: bool) {
+        let Some(tab) = self.tabs.get(tab) else {
+            return;
+        };
+        if tab.profile.quiet == quiet {
+            return;
+        }
+        let id = tab.handle.id();
+        if let Err(error) = self.workspace.set_quiet(id, quiet) {
+            self.notice = Some(format!("Não foi possível salvar as notificações da conta: {error}"));
+            return;
+        }
+        if quiet {
+            self.alerts.retain(|alert| alert.target.0 != id);
+        }
+    }
+
     /// Lets calls ring when they arrive, or makes them arrive silently, now and in the next runs.
     pub fn set_calls_silent(&mut self, silent: bool) {
         self.calls_silent = silent;
@@ -4325,7 +4419,7 @@ impl Model {
             if let Some(replying) = &mut self.replying {
                 swap(&mut replying.quote.id);
             }
-            for ids in [&mut self.picked, &mut self.revoke_asked].into_iter().flatten() {
+            for ids in [&mut self.picked, &mut self.revoke_asked, &mut self.remove_asked].into_iter().flatten() {
                 ids.iter_mut().for_each(swap);
             }
             if let Some(thread) = &mut self.thread {
@@ -5456,6 +5550,57 @@ mod tests {
     }
 
     #[test]
+    fn a_message_is_told_of_unless_its_number_or_every_number_is_left_quiet() {
+        use zapspace_wa::{CallNotice, CallState};
+
+        let mut fixture = Fixture::new();
+        fixture.settle();
+        // A message for each number, and who is told of.
+        let arrive = |fixture: &mut Fixture| -> Vec<String> {
+            for tab in [EMPRESA, PESSOAL] {
+                let incoming = zapspace_wa::mock::fake_incoming(&jid(BRUNO), "Bruno Lima", Duration::ZERO);
+                fixture.servers[tab].deliver(vec![incoming]);
+            }
+            fixture.settle();
+            let mut told: Vec<String> = fixture.model.take_alerts().into_iter().map(|alert| alert.account).collect();
+            told.sort();
+            told
+        };
+        assert_eq!(arrive(&mut fixture), ["Empresa", "Pessoal"]);
+
+        // One number left quiet: the other is told of, and its messages count all the same.
+        fixture.model.set_quiet(EMPRESA, true);
+        fixture.settle();
+        assert!(fixture.model.tabs[EMPRESA].profile.quiet && !fixture.model.tabs[PESSOAL].profile.quiet);
+        let unread = fixture.model.tabs[EMPRESA].unread.messages;
+        assert_eq!(arrive(&mut fixture), ["Pessoal"]);
+        assert_eq!(fixture.model.tabs[EMPRESA].unread.messages, unread + 1);
+        assert!(fixture.workspace.accounts()[EMPRESA].profile().quiet, "it is kept with the account");
+
+        // Every number at once, whatever each is set to.
+        fixture.model.set_messages_silent(true);
+        assert!(arrive(&mut fixture).is_empty());
+        assert!(!fixture.model.tabs[PESSOAL].profile.quiet, "what each number is set to is not touched");
+        fixture.model.set_messages_silent(false);
+        assert_eq!(arrive(&mut fixture), ["Pessoal"]);
+
+        // And told of again.
+        fixture.model.set_quiet(EMPRESA, false);
+        fixture.settle();
+        assert_eq!(arrive(&mut fixture), ["Empresa", "Pessoal"]);
+
+        // A call is not a message: it rings and shows whatever was chosen here.
+        fixture.model.set_quiet(PESSOAL, true);
+        fixture.model.set_messages_silent(true);
+        fixture.settle();
+        let ring =
+            CallNotice { id: "Q1".into(), from: jid(ANA), video: false, group: false, state: CallState::Ringing };
+        fixture.servers[PESSOAL].call(ring);
+        fixture.settle();
+        assert_eq!(fixture.model.take_call_alerts().len(), 1);
+    }
+
+    #[test]
     fn a_new_message_takes_its_chat_to_the_top_of_the_list_of_all_accounts() {
         let mut fixture = Fixture::new();
         fixture.settle();
@@ -5801,6 +5946,71 @@ mod tests {
     }
 
     #[test]
+    fn messages_go_from_this_account_only_after_the_user_says_so_theirs_and_ours_alike() {
+        let mut fixture = Fixture::new();
+        fixture.settle();
+        fixture.model.sync_focus(true);
+        fixture.model.open_chat(EMPRESA, &jid(ANA));
+        fixture.model.refresh();
+        *fixture.model.draft_mut().unwrap() = "mandei aqui".into();
+        assert!(fixture.model.send_draft());
+        fixture.settle();
+        fixture.model.refresh();
+        let ids = |model: &Model| -> Vec<MessageId> {
+            model.thread.as_ref().unwrap().rows().iter().map(|row| row.message.id.clone()).collect()
+        };
+        let (theirs, ours) = {
+            let rows = fixture.model.thread.as_ref().unwrap().rows();
+            let of = |mine: bool| rows.iter().rev().find(|row| row.message.from_me == mine).unwrap().message.clone();
+            (of(false), of(true))
+        };
+        assert!(can_remove(&theirs) && can_remove(&ours));
+        let before = ids(&fixture.model).len();
+
+        // Asked first, and giving up sends nothing.
+        fixture.model.ask_remove(vec![theirs.id.clone()]);
+        assert_eq!(fixture.model.remove_asked.as_ref().map(Vec::len), Some(1));
+        fixture.model.remove_asked = None;
+        fixture.model.confirm_remove();
+        fixture.settle();
+        fixture.model.refresh();
+        assert_eq!(ids(&fixture.model).len(), before);
+
+        // Picked together, somebody else's and our own: both go, and leave no mark.
+        fixture.model.toggle_pick(&theirs.id);
+        fixture.model.toggle_pick(&ours.id);
+        let picked = fixture.model.picked_removable().expect("anybody's message can go from here");
+        fixture.model.ask_remove(picked);
+        fixture.model.confirm_remove();
+        assert!(fixture.model.picked.is_none() && fixture.model.remove_asked.is_none());
+        fixture.settle();
+        fixture.settle();
+        fixture.model.refresh();
+        let left = ids(&fixture.model);
+        assert_eq!(left.len(), before - 2);
+        assert!(!left.contains(&theirs.id) && !left.contains(&ours.id));
+        let asked: Vec<_> =
+            fixture.servers[EMPRESA].changed().into_iter().map(|(_, id, change)| (id, change)).collect();
+        assert!(
+            asked.contains(&(theirs.id.clone(), zapspace_model::Change::Removed))
+                && asked.contains(&(ours.id, zapspace_model::Change::Removed))
+        );
+
+        // What never went out, a notice of the chat and a big group of Telegram are not offered.
+        let mut other = theirs.clone();
+        other.kind = zapspace_model::MessageKind::System;
+        assert!(!can_remove(&other));
+        other = theirs.clone();
+        other.chat = Jid::tg_super(7);
+        assert!(!can_remove(&other));
+        other.chat = Jid::tg_user(7);
+        assert!(can_remove(&other));
+        other.from_me = true;
+        other.status = DeliveryStatus::Failed;
+        assert!(!can_remove(&other));
+    }
+
+    #[test]
     fn sending_stores_the_text_first_and_hands_it_to_the_engine() {
         let mut fixture = Fixture::new();
         fixture.settle();
@@ -5944,11 +6154,15 @@ mod tests {
         fixture.settle();
         fixture.model.open_chat(EMPRESA, &jid(ANA));
         let target = fixture.model.attach_target().unwrap();
-        let many = (0..13).map(|number| Source::File(PathBuf::from(format!("/nowhere/{number}.txt")))).collect();
+        let many =
+            (0..MAX_ITEMS + 3).map(|number| Source::File(PathBuf::from(format!("/nowhere/{number}.txt")))).collect();
         fixture.model.attach_files(&target, many);
         assert_eq!(fixture.model.attach.sheet.as_ref().unwrap().items.len(), MAX_ITEMS);
-        assert_eq!(fixture.model.notice.as_deref(), Some("Dá para enviar até 10 arquivos por vez: 3 ficaram de fora."));
+        assert_eq!(fixture.model.notice.as_deref(), Some("Dá para enviar até 50 arquivos por vez: 3 ficaram de fora."));
         assert_eq!(fixture.model.take_tasks().len(), MAX_ITEMS);
+        // One more, with the sheet full.
+        fixture.model.attach_files(&target, vec![Source::File(PathBuf::from("/nowhere/mais.txt"))]);
+        assert_eq!(fixture.model.notice.as_deref(), Some("Dá para enviar até 50 arquivos por vez: 1 ficou de fora."));
     }
 
     #[test]
