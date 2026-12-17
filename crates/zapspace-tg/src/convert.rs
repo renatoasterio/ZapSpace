@@ -126,6 +126,7 @@ fn plain(message: &tl::types::Message, book: &Book<'_>) -> Option<Parsed> {
         signature: message.post_author.as_deref().and_then(non_empty),
         link: link.map(Box::new),
         bare_link: false,
+        once: None,
     };
     let note = Note { chat: dialog_id(&chat)?, message: message.id, file };
     Some(Parsed {

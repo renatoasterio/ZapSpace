@@ -65,6 +65,8 @@ pub struct Capabilities {
     /// service that visits the site, and it is asked what the page looks like. Where it
     /// does not, whoever sends the text visits the site and sends the page along.
     pub link_pages: bool,
+    /// A photo, a video or an audio that whoever receives it opens a single time.
+    pub view_once: bool,
 }
 
 const WHATSAPP: Capabilities = Capabilities {
@@ -83,6 +85,7 @@ const WHATSAPP: Capabilities = Capabilities {
     channels: false,
     folders: true,
     link_pages: false,
+    view_once: true,
 };
 
 const TELEGRAM: Capabilities = Capabilities {
@@ -101,6 +104,7 @@ const TELEGRAM: Capabilities = Capabilities {
     channels: true,
     folders: true,
     link_pages: true,
+    view_once: false,
 };
 
 #[cfg(test)]

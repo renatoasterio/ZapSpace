@@ -119,6 +119,8 @@ pub enum Icon {
     List,
     /// A 1 and a 2, each with its line: a numbered list.
     Numbered,
+    /// A 1 inside a ring: what is seen a single time.
+    Once,
 }
 
 /// Draws `icon` as a thing of its own in a layout, `size` points tall.
@@ -332,6 +334,10 @@ pub fn draw(painter: &Painter, center: Pos2, size: f32, icon: Icon, color: Color
             line(&[(-0.42, 0.12), (-0.36, 0.06), (-0.28, 0.06), (-0.23, 0.13), (-0.42, 0.35), (-0.21, 0.35)]);
             line(&[(-0.04, -0.21), (0.38, -0.21)]);
             line(&[(-0.04, 0.21), (0.38, 0.21)]);
+        }
+        Icon::Once => {
+            painter.circle_stroke(at(0.0, 0.0), size * 0.38, stroke);
+            line(&[(-0.10, -0.08), (0.03, -0.19), (0.03, 0.19)]);
         }
         Icon::Download => {
             line(&[(0.0, -0.36), (0.0, 0.12)]);

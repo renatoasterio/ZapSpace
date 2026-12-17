@@ -7,8 +7,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, Row, TransactionBehavior, named_params, params};
 use zapspace_model::{
     Change, Chat, ChatFilter, ChatFlags, ChatMeta, ContactInfo, Cursor, DeliveryStatus, Extra, Folder, FolderRules,
-    Jid, LinkPreview, MediaInfo, Message, MessageChange, MessageId, MessageKind, MessagePage, Origin, OutgoingMedia,
-    Quote, Reaction, ReadTarget, SearchHit, SecretKey, StoredMessage, Timestamp, Unread,
+    Jid, LinkPreview, MediaInfo, Message, MessageChange, MessageId, MessageKind, MessagePage, Once, Origin,
+    OutgoingMedia, Quote, Reaction, ReadTarget, SearchHit, SecretKey, StoredMessage, Timestamp, Unread,
 };
 use zeroize::Zeroizing;
 
@@ -274,7 +274,8 @@ const GET_MESSAGE: &str = "
 /// sendable and is left alone.
 const PENDING_MEDIA: &str = "
     SELECT m.chat, m.id, m.ts, m.kind, m.body,
-           d.mime, d.file_name, d.size, d.width, d.height, d.duration, d.animated, d.waveform, d.outbox, d.thumb, m.seq
+           d.mime, d.file_name, d.size, d.width, d.height, d.duration, d.animated, d.waveform, d.outbox, d.thumb, m.seq,
+           m.extra
     FROM message AS m JOIN media AS d ON d.seq = m.seq
     WHERE m.from_me = 1 AND m.status = 0 AND d.outbox IS NOT NULL
     ORDER BY m.ts, m.seq
@@ -836,6 +837,7 @@ impl Archive {
                 waveform: row.get(12)?,
                 thumbnail: row.get(14)?,
             };
+            let extra = row.get::<_, Option<String>>(16)?.as_deref().and_then(extra_from);
             Ok(PendingMedia {
                 chat: Jid::from(row.get::<_, String>(0)?),
                 id: MessageId::from(row.get::<_, String>(1)?),
@@ -846,6 +848,7 @@ impl Archive {
                     caption: row.get(4)?,
                     info,
                     path: PathBuf::from(row.get::<_, String>(13)?),
+                    once: extra.is_some_and(|extra| extra.once.is_some()),
                 },
             })
         })?;
@@ -1031,6 +1034,32 @@ impl Archive {
             _ => return Ok(false),
         }
         conn.prepare_cached("UPDATE message SET extra = ?2 WHERE seq = ?1")?.execute((seq, extra_column(&extra)))?;
+        Ok(true)
+    }
+
+    /// Notes that the attachment of a message somebody sent to be seen a single time was
+    /// opened: the keys to its file are thrown away with whatever preview it had, so it
+    /// cannot be brought again. Returns whether it was one still to be opened.
+    pub fn open_once(&self, chat: &Jid, id: &MessageId) -> Result<bool, StoreError> {
+        let mut conn = self.write();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let found: Option<(i64, bool, Option<String>)> = tx
+            .prepare_cached("SELECT seq, from_me, extra FROM message WHERE chat = ?1 AND id = ?2")?
+            .query_row([chat.as_str(), id.as_str()], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .optional()?;
+        let Some((seq, false, Some(mut extra))) =
+            found.map(|(seq, from_me, extra)| (seq, from_me, extra.as_deref().and_then(extra_from)))
+        else {
+            return Ok(false);
+        };
+        if extra.once != Some(Once::Sealed) {
+            return Ok(false);
+        }
+        extra.once = Some(Once::Opened);
+        tx.prepare_cached("UPDATE message SET extra = ?2 WHERE seq = ?1")?.execute((seq, extra_column(&extra)))?;
+        tx.prepare_cached("DELETE FROM message_raw WHERE seq = ?1")?.execute([seq])?;
+        tx.prepare_cached("UPDATE media SET thumb = NULL WHERE seq = ?1")?.execute([seq])?;
+        tx.commit()?;
         Ok(true)
     }
 
@@ -1778,7 +1807,9 @@ impl Archive {
         let Some((ts, seq)) = at else {
             return Ok(None);
         };
-        let pictures = "WHERE m.chat = :chat AND m.kind IN (1, 2)";
+        // What is to be seen a single time is not one of them: it is opened by itself.
+        let pictures =
+            "WHERE m.chat = :chat AND m.kind IN (1, 2) AND (m.extra IS NULL OR m.extra NOT LIKE '%\"once\":%')";
         let query = if newer {
             PAGE.replace("WHERE m.chat = :chat", pictures)
                 .replace("(m.ts, m.seq) < (:ts, :seq)", "(m.ts, m.seq) > (:ts, :seq)")
@@ -1798,7 +1829,8 @@ impl Archive {
         let (place, total) = conn
             .prepare_cached(
                 "SELECT COALESCE(SUM((m.ts, m.seq) <= (?2, ?3)), 0), COUNT(*)
-                 FROM message AS m WHERE m.chat = ?1 AND m.kind IN (1, 2)",
+                 FROM message AS m WHERE m.chat = ?1 AND m.kind IN (1, 2)
+                   AND (m.extra IS NULL OR m.extra NOT LIKE '%\"once\":%')",
             )?
             .query_row((chat.as_str(), found.message.timestamp.as_millis(), found.seq), |row| {
                 Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
@@ -1815,7 +1847,8 @@ impl Archive {
             .prepare_cached(
                 "SELECT COALESCE(SUM((m.ts, m.seq) <= (SELECT ts, seq FROM message WHERE chat = ?1 AND id = ?2)), 0),
                         COUNT(*)
-                 FROM message AS m WHERE m.chat = ?1 AND m.kind IN (1, 2)",
+                 FROM message AS m WHERE m.chat = ?1 AND m.kind IN (1, 2)
+                   AND (m.extra IS NULL OR m.extra NOT LIKE '%\"once\":%')",
             )?
             .query_row((chat.as_str(), id.as_str()), |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))?;
         Ok((counts.0.max(0) as u64, counts.1.max(0) as u64))
@@ -3907,6 +3940,50 @@ mod tests {
         assert_eq!(page.messages[0].message.raw, None, "pages stay lean");
         let full = archive.message(&Jid::new(ALICE), &MessageId::new("IN1")).unwrap().unwrap();
         assert_eq!(full.message.raw.as_deref(), Some(&[1, 2, 3][..]));
+    }
+
+    #[test]
+    fn what_is_seen_once_loses_its_keys_when_it_is_opened_and_is_opened_only_once() {
+        let (_dir, archive) = open_temp();
+        let alice = Jid::new(ALICE);
+        let sealed = || Some(Extra { once: Some(Once::Sealed), ..Extra::default() });
+        let mut incoming = outgoing_photo(ALICE, "V1", 10, None);
+        incoming.from_me = false;
+        incoming.status = DeliveryStatus::Delivered;
+        incoming.raw = Some(vec![1, 2, 3]);
+        incoming.extra = sealed();
+        let mut usual = incoming.clone();
+        usual.id = MessageId::new("V2");
+        usual.extra = None;
+        archive.ingest(Origin::Live, &[incoming.clone(), usual]).unwrap();
+        let page = archive.page(&alice, None, 10).unwrap();
+        let row = page.messages.iter().find(|row| row.message.id.as_str() == "V1").unwrap();
+        assert!(row.message.can_open_once(), "the page says it can be opened");
+
+        assert!(archive.open_once(&alice, &MessageId::new("V1")).unwrap());
+        let opened = archive.message(&alice, &MessageId::new("V1")).unwrap().unwrap();
+        assert_eq!(opened.message.once(), Some(Once::Opened));
+        assert_eq!(opened.message.raw, None, "nothing is left to bring the file with");
+        assert_eq!(archive.thumbnail(opened.seq).unwrap(), None);
+        assert!(!opened.message.can_open_once());
+        assert!(!archive.open_once(&alice, &MessageId::new("V1")).unwrap(), "only once");
+        // Arriving again (a history sync has it too) does not seal it back.
+        archive.ingest(Origin::History, &[incoming]).unwrap();
+        assert_eq!(archive.message(&alice, &MessageId::new("V1")).unwrap().unwrap().message.raw, None);
+
+        // A photo like any other, and one of ours, are left alone.
+        assert!(!archive.open_once(&alice, &MessageId::new("V2")).unwrap());
+        assert!(archive.message(&alice, &MessageId::new("V2")).unwrap().unwrap().message.raw.is_some());
+        let mut ours = outgoing_photo(ALICE, "V3", 30, None);
+        ours.extra = sealed();
+        let file = PathBuf::from("/outbox/v3.jpg");
+        archive.queue_media(&ours, &file).unwrap();
+        assert!(!archive.open_once(&alice, &MessageId::new("V3")).unwrap());
+        // It waits in the outbox as one to be seen once; the others do not.
+        archive.queue_media(&outgoing_photo(ALICE, "V4", 40, None), &PathBuf::from("/outbox/v4.jpg")).unwrap();
+        let waiting: Vec<_> =
+            archive.pending_media(10).unwrap().into_iter().map(|p| (p.id.as_str().to_owned(), p.media.once)).collect();
+        assert_eq!(waiting, [("V3".to_owned(), true), ("V4".to_owned(), false)]);
     }
 
     #[test]

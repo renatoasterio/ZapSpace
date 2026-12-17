@@ -442,6 +442,12 @@ pub enum Command {
         chat: Jid,
         messages: Vec<ReadTarget>,
     },
+    /// Tell whoever sent it that the attachment of this message, one to be seen a
+    /// single time, was opened here.
+    OpenedOnce {
+        chat: Jid,
+        message: ReadTarget,
+    },
     /// Whether this account should look "online" to its contacts. Only the
     /// account the user is looking at does; the others stay quiet so their
     /// phones keep notifying.

@@ -1098,7 +1098,8 @@ async fn a_file_goes_up_in_parts_and_is_kept_with_how_to_bring_it_back() {
         file_name: Some("contrato.pdf".to_owned()),
         ..MediaInfo::default()
     };
-    let media = OutgoingMedia { kind: MessageKind::Document, caption: Some("o contrato".to_owned()), info, path };
+    let media =
+        OutgoingMedia { kind: MessageKind::Document, caption: Some("o contrato".to_owned()), info, path, once: false };
     run.tell(Command::SendMedia { chat: ana(), id: MessageId::new("LOCAL2"), media }).await;
     let mut percents = Vec::new();
     let (id, server_id, raw, _) = loop {
@@ -1149,7 +1150,7 @@ async fn a_photo_a_contact_card_and_a_message_passed_on_go_as_what_they_are() {
     let path = run.folder.dir.path().join("foto.jpg");
     std::fs::write(&path, [1u8; 64]).unwrap();
     let info = MediaInfo { mime: "image/jpeg".to_owned(), ..MediaInfo::default() };
-    let media = OutgoingMedia { kind: MessageKind::Image, caption: None, info, path };
+    let media = OutgoingMedia { kind: MessageKind::Image, caption: None, info, path, once: false };
     run.tell(Command::SendMedia { chat: ana(), id: MessageId::new("P"), media }).await;
     run.tell(Command::SendContact {
         chat: ana(),

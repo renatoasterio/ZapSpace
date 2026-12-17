@@ -622,6 +622,8 @@ impl eframe::App for ZapApp {
         if self.model.opened.tick() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
+        // What was seen a single time leaves nothing behind once it is closed.
+        self.model.sweep_once();
         if self.drop_hover {
             self.drop_overlay(&ctx);
         }

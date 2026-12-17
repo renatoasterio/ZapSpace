@@ -28,7 +28,7 @@ use zapspace_media::{
     Cancel, Class, Intent, MediaError, PhotoOptions, STATUS_PART, classify, load_picture, prepare, prepare_picture,
     prepare_video_parts, sticker, voice,
 };
-use zapspace_model::{AccountId, Jid, MessageId, Timestamp};
+use zapspace_model::{AccountId, Jid, MessageId, MessageKind, Timestamp};
 use zapspace_store::{Added, Archive, StickerData, StickerEntry};
 
 use crate::format;
@@ -94,6 +94,10 @@ pub struct Item {
     pub as_sticker: bool,
     /// The audio file the sticker plays, if the user gave it one.
     pub sound: Option<PathBuf>,
+    /// Whoever receives it opens it a single time (see [`Item::goes_once`]).
+    pub once: bool,
+    /// The service it goes through has things that are seen a single time.
+    pub once_offered: bool,
     pub load: Load,
     /// It is going to the account's status, which takes photos and videos only.
     pub for_status: bool,
@@ -120,6 +124,8 @@ impl Item {
             as_document: false,
             as_sticker: false,
             sound: None,
+            once: false,
+            once_offered: false,
             load: Load::Opening,
             for_status: false,
             picture: None,
@@ -163,6 +169,21 @@ impl Item {
     pub fn sound_name(&self) -> Option<String> {
         let name = self.sound.as_ref()?.file_name()?;
         Some(name.to_string_lossy().into_owned())
+    }
+
+    /// A photo, a video or an audio can go to be opened a single time, where the service
+    /// has that: not a sticker, not a document, not what is published as a status.
+    pub fn can_be_once(&self) -> bool {
+        self.is_ready()
+            && self.once_offered
+            && !self.for_status
+            && !self.is_sticker()
+            && matches!(self.sent_as(), Some(Class::Image | Class::Video | Class::Audio))
+    }
+
+    /// Whether it goes to be opened a single time.
+    pub fn goes_once(&self) -> bool {
+        self.once && self.can_be_once()
     }
 
     /// A photo that is not going as a document can be cropped and drawn on.
@@ -399,6 +420,7 @@ impl Attach {
             let caption = Some(item.caption.trim().to_owned())
                 .filter(|text| !text.is_empty() && item.can_have_caption())
                 .map(|text| crate::state::point_by_address(text, pointed.clone()));
+            let once = item.goes_once();
             let editor = item.editor.take().filter(|editor| editor.is_edited());
             let what = if item.is_sticker() {
                 let picture = match (item.source, editor) {
@@ -426,13 +448,14 @@ impl Attach {
                 name: item.name.clone(),
                 cancel: cancel.clone(),
             });
-            jobs.push(Job { id, what, caption, cancel });
+            jobs.push(Job { id, what, caption, once, cancel });
         }
         Ok((target, jobs))
     }
 
-    /// The work of sending a recording to `target` as a voice note.
-    pub fn voice_job(&mut self, target: &Target, rate: u32, samples: Vec<i16>) -> Job {
+    /// The work of sending a recording to `target` as a voice note; with `once`, one
+    /// that is heard a single time.
+    pub fn voice_job(&mut self, target: &Target, rate: u32, samples: Vec<i16>, once: bool) -> Job {
         let cancel = Cancel::new();
         let id = self.fresh();
         self.preparing.push(Preparing {
@@ -441,7 +464,7 @@ impl Attach {
             name: "nota de voz".to_owned(),
             cancel: cancel.clone(),
         });
-        Job { id, what: Work::Voice { rate, samples }, caption: None, cancel }
+        Job { id, what: Work::Voice { rate, samples }, caption: None, once, cancel }
     }
 
     /// What is being made ready for this chat.
@@ -612,6 +635,8 @@ pub struct Job {
     pub id: u64,
     pub what: Work,
     pub caption: Option<String>,
+    /// Whoever receives it opens it a single time.
+    pub once: bool,
     cancel: Cancel,
 }
 
@@ -1216,7 +1241,7 @@ fn open_editor(source: &Source, work: &Path, cancel: &Cancel) -> Result<Box<Edit
 
 fn dispatch_job(dispatch: Dispatch) -> Result<(), String> {
     let Dispatch { job, handle, chat, outbox, workspace } = dispatch;
-    let Job { what, caption, cancel, .. } = job;
+    let Job { what, caption, once, cancel, .. } = job;
     let options = PhotoOptions::default();
     // A video for the status goes in parts when it is longer than a status holds.
     if chat.is_status()
@@ -1266,6 +1291,11 @@ fn dispatch_job(dispatch: Dispatch) -> Result<(), String> {
         return Ok(());
     }
     media.caption = caption;
+    // Only what is looked at or heard: never a document, a sticker or a clip that loops.
+    media.once = once
+        && !chat.is_status()
+        && !media.info.animated
+        && matches!(media.kind, MessageKind::Image | MessageKind::Video | MessageKind::Audio | MessageKind::Voice);
     handle.send_media(&chat, media);
     Ok(())
 }
@@ -1822,7 +1852,7 @@ mod tests {
     #[test]
     fn a_recording_waits_in_line_like_any_file_and_says_what_it_is() {
         let mut attach = Attach::default();
-        let job = attach.voice_job(&target(), 16_000, vec![1, 2, 3]);
+        let job = attach.voice_job(&target(), 16_000, vec![1, 2, 3], false);
         assert!(matches!(&job.what, Work::Voice { rate: 16_000, samples } if samples.len() == 3));
         assert_eq!(job.caption, None);
         let waiting: Vec<_> = attach.preparing_for(&target()).map(|job| job.name.clone()).collect();

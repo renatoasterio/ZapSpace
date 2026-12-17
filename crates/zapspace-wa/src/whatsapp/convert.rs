@@ -23,7 +23,7 @@ use whatsapp_rust::waproto::whatsapp as wa;
 use whatsapp_rust::waproto::whatsapp::web_message_info::Status as WaStatus;
 use zapspace_model::{
     BlockReason, Change, ChatMeta, ContactInfo, DeliveryStatus, Extra, Jid, LinkPreview, LinkState, MediaInfo, Message,
-    MessageChange, MessageId, MessageKind, Quote, Timestamp,
+    MessageChange, MessageId, MessageKind, Once, Quote, Timestamp,
 };
 
 /// Year 9999: what "muted forever" is stored as.
@@ -457,9 +457,63 @@ pub fn link_of(message: &wa::Message) -> Option<LinkPreview> {
     page.kept()
 }
 
-/// What is kept of a message beyond its words: the page of its address.
+/// What is kept of a message beyond its words: the page of its address, and that its
+/// attachment is to be seen a single time.
 fn extra_of(message: &wa::Message) -> Option<Extra> {
-    Extra { link: link_of(message).map(Box::new), ..Extra::default() }.or_none()
+    let once = message.is_view_once().then_some(Once::Sealed);
+    Extra { link: link_of(message).map(Box::new), once, ..Extra::default() }.or_none()
+}
+
+/// What is to be seen a single time shows nothing before it is opened, and one of our
+/// own is never opened here: the keys to it are not kept.
+fn sealed(mut message: Message) -> Message {
+    if message.once().is_none() {
+        return message;
+    }
+    if !message.kind.has_media() {
+        // Only an attachment is seen once: words marked so are shown as words.
+        message.extra = message.extra.take().and_then(|extra| Extra { once: None, ..extra }.or_none());
+        return message;
+    }
+    if let Some(info) = message.media.as_mut() {
+        info.thumbnail = None;
+    }
+    // Its words are part of what is seen once: they are not kept to be read or searched.
+    message.text = None;
+    if message.from_me {
+        message.raw = None;
+    }
+    message
+}
+
+/// What stands for a message to be seen a single time that the service did not hand to
+/// this device: only the phone has it. Nothing is known of it but that it came.
+pub fn unavailable_once(lost: &whatsapp_rust::types::events::UndecryptableMessage) -> Option<Message> {
+    use whatsapp_rust::types::events::UnavailableType;
+
+    if !lost.is_unavailable || lost.unavailable_type != UnavailableType::ViewOnce {
+        return None;
+    }
+    let info = &lost.info;
+    let source = &info.source;
+    let from_me = source.is_from_me;
+    Some(Message {
+        id: MessageId::new(info.id.as_str()),
+        chat: jid(&source.chat),
+        sender: jid(&source.sender),
+        sender_name: if from_me { None } else { live_sender_name(info) },
+        from_me,
+        timestamp: timestamp(info.timestamp),
+        kind: MessageKind::Unsupported,
+        text: None,
+        status: if from_me { DeliveryStatus::Sent } else { DeliveryStatus::Delivered },
+        edited: false,
+        forwarded: false,
+        media: None,
+        raw: None,
+        quote: None,
+        extra: Some(Extra { once: Some(Once::Elsewhere), ..Extra::default() }),
+    })
 }
 
 // -- live messages -------------------------------------------------------------
@@ -549,7 +603,7 @@ pub fn live_message(inbound: &InboundMessage) -> Option<Message> {
     let source = &info.source;
     let (kind, text) = describe(&inbound.message)?;
     let from_me = source.is_from_me;
-    Some(Message {
+    Some(sealed(Message {
         id: MessageId::new(info.id.as_str()),
         chat: jid(&source.chat),
         sender: jid(&source.sender),
@@ -566,7 +620,7 @@ pub fn live_message(inbound: &InboundMessage) -> Option<Message> {
         raw: raw_to_keep(&inbound.message, kind),
         quote: quote_of(&inbound.message, &jid(&source.chat)),
         extra: extra_of(&inbound.message),
-    })
+    }))
 }
 
 /// What an arriving protocol message does to a message that already exists:
@@ -646,7 +700,7 @@ pub fn history_messages(conversation: &wa::Conversation, me: Option<&Jid>) -> Ve
                 .map(Jid::from)
                 .unwrap_or_else(|| chat.clone())
         };
-        out.push(Message {
+        out.push(sealed(Message {
             id: MessageId::new(id),
             chat: chat.clone(),
             sender,
@@ -668,7 +722,7 @@ pub fn history_messages(conversation: &wa::Conversation, me: Option<&Jid>) -> Ve
             raw: raw_to_keep(inner, kind),
             quote: quote_of(inner, &chat),
             extra: extra_of(inner),
-        });
+        }));
     }
     out
 }
@@ -1391,6 +1445,52 @@ mod tests {
         let raw = stored.raw.expect("the keys to download it live in there");
         assert!(!raw.is_empty());
         assert!(raw.windows(4).any(|window| window == [1, 2, 3, 4]));
+    }
+
+    fn once_photo() -> wa::Message {
+        let mut image = wa::message::ImageMessage::default();
+        image.media_key = Some(vec![1, 2, 3, 4]);
+        image.jpeg_thumbnail = Some(vec![0xff, 0xd8, 0xff]);
+        image.view_once = Some(true);
+        let mut message = wa::Message::default();
+        message.image_message = MessageField::some(image);
+        message
+    }
+
+    #[test]
+    fn what_is_to_be_seen_once_arrives_sealed_with_its_keys_and_no_preview() {
+        let stored = live_message(&inbound(once_photo(), dm_from(ALICE), "3EB0AAAA", 1)).unwrap();
+        assert_eq!((stored.kind, stored.once()), (MessageKind::Image, Some(Once::Sealed)));
+        assert!(stored.can_open_once());
+        assert!(stored.raw.is_some(), "the keys open it, the one time");
+        assert_eq!(stored.media.unwrap().thumbnail, None);
+
+        // The older shape: the photo inside a wrapper that says it.
+        let mut plain = wa::message::ImageMessage::default();
+        plain.media_key = Some(vec![9; 4]);
+        let mut inner = wa::Message::default();
+        inner.image_message = MessageField::some(plain);
+        let mut wrapper = wa::message::FutureProofMessage::default();
+        wrapper.message = MessageField::some(inner);
+        let mut wrapped = wa::Message::default();
+        wrapped.view_once_message_v2 = MessageField::some(wrapper);
+        let stored = live_message(&inbound(wrapped, dm_from(ALICE), "3EB0AAAB", 1)).unwrap();
+        assert_eq!((stored.kind, stored.once()), (MessageKind::Image, Some(Once::Sealed)));
+
+        // A photo like any other is not.
+        let mut usual = wa::Message::default();
+        usual.image_message = MessageField::some(wa::message::ImageMessage::default());
+        assert_eq!(live_message(&inbound(usual, dm_from(ALICE), "3EB0AAAC", 1)).unwrap().once(), None);
+    }
+
+    #[test]
+    fn one_of_ours_to_be_seen_once_keeps_no_keys() {
+        let mut source = dm_from(ALICE);
+        source.is_from_me = true;
+        let stored = live_message(&inbound(once_photo(), source, "3EB0AAAD", 1)).unwrap();
+        assert_eq!(stored.once(), Some(Once::Sealed));
+        assert!(!stored.can_open_once());
+        assert_eq!(stored.raw, None);
     }
 
     #[test]

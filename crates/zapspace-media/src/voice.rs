@@ -98,7 +98,7 @@ fn convert(source: &Path, outbox: &Path, _cancel: &Cancel) -> Result<OutgoingMed
         waveform: Some(levels(&samples, LEVELS)),
         ..MediaInfo::default()
     };
-    Ok(OutgoingMedia { kind: MessageKind::Voice, caption: None, info, path: fresh.keep() })
+    Ok(OutgoingMedia { kind: MessageKind::Voice, caption: None, info, path: fresh.keep(), once: false })
 }
 
 /// Has the system's `afconvert` encode the recording to Opus, and measure it.
@@ -141,7 +141,7 @@ fn convert(source: &Path, outbox: &Path, cancel: &Cancel) -> Result<OutgoingMedi
         waveform: Some(levels(&samples, LEVELS)),
         ..MediaInfo::default()
     };
-    Ok(OutgoingMedia { kind: MessageKind::Voice, caption: None, info, path: fresh.keep() })
+    Ok(OutgoingMedia { kind: MessageKind::Voice, caption: None, info, path: fresh.keep(), once: false })
 }
 
 /// Makes a voice note of what the microphone recorded: `samples` of one channel, `rate` of

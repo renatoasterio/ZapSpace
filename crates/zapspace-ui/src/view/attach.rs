@@ -134,6 +134,8 @@ struct Chosen {
     add: bool,
     /// Make a sticker of the picture on show, or stop making one.
     sticker: Option<bool>,
+    /// Send what is on show to be opened a single time, or as usual.
+    once: Option<bool>,
     pick_sound: bool,
 }
 
@@ -168,6 +170,7 @@ fn content(
             chosen.edit = result.edit;
             chosen.remove = result.remove.then_some(current);
             chosen.sticker = result.sticker;
+            chosen.once = result.once;
         }
         if sheet.items.len() > 1 {
             let (select, remove) = strip(ui, sheet, state, palette, accent);
@@ -177,6 +180,9 @@ fn content(
         if let Some(item) = sheet.items.get_mut(current) {
             if let Some(on) = chosen.sticker {
                 item.set_sticker(on);
+            }
+            if let Some(on) = chosen.once {
+                item.once = on;
             }
             if let Some(who) = caption_field(ui, item, state, palette, accent, people.as_deref(), &mut chosen.send)
                 && !sheet.pointed.contains(&who)
@@ -300,6 +306,8 @@ struct StageResult {
     remove: bool,
     /// The user turned the sticker on or off.
     sticker: Option<bool>,
+    /// The user turned "seen a single time" on or off.
+    once: Option<bool>,
 }
 
 /// The big area: the picture of the file on show, or a card for what has none.
@@ -360,7 +368,9 @@ fn stage(ui: &mut Ui, item: &Item, texture: Option<&TextureHandle>, palette: &Pa
                     let at = Rect::from_center_size(center, size);
                     ui.painter().rect_filled(at.translate(vec2(0.0, 2.0)), 10.0, Color32::from_black_alpha(50));
                     paint::picture(ui.painter(), at, 10.0, texture.id(), paint::WHOLE, Color32::WHITE);
-                    if at.width() >= 240.0 && at.height() >= 64.0 {
+                    // Two switches side by side need a wider picture to sit on.
+                    let needed = if item.can_be_sticker() && item.can_be_once() { 340.0 } else { 240.0 };
+                    if at.width() >= needed && at.height() >= 64.0 {
                         corners = at.shrink(10.0);
                     }
                 }
@@ -374,6 +384,9 @@ fn stage(ui: &mut Ui, item: &Item, texture: Option<&TextureHandle>, palette: &Pa
             }
             if item.can_be_sticker() && sticker_toggle(ui, corners.left_bottom(), item.is_sticker()) {
                 result.sticker = Some(!item.is_sticker());
+            }
+            if item.can_be_once() && once_toggle(ui, corners.right_bottom(), item.goes_once()) {
+                result.once = Some(!item.goes_once());
             }
         }
     }
@@ -405,6 +418,36 @@ fn sticker_toggle(ui: &mut Ui, bottom_left: Pos2, on: bool) -> bool {
             "Vai como figurinha e fica guardada na biblioteca. Clique para enviar como foto."
         } else {
             "Fazer uma figurinha desta imagem"
+        })
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .clicked()
+}
+
+/// "Visualização única", a switch over the bottom right corner of the picture: lit when whoever
+/// receives it opens it a single time. Returns whether it was clicked.
+fn once_toggle(ui: &mut Ui, bottom_right: Pos2, on: bool) -> bool {
+    const LIT: Color32 = Color32::from_rgb(0x25, 0xd3, 0x66);
+    let ink = if on { Color32::from_rgb(0x06, 0x2e, 0x1a) } else { Color32::WHITE };
+    let galley = ui.painter().layout_no_wrap("Visualização única".to_owned(), fonts::medium(13.0), ink);
+    let width = galley.size().x + 48.0;
+    let rect = Rect::from_min_size(pos2(bottom_right.x - width, bottom_right.y - 34.0), vec2(width, 34.0));
+    let response = ui.interact(rect, ui.make_persistent_id("attach-once-toggle"), Sense::click());
+    response.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, on, "Enviar como visualização única"));
+    let fill = match (on, response.hovered()) {
+        (true, false) => LIT,
+        (true, true) => Color32::from_rgb(0x4a, 0xe0, 0x82),
+        (false, false) => Color32::from_black_alpha(150),
+        (false, true) => Color32::from_black_alpha(200),
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, 17.0, fill);
+    icons::draw(painter, pos2(rect.left() + 23.0, rect.center().y), 19.0, Icon::Once, ink);
+    painter.galley(pos2(rect.left() + 38.0, rect.center().y - galley.size().y / 2.0), galley, ink);
+    response
+        .on_hover_text(if on {
+            "Quem receber abre uma vez só, e não pode salvar nem encaminhar. Clique para enviar normalmente."
+        } else {
+            "Enviar para ser aberto uma vez só"
         })
         .on_hover_cursor(CursorIcon::PointingHand)
         .clicked()

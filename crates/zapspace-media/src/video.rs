@@ -161,7 +161,7 @@ fn convert_span(
         duration_ms: facts.duration_ms,
         ..MediaInfo::default()
     };
-    Ok(OutgoingMedia { kind: MessageKind::Video, caption: None, info, path: fresh.keep() })
+    Ok(OutgoingMedia { kind: MessageKind::Video, caption: None, info, path: fresh.keep(), once: false })
 }
 
 /// As [`convert`], of only a stretch of the movie: from where, and for how long.
@@ -200,7 +200,7 @@ fn convert_span(
         thumbnail,
         ..MediaInfo::default()
     };
-    Ok(OutgoingMedia { kind: MessageKind::Video, caption: None, info, path: fresh.keep() })
+    Ok(OutgoingMedia { kind: MessageKind::Video, caption: None, info, path: fresh.keep(), once: false })
 }
 
 /// Converted by the helper, to the best picture that fits [`MAX_BYTES`]. The size of what was made.

@@ -122,6 +122,8 @@ pub struct SentMedia {
     pub file_len: Option<u64>,
     /// The same for the sound of a sticker; `None` for anything that has none.
     pub sound_len: Option<u64>,
+    /// It was to be seen a single time.
+    pub once: bool,
 }
 
 impl fmt::Debug for SentMedia {
@@ -181,6 +183,7 @@ struct Inner {
     send_order: Vec<MessageId>,
     presence: Vec<bool>,
     read: Vec<(Jid, Vec<MessageId>)>,
+    opened_once: Vec<(Jid, MessageId)>,
     logouts: u32,
     pair_phones: Vec<Option<String>>,
     credentials: Vec<zapspace_model::Secret>,
@@ -303,6 +306,7 @@ impl Default for Inner {
             send_order: Vec::new(),
             presence: Vec::new(),
             read: Vec::new(),
+            opened_once: Vec::new(),
             logouts: 0,
             pair_phones: Vec::new(),
             credentials: Vec::new(),
@@ -719,6 +723,11 @@ impl MockServer {
     /// Every `MarkRead` the app issued, oldest first.
     pub fn read_log(&self) -> Vec<(Jid, Vec<MessageId>)> {
         self.lock().read.clone()
+    }
+
+    /// Every message to be seen a single time the app said it opened, oldest first.
+    pub fn opened_once_log(&self) -> Vec<(Jid, MessageId)> {
+        self.lock().opened_once.clone()
     }
 
     /// How many times the app asked to unlink the device.
@@ -1446,6 +1455,7 @@ async fn on_command(
                     info: media.info.clone(),
                     file_len,
                     sound_len: media.sound_path().and_then(|path| std::fs::metadata(path).ok()).map(|meta| meta.len()),
+                    once: media.once,
                 });
                 (inner.fail_sends || file_len.is_none(), inner.latency)
             };
@@ -1749,6 +1759,7 @@ async fn on_command(
             let ids = messages.into_iter().map(|target| target.id).collect();
             server.lock().read.push((chat, ids));
         }
+        Command::OpenedOnce { chat, message } => server.lock().opened_once.push((chat, message.id)),
         Command::SetPresence { online } => server.lock().presence.push(online),
         // Nothing is being asked: the account is in.
         Command::Login(input) => server.lock().login_inputs.push(input),

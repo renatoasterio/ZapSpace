@@ -190,6 +190,28 @@ pub fn kind_label(kind: MessageKind) -> &'static str {
     }
 }
 
+/// What stands in the conversation for something to be seen a single time: what it is,
+/// and under it what can be done about it.
+pub fn once_lines(message: &zapspace_model::Message, once: zapspace_model::Once) -> (&'static str, &'static str) {
+    use zapspace_model::Once;
+
+    let what = match message.kind {
+        MessageKind::Image => "Foto de visualização única",
+        MessageKind::Video => "Vídeo de visualização única",
+        MessageKind::Audio | MessageKind::Voice => "Áudio de visualização única",
+        _ => "Mensagem de visualização única",
+    };
+    let sound = matches!(message.kind, MessageKind::Audio | MessageKind::Voice);
+    let about = match once {
+        Once::Elsewhere => "Abra no celular para ver",
+        _ if message.from_me => "Só quem recebe pode abrir",
+        Once::Sealed if sound => "Clique para ouvir, uma vez só",
+        Once::Sealed => "Clique para abrir, uma vez só",
+        Once::Opened => "Você já abriu",
+    };
+    (what, about)
+}
+
 /// The words of a text without the signs typed to dress them ("*bold*" reads "bold"), for
 /// where they are shown on one line and plain: the line under a chat's name, a quote.
 /// `None` when no sign counts, and the text is shown as it is.

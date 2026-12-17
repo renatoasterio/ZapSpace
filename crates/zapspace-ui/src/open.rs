@@ -154,6 +154,9 @@ pub struct Viewer {
     pub failed: bool,
     /// It is a film: the viewer plays it instead of waiting for a picture.
     pub film: bool,
+    /// It was sent to be seen a single time: it is not saved, copied or sent on, and
+    /// the viewer does not go from it to the ones beside it.
+    pub once: bool,
 }
 
 /// Everything that is open or being opened.
@@ -266,6 +269,15 @@ impl Opened {
         self.close_look();
     }
 
+    /// Whether the file at `path`, of `key`, is still in use: awaited, on show in the
+    /// viewer, playing, or shown by a program of the system.
+    pub fn holds(&self, key: &MediaKey, path: &Path) -> bool {
+        self.waiting.contains_key(key)
+            || self.viewer.as_ref().is_some_and(|viewer| viewer.key == *key)
+            || self.player.is_playing(key)
+            || (self.look.is_some() && self.looked.as_deref() == Some(path))
+    }
+
     /// Whether the user asked for the file of `key` and it has not arrived.
     pub fn is_waiting(&self, key: &MediaKey) -> bool {
         self.waiting.contains_key(key)
@@ -297,6 +309,7 @@ impl Opened {
                     image: None,
                     failed: false,
                     film: false,
+                    once: false,
                 });
                 Next::LoadPicture { key, path }
             }
@@ -313,8 +326,15 @@ impl Opened {
                     self.story_reel = Some((key, path));
                 } else {
                     self.stepped = None;
-                    self.viewer =
-                        Some(Viewer { key, path, name: waiting.name, image: None, failed: false, film: true });
+                    self.viewer = Some(Viewer {
+                        key,
+                        path,
+                        name: waiting.name,
+                        image: None,
+                        failed: false,
+                        film: true,
+                        once: false,
+                    });
                 }
                 Next::Nothing
             }

@@ -59,6 +59,8 @@ pub async fn handle<W: Wire>(ctx: Arc<Ctx<W>>, command: Command) {
                 mark_read(ctx, &chat, through).await;
             }
         }
+        // Telegram has nothing that is seen a single time among what is shown here.
+        Command::OpenedOnce { .. } => {}
         Command::Typing { chat } => {
             if let Some(peer) = ctx.peer(&chat) {
                 let action = tl::enums::SendMessageAction::SendMessageTypingAction;

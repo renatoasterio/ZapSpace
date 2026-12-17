@@ -18,9 +18,9 @@ use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep_until, timeout};
 use tracing::{debug, error, info, warn};
 use zapspace_model::{
-    AccountDirs, AccountId, AccountProfile, Change, Channel, ChatMeta, ContactInfo, DeliveryStatus, FetchError, Jid,
-    LinkState, LoginInput, MediaPart, Message, MessageChange, MessageId, MessageKind, Origin, OutgoingMedia, Quote,
-    ReadTarget, Secret, SecretKey, Timestamp, Unread, sticker_sound_path,
+    AccountDirs, AccountId, AccountProfile, Change, Channel, ChatMeta, ContactInfo, DeliveryStatus, Extra, FetchError,
+    Jid, LinkState, LoginInput, MediaPart, Message, MessageChange, MessageId, MessageKind, Once, Origin, OutgoingMedia,
+    Quote, ReadTarget, Secret, SecretKey, Timestamp, Unread, sticker_sound_path,
 };
 use zapspace_store::{Archive, IngestOutcome, PendingMedia, PendingText, StoreError};
 use zapspace_wa::{AccountContext, Backend, Command, Committed, Event as WaEvent, FetchOf, Profile, Reply, Session};
@@ -240,6 +240,11 @@ pub(crate) enum Cmd {
     },
     MarkRead {
         chat: Jid,
+    },
+    /// What somebody sent to be seen a single time was opened.
+    OpenOnce {
+        chat: Jid,
+        id: MessageId,
     },
     Fetch {
         chat: Jid,
@@ -593,6 +598,14 @@ impl AccountHandle {
     /// or stops, so the path is only good for now: ask again next time.
     pub fn fetch_media(&self, chat: &Jid, id: &MessageId, part: MediaPart) {
         let _ = self.commands.send(Cmd::Fetch { chat: chat.clone(), id: id.clone(), part, asked: true });
+    }
+
+    /// Says that the attachment of a message somebody sent to be seen a single time is
+    /// on show: from here on it cannot be brought again, and whoever sent it is told it
+    /// was opened. Ask once its file is here ([`Event::MediaFetched`]); the file itself
+    /// is the caller's to delete when the user is done with it.
+    pub fn open_once(&self, chat: &Jid, id: &MessageId) {
+        let _ = self.commands.send(Cmd::OpenOnce { chat: chat.clone(), id: id.clone() });
     }
 
     /// As [`AccountHandle::fetch_media`], for a file nobody asked to open (a sticker
@@ -1025,6 +1038,7 @@ impl Actor {
                     self.store_pending_media(chat, id, media).await;
                 }
                 Some(Cmd::MarkRead { chat }) => self.read_offline(&chat).await,
+                Some(Cmd::OpenOnce { chat, id }) => self.open_once(None, chat, id).await,
                 Some(Cmd::Fetch { chat, id, part, asked }) => self.fetch(None, chat, id, part, asked).await,
                 Some(Cmd::Retry { chat, id }) => {
                     self.retry(&chat, id).await;
@@ -1087,6 +1101,7 @@ impl Actor {
                         self.store_pending_media(chat, id, media).await;
                     }
                     Some(Cmd::MarkRead { chat }) => self.read_offline(&chat).await,
+                    Some(Cmd::OpenOnce { chat, id }) => self.open_once(None, chat, id).await,
                     Some(Cmd::Fetch { chat, id, part, asked }) => self.fetch(None, chat, id, part, asked).await,
                     Some(Cmd::Retry { chat, id }) => {
                         self.retry(&chat, id).await;
@@ -1263,6 +1278,10 @@ impl Actor {
             }
             Cmd::MarkRead { chat } => {
                 self.read_chat(live, &chat, None).await;
+                None
+            }
+            Cmd::OpenOnce { chat, id } => {
+                self.open_once(Some(live), chat, id).await;
                 None
             }
             Cmd::Fetch { chat, id, part, asked } => {
@@ -1499,6 +1518,8 @@ impl Actor {
         let words = original.text.as_deref().is_some_and(|text| !text.is_empty());
         let can_go = match original.kind {
             MessageKind::Revoked | MessageKind::System | MessageKind::Unsupported => false,
+            // What is to be seen a single time is never sent on.
+            _ if original.once().is_some() => false,
             MessageKind::Text => words,
             // An attachment goes by its keys, which are in what was kept of it.
             _ => original.raw.is_some(),
@@ -1708,7 +1729,7 @@ impl Actor {
     /// file: the media half of the outbox. Same promise as for a text.
     async fn store_pending_media(&mut self, chat: Jid, id: MessageId, media: OutgoingMedia) -> bool {
         let sender = self.shared.profile().own_address().unwrap_or_else(|| chat.clone());
-        let message = Message {
+        let mut message = Message {
             id,
             chat: chat.clone(),
             sender,
@@ -1723,8 +1744,14 @@ impl Actor {
             media: Some(media.info.clone()),
             raw: None,
             quote: None,
-            extra: None,
+            extra: media.once.then(|| Extra { once: Some(Once::Sealed), ..Extra::default() }),
         };
+        if media.once
+            && let Some(info) = message.media.as_mut()
+        {
+            // Nothing of it is kept to be shown: not here either.
+            info.thumbnail = None;
+        }
         let file = media.path;
         let result = self.blocking(move |archive| archive.queue_media(&message, &file)).await;
         let Some(outcome) = self.checked(result) else {
@@ -2228,14 +2255,17 @@ impl Actor {
         let dirs = self.shared.dirs.clone();
         let result = self
             .blocking(move |archive| {
-                if let Some(raw) = raw {
+                // What goes to be seen a single time is not kept to be opened here: neither
+                // the keys to it nor its file.
+                let once = archive.message(&chat, &id)?.is_some_and(|stored| stored.message.once().is_some());
+                if let Some(raw) = raw.filter(|_| !once) {
                     archive.set_raw(&chat, &id, &raw)?;
                 }
                 if let Some(file) = archive.finish_outbox(&chat, &id)? {
                     // What was just sent is what the user is most likely to open next:
                     // it goes to the viewing folder instead of being downloaded back.
-                    let kept =
-                        archive.message(&chat, &id)?.is_some_and(|stored| keep_sent(&dirs, &file, &stored.message));
+                    let kept = !once
+                        && archive.message(&chat, &id)?.is_some_and(|stored| keep_sent(&dirs, &file, &stored.message));
                     if !kept {
                         delete_prepared(&outbox, &file);
                     }
@@ -2403,6 +2433,30 @@ impl Actor {
         }
     }
 
+    /// The attachment of a message to be seen a single time is on show: the keys to it
+    /// are thrown away, and whoever sent it is told, when there is a connection to say
+    /// it through.
+    async fn open_once(&mut self, live: Option<&mut Live>, chat: Jid, id: MessageId) {
+        let result = {
+            let (chat, id) = (chat.clone(), id.clone());
+            self.blocking(move |archive| {
+                if !archive.open_once(&chat, &id)? {
+                    return Ok(None);
+                }
+                Ok(archive.message(&chat, &id)?.map(|stored| stored.message.sender))
+            })
+            .await
+        };
+        let Some(Some(sender)) = self.checked(result) else {
+            return;
+        };
+        if let Some(live) = live.filter(|live| live.online) {
+            let message = ReadTarget { id, sender };
+            let _ = live.commands.try_send(Command::OpenedOnce { chat: chat.clone(), message });
+        }
+        self.shared.emit(Event::MessagesChanged { account: self.shared.id, chat });
+    }
+
     /// Brings the file of a message to the viewing folder and tells the UI where
     /// it is. `live` is the session, when there is one.
     async fn fetch(&mut self, live: Option<&mut Live>, chat: Jid, id: MessageId, part: MediaPart, asked: bool) {
@@ -2425,6 +2479,18 @@ impl Actor {
             return answer(Err(FetchError::NotMedia));
         };
         let info = message.media.clone().unwrap_or_default();
+        if message.once().is_some() && !(asked && message.can_open_once()) {
+            // Opened already, ours, never here, or not asked for by the user: nothing of
+            // it is brought, and a file of it that stayed behind goes.
+            if !message.can_open_once()
+                && let Ok(folder) = self.shared.dirs.ensure_viewing()
+            {
+                let file = folder.join(viewing::file_name(&chat, &id, part, message.kind, &info));
+                let _ = std::fs::remove_file(file.with_extension("wav"));
+                let _ = std::fs::remove_file(file);
+            }
+            return answer(Err(FetchError::NotMedia));
+        }
         let has_part = match part {
             MediaPart::Main => message.kind.has_media(),
             MediaPart::StickerSound => message.kind == MessageKind::Sticker && info.duration_ms > 0,
@@ -2841,6 +2907,8 @@ impl Actor {
             if listens
                 && matches!(message.kind, MessageKind::Voice | MessageKind::Audio)
                 && message.text.as_deref().is_none_or(str::is_empty)
+                // One to be heard a single time is not brought before it is opened.
+                && message.once().is_none()
             {
                 sounds.push((message.chat.clone(), message.id.clone()));
             }
