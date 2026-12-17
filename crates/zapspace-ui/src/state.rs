@@ -4201,6 +4201,15 @@ fn name_people(page: &mut zapspace_model::MessagePage, tab: &AccountTab) -> Vec<
     let mut known: HashMap<String, Option<String>> = HashMap::new();
     let mut marks = Vec::new();
     for stored in &mut page.messages {
+        // The words of the message it answers point at people the same way.
+        if let Some(quote) = stored.message.quote.as_mut().filter(|quote| quote.text.contains('@')) {
+            let pointed = format::name_mentions(&quote.text, |digits| {
+                known.entry(digits.to_owned()).or_insert_with(|| mentioned(archive, own, digits)).clone()
+            });
+            if let Some(named) = pointed.text {
+                quote.text = named;
+            }
+        }
         // Words the service dressed are kept as they came: its marks count their bytes.
         if stored.message.extra.as_ref().is_some_and(|extra| !extra.spans.is_empty()) {
             continue;
@@ -5347,6 +5356,14 @@ mod tests {
         // Somebody of the address book, the account itself under its hidden address and
         // under its number, and a stranger.
         said.text = Some("@196847041777902 e @777000111222333 (@5511900000001), falem com @5511955554444".to_owned());
+        // It answers a photo whose caption points at somebody too.
+        said.quote = Some(zapspace_model::Quote {
+            id: MessageId::new("3EB0FOTOANTIGA"),
+            sender: jid(ANA),
+            kind: zapspace_model::MessageKind::Image,
+            text: "Foto: @196847041777902".to_owned(),
+            origin: None,
+        });
         fixture.servers[EMPRESA].deliver(vec![said]);
         fixture.settle();
         let named = "@Carla Obras e @Você (@Você), falem com @5511955554444";
@@ -5357,6 +5374,8 @@ mod tests {
         let thread = fixture.model.thread.as_ref().unwrap();
         let last = thread.rows().last().unwrap();
         assert_eq!(last.message.text.as_deref(), Some(named));
+        let quoted = last.message.quote.as_ref().map(|quote| quote.text.as_str());
+        assert_eq!(quoted, Some("Foto: @Carla Obras"), "and so do the words it answers");
         let marked: Vec<&str> = last.mentions.iter().map(|span| &named[span.clone()]).collect();
         assert_eq!(marked, ["@Carla Obras", "@Você", "@Você", "@5511955554444"]);
     }
