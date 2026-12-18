@@ -1700,7 +1700,7 @@ async fn deliver(client: &Client, bridge: &Bridge, chat: &Jid, message_id: &Mess
                 sleep(Duration::from_secs(u64::from(attempt) * 2)).await;
             }
             Ok(Err(error)) => {
-                warn!(%error, detail = ?error, "the text could not be sent");
+                warn!(%error, chain = %chain_of(&error), fresh, "the text could not be sent");
                 if refused_by_server(&error) {
                     why_refused(client, &to).await;
                 }
@@ -1886,7 +1886,10 @@ async fn deliver_media(
                 sleep(Duration::from_secs(u64::from(attempt) * 2)).await;
             }
             Ok(Err(error)) => {
-                warn!(%error, detail = ?error, "the attachment could not be sent");
+                warn!(%error, chain = %chain_of(&error), fresh, "the attachment could not be sent");
+                if audience.is_none() && refused_by_server(&error) {
+                    why_refused(client, &to).await;
+                }
                 return None;
             }
             Err(_) if attempt < SEND_ATTEMPTS => debug!(attempt, "sending took too long, trying again"),
@@ -2052,6 +2055,15 @@ enum Again {
 }
 
 fn again(error: &SendError) -> Again {
+    use whatsapp_rust::error::ErrorChainExt as _;
+    again_knowing(error, error.server_rejection().is_some())
+}
+
+/// [`again`], told whether a refusal of the server is somewhere behind the error. A send to
+/// a group asks its questions (who is in it, their devices, their keys) deep inside the
+/// library, and a refusal of one of them comes back wrapped as a failure of its own, with
+/// nothing on the outside that says the server was the one to refuse.
+fn again_knowing(error: &SendError, refused: bool) -> Again {
     use whatsapp_rust::request::IqError;
     match error {
         SendError::NotLoggedIn | SendError::Client(_) => Again::Wait,
@@ -2070,8 +2082,31 @@ fn again(error: &SendError) -> Again {
         SendError::Iq(IqError::ServerError { .. })
         | SendError::NoRecipientDevice(_)
         | SendError::PrimaryDeviceRejected(_) => Again::Fresh,
+        _ if refused => Again::Fresh,
         _ => Again::No,
     }
+}
+
+/// Every error behind a failed send, nearest first, for the log: the outermost one alone
+/// does not say which question the server refused.
+fn chain_of(error: &SendError) -> String {
+    use whatsapp_rust::error::ErrorChainExt as _;
+    let kind = match error {
+        SendError::Iq(_) => "iq",
+        SendError::Client(_) => "client",
+        SendError::Internal(_) => "internal",
+        SendError::NoRecipientDevice(_) => "no-device",
+        SendError::PrimaryDeviceRejected(_) => "primary-rejected",
+        _ => "other",
+    };
+    let mut told: Vec<String> = Vec::new();
+    for source in error.sources() {
+        let line = source.to_string();
+        if told.last() != Some(&line) {
+            told.push(line);
+        }
+    }
+    format!("{kind}: {}", told.join(" <- "))
 }
 
 /// Whether a send that failed with `error` is worth another attempt. Asking for the
@@ -2101,7 +2136,8 @@ fn send_options(id: &whatsapp_rust::MessageId, fresh: bool) -> SendOptions {
 /// The server answered one of the questions that come before a message goes out with an
 /// error of its own, which says a number and not which question it was.
 fn refused_by_server(error: &SendError) -> bool {
-    matches!(error, SendError::Iq(whatsapp_rust::request::IqError::ServerError { .. }))
+    use whatsapp_rust::error::ErrorChainExt as _;
+    error.server_rejection().is_some()
 }
 
 /// A message to a group was refused by the server before it went out. Sending to a group
@@ -3109,7 +3145,7 @@ async fn mark_opened(client: &Client, chat: &Jid, message: &ReadTarget) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Again, again, answered, pointed_digits, send_options, tries_again, upright_turns};
+    use super::{Again, again, again_knowing, answered, pointed_digits, send_options, tries_again, upright_turns};
 
     /// The library hands over only the kinds it was asked for: what is seen once and
     /// stayed on the phone comes as one of them, and unasked it would never be shown.
@@ -3149,6 +3185,13 @@ mod tests {
 
         let refused = SendError::PrimaryDeviceRejected(PrimaryDeviceRejected::new(400));
         assert_eq!(again(&refused), Again::Fresh);
+
+        // A refusal of the server that comes wrapped, as the ones of a send to a group do:
+        // tried once more with everything asked for again, and not given up on at once.
+        let wrapped = || SendError::Internal("received a server error response: code=400".into());
+        assert_eq!(again(&wrapped()), Again::No, "nothing behind it says the server refused");
+        assert_eq!(again_knowing(&wrapped(), true), Again::Fresh);
+        assert_eq!(again_knowing(&SendError::NotLoggedIn, true), Again::Wait, "the connection comes first");
         let mut fresh = false;
         assert!(tries_again(&refused, &mut fresh), "once, with the devices asked for again");
         assert!(fresh);
