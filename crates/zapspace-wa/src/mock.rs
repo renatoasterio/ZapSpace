@@ -159,6 +159,10 @@ struct Inner {
     video_calls: Vec<String>,
     camera_switches: Vec<(String, bool)>,
     members: HashMap<Jid, Vec<crate::GroupMember>>,
+    /// What each group says about itself.
+    descriptions: HashMap<Jid, String>,
+    /// The people who do not let themselves be put in groups.
+    private_people: std::collections::HashSet<Jid>,
     group_names: Vec<(Jid, String)>,
     group_names_asks: u32,
     settings: crate::AccountSettings,
@@ -287,6 +291,8 @@ impl Default for Inner {
             video_calls: Vec::new(),
             camera_switches: Vec::new(),
             members: HashMap::new(),
+            descriptions: HashMap::new(),
+            private_people: std::collections::HashSet::new(),
             group_names: Vec::new(),
             group_names_asks: 0,
             refuse: false,
@@ -642,6 +648,34 @@ impl MockServer {
     /// Says who is in a group.
     pub fn set_group_members(&self, group: &Jid, members: Vec<crate::GroupMember>) {
         self.lock().members.insert(group.clone(), members);
+    }
+
+    /// Who is in a group now, by address.
+    pub fn group_members(&self, group: &Jid) -> Vec<Jid> {
+        self.lock()
+            .members
+            .get(group)
+            .map(|members| members.iter().map(|member| member.jid.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    /// Says what a group says about itself.
+    pub fn set_group_description(&self, group: &Jid, text: &str) {
+        self.lock().descriptions.insert(group.clone(), text.to_owned());
+    }
+
+    pub fn group_description(&self, group: &Jid) -> Option<String> {
+        self.lock().descriptions.get(group).cloned()
+    }
+
+    /// What a group is called on the pretend server.
+    pub fn group_name(&self, group: &Jid) -> Option<String> {
+        self.lock().group_names.iter().find(|(jid, _)| jid == group).map(|(_, name)| name.clone())
+    }
+
+    /// Makes a person refuse to be put in groups.
+    pub fn set_private(&self, person: &Jid) {
+        self.lock().private_people.insert(person.clone());
     }
 
     /// Gives a person or a group a profile picture, or takes it away, and says so
@@ -1678,9 +1712,27 @@ async fn on_command(
         }
         Command::GroupMembers { chat, reply } => {
             let inner = server.lock();
-            let answer =
-                if inner.fail_sends { Err(()) } else { Ok(inner.members.get(&chat).cloned().unwrap_or_default()) };
+            let answer = if inner.fail_sends {
+                Err(())
+            } else {
+                Ok(crate::GroupInfo {
+                    members: inner.members.get(&chat).cloned().unwrap_or_default(),
+                    description: inner.descriptions.get(&chat).cloned(),
+                    locked: false,
+                    admins_add: true,
+                })
+            };
             let _ = reply.send(answer);
+        }
+        Command::ChangeGroup { chat, change, reply } => {
+            let (done, renamed) = {
+                let mut inner = server.lock();
+                change_group(&mut inner, &chat, change)
+            };
+            if let Some(name) = renamed {
+                events.send(Event::GroupNames(vec![(chat, name)])).await.ok()?;
+            }
+            let _ = reply.send(done);
         }
         Command::FindNumber { phone, reply } => {
             let inner = server.lock();
@@ -1919,6 +1971,77 @@ fn starting_settings() -> crate::AccountSettings {
 
 /// Does to the settings what the server would. A rule the kind does not have, an empty
 /// name and a group are refused.
+/// Changes a group of the pretend server as the real one would: who is in it is for who
+/// runs it to say. A new name comes back, to be told.
+fn change_group(
+    inner: &mut Inner,
+    chat: &Jid,
+    change: crate::GroupChange,
+) -> (Result<(), crate::GroupRefusal>, Option<String>) {
+    use crate::{GroupChange, GroupRefusal};
+    if inner.fail_sends {
+        return (Err(GroupRefusal::Failed), None);
+    }
+    let admin = inner.admin_of.contains(chat);
+    let member = |jid: Jid| crate::GroupMember {
+        phone: jid.as_str().ends_with("@s.whatsapp.net").then(|| jid.user().to_owned()),
+        jid,
+        hushed: false,
+        admin: false,
+        own: false,
+    };
+    match change {
+        GroupChange::Name(name) => {
+            let name = name.trim().to_owned();
+            if name.is_empty() {
+                return (Err(GroupRefusal::Failed), None);
+            }
+            inner.group_names.retain(|(jid, _)| jid != chat);
+            inner.group_names.push((chat.clone(), name.clone()));
+            (Ok(()), Some(name))
+        }
+        GroupChange::Description(text) => {
+            match text.trim() {
+                "" => inner.descriptions.remove(chat),
+                text => inner.descriptions.insert(chat.clone(), text.to_owned()),
+            };
+            (Ok(()), None)
+        }
+        GroupChange::Add(_) | GroupChange::AddNumber(_) | GroupChange::Remove(_) if !admin => {
+            (Err(GroupRefusal::NotAllowed), None)
+        }
+        GroupChange::Add(people) => {
+            if people.iter().any(|person| inner.private_people.contains(person)) {
+                return (Err(GroupRefusal::Private), None);
+            }
+            let members = inner.members.entry(chat.clone()).or_default();
+            for person in people {
+                if !members.iter().any(|known| known.jid == person) {
+                    members.push(member(person));
+                }
+            }
+            (Ok(()), None)
+        }
+        GroupChange::AddNumber(phone) => {
+            if inner.no_such_numbers.contains(&phone) {
+                return (Err(GroupRefusal::NoSuchNumber), None);
+            }
+            let person = Jid::new(format!("{phone}@s.whatsapp.net"));
+            let members = inner.members.entry(chat.clone()).or_default();
+            if !members.iter().any(|known| known.jid == person) {
+                members.push(member(person));
+            }
+            (Ok(()), None)
+        }
+        GroupChange::Remove(people) => {
+            if let Some(members) = inner.members.get_mut(chat) {
+                members.retain(|known| !people.contains(&known.jid));
+            }
+            (Ok(()), None)
+        }
+    }
+}
+
 fn change_setting(settings: &mut crate::AccountSettings, change: crate::SettingChange) -> bool {
     use crate::SettingChange;
     match change {

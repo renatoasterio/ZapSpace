@@ -1323,7 +1323,22 @@ async fn session(context: AccountContext, mut commands: mpsc::Receiver<Command>,
                 Some(Command::GroupMembers { chat, reply }) => {
                     let client = client.clone();
                     tokio::spawn(async move {
-                        let _ = reply.send(group_members(&client, &chat).await);
+                        let _ = reply.send(group_info(&client, &chat).await);
+                    });
+                }
+                Some(Command::ChangeGroup { chat, change, reply }) => {
+                    let (client, bridge) = (client.clone(), bridge.clone());
+                    tokio::spawn(async move {
+                        let renamed = match &change {
+                            crate::GroupChange::Name(name) => Some(name.trim().to_owned()),
+                            _ => None,
+                        };
+                        let done = change_group(&client, &chat, change).await;
+                        // The server tells the other devices of the new name, not the one that gave it.
+                        if let (Ok(()), Some(name)) = (&done, renamed) {
+                            bridge.emit(Event::GroupNames(vec![(chat, name)])).await;
+                        }
+                        let _ = reply.send(done);
                     });
                 }
                 Some(Command::RejectCall { id }) => {
@@ -2524,8 +2539,8 @@ async fn group_names(client: &Client, bridge: &Bridge) {
     }
 }
 
-/// Who is in a group, as the server tells it now.
-async fn group_members(client: &Client, chat: &Jid) -> Result<Vec<crate::GroupMember>, ()> {
+/// Who is in a group and what it says about itself, as the server tells it now.
+async fn group_info(client: &Client, chat: &Jid) -> Result<crate::GroupInfo, ()> {
     let group = convert::wa_jid(chat).filter(|_| chat.is_group()).ok_or(())?;
     let known = timeout(NUMBER_WAIT, client.groups().fetch_metadata(&group))
         .await
@@ -2533,7 +2548,7 @@ async fn group_members(client: &Client, chat: &Jid) -> Result<Vec<crate::GroupMe
         .map_err(|error| debug!(%error, "who is in a group could not be asked"))?;
     let own = own_addresses(client);
     let is_own = |address: &whatsapp_rust::Jid| own.iter().any(|mine| mine.user == address.user);
-    Ok(known
+    let members = known
         .participants
         .iter()
         .map(|member| {
@@ -2547,9 +2562,107 @@ async fn group_members(client: &Client, chat: &Jid) -> Result<Vec<crate::GroupMe
                 .as_ref()
                 .map(|number| number.user.to_string())
                 .or_else(|| jid.as_str().ends_with("@s.whatsapp.net").then(|| jid.user().to_owned()));
-            crate::GroupMember { jid, phone, hushed }
+            crate::GroupMember { jid, phone, hushed, admin: member.is_admin(), own: me }
         })
-        .collect())
+        .collect();
+    Ok(crate::GroupInfo {
+        members,
+        description: known.description.as_deref().map(str::trim).filter(|text| !text.is_empty()).map(str::to_owned),
+        locked: known.is_locked,
+        admins_add: known.member_add_mode != Some(whatsapp_rust::MemberAddMode::AllMemberAdd),
+    })
+}
+
+/// Who is in a group, as the server tells it now.
+async fn group_members(client: &Client, chat: &Jid) -> Result<Vec<crate::GroupMember>, ()> {
+    group_info(client, chat).await.map(|group| group.members)
+}
+
+/// What the server says when a person does not let this account put them in groups.
+const ADD_PRIVATE: &str = "403";
+/// What it says when the account may not do what it asked of a group.
+const NOT_ADMIN: u16 = 403;
+
+/// Changes a group on WhatsApp, for everybody in it.
+async fn change_group(client: &Client, chat: &Jid, change: crate::GroupChange) -> Result<(), crate::GroupRefusal> {
+    use crate::{GroupChange, GroupRefusal};
+    use whatsapp_rust::{GroupDescription, GroupError, GroupSubject, PreviousDescription};
+    let group = convert::wa_jid(chat).filter(|_| chat.is_group()).ok_or(GroupRefusal::Failed)?;
+    let refused = |error: GroupError| {
+        debug!(%error, "a group could not be changed");
+        match error {
+            GroupError::Iq(whatsapp_rust::IqError::ServerError { code: NOT_ADMIN, .. }) => GroupRefusal::NotAllowed,
+            _ => GroupRefusal::Failed,
+        }
+    };
+    let slow = |_| {
+        debug!("changing a group took too long");
+        GroupRefusal::Failed
+    };
+    let people = |jids: &[Jid]| -> Vec<whatsapp_rust::Jid> { jids.iter().filter_map(convert::wa_jid).collect() };
+    // Each person is answered for apart: one refusal is the refusal of the whole, as only
+    // one person is put in or taken out at a time from the window.
+    let each = |answers: Vec<whatsapp_rust::ParticipantChangeResponse>| match answers
+        .iter()
+        .find(|answer| !answer.is_ok())
+    {
+        None => Ok(()),
+        Some(answer) => {
+            debug!(error = ?answer.error, "the server refused somebody of a group");
+            Err(if answer.error.as_deref() == Some(ADD_PRIVATE) { GroupRefusal::Private } else { GroupRefusal::Failed })
+        }
+    };
+    match change {
+        GroupChange::Name(name) => {
+            let subject = GroupSubject::new(name.trim()).map_err(|_| GroupRefusal::Failed)?;
+            timeout(NUMBER_WAIT, client.groups().set_subject(group, subject)).await.map_err(slow)?.map_err(refused)
+        }
+        GroupChange::Description(text) => {
+            let text = text.trim();
+            let description = match text.is_empty() {
+                true => None,
+                false => Some(GroupDescription::new(text).map_err(|_| GroupRefusal::Failed)?),
+            };
+            timeout(NUMBER_WAIT, client.groups().set_description(group, description, PreviousDescription::Resolve))
+                .await
+                .map_err(slow)?
+                .map_err(refused)
+        }
+        GroupChange::Add(jids) => {
+            let people = people(&jids);
+            if people.is_empty() {
+                return Err(GroupRefusal::Failed);
+            }
+            each(
+                timeout(NUMBER_WAIT, client.groups().add_participants(group, &people))
+                    .await
+                    .map_err(slow)?
+                    .map_err(refused)?,
+            )
+        }
+        GroupChange::AddNumber(phone) => {
+            let found = find_number(client, &phone).await.map_err(|()| GroupRefusal::Failed)?;
+            let person = found.as_ref().and_then(convert::wa_jid).ok_or(GroupRefusal::NoSuchNumber)?;
+            each(
+                timeout(NUMBER_WAIT, client.groups().add_participants(group, &[person]))
+                    .await
+                    .map_err(slow)?
+                    .map_err(refused)?,
+            )
+        }
+        GroupChange::Remove(jids) => {
+            let people = people(&jids);
+            if people.is_empty() {
+                return Err(GroupRefusal::Failed);
+            }
+            each(
+                timeout(NUMBER_WAIT, client.groups().remove_participants(group, &people))
+                    .await
+                    .map_err(slow)?
+                    .map_err(refused)?,
+            )
+        }
+    }
 }
 
 /// The runs of digits a text points at people with: "@" and 5 to 20 digits, as a word.

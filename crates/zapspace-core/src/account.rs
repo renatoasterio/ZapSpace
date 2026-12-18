@@ -302,6 +302,11 @@ pub(crate) enum Cmd {
     GroupMembers {
         chat: Jid,
     },
+    /// Change a group: its name, what it says about itself, who is in it.
+    ChangeGroup {
+        chat: Jid,
+        change: zapspace_wa::GroupChange,
+    },
     /// Ask what the account is set to on WhatsApp.
     Settings,
     /// Change one of those settings.
@@ -703,6 +708,14 @@ impl AccountHandle {
         let _ = self.commands.send(Cmd::GroupMembers { chat: chat.clone() });
     }
 
+    /// Changes a group on the service, for everybody in it: what it is called, what it says
+    /// about itself, who is in it. When the service takes it, [`Event::GroupMembers`] brings
+    /// the group as it is now; otherwise nothing changes and [`Event::GroupNotChanged`]
+    /// says why.
+    pub fn change_group(&self, chat: &Jid, change: zapspace_wa::GroupChange) {
+        let _ = self.commands.send(Cmd::ChangeGroup { chat: chat.clone(), change });
+    }
+
     /// Pins a chat to the top of the list, or lets it go. A pin is kept in this app only,
     /// so there may be as many as the user likes (WhatsApp keeps three) and it works with
     /// the account offline; the phone does not show it. Letting go of a chat that was
@@ -1053,6 +1066,7 @@ impl Actor {
                 Some(Cmd::StatusReach) => self.status_reach(None),
                 Some(Cmd::FindNumber { phone }) => self.number_found(phone, Err(())),
                 Some(Cmd::GroupMembers { chat }) => self.group_members(None, chat),
+                Some(Cmd::ChangeGroup { chat, change }) => self.change_group(None, chat, change),
                 Some(Cmd::Settings) => self.settings(None),
                 Some(Cmd::ChangeSetting { change }) => self.change_setting(None, change),
                 Some(Cmd::SetChat { meta }) => self.refuse_chat(meta.jid),
@@ -1117,6 +1131,7 @@ impl Actor {
                     Some(Cmd::Avatar { jid }) => self.want_avatar(None, jid),
                     Some(Cmd::StatusReach) => self.status_reach(None), Some(Cmd::FindNumber { phone }) => self.number_found(phone, Err(())),
                 Some(Cmd::GroupMembers { chat }) => self.group_members(None, chat),
+                Some(Cmd::ChangeGroup { chat, change }) => self.change_group(None, chat, change),
                 Some(Cmd::Settings) => self.settings(None),
                 Some(Cmd::ChangeSetting { change }) => self.change_setting(None, change),
                     Some(Cmd::SetChat { meta }) => self.refuse_chat(meta.jid),
@@ -1298,6 +1313,10 @@ impl Actor {
             }
             Cmd::GroupMembers { chat } => {
                 self.group_members(Some(live), chat);
+                None
+            }
+            Cmd::ChangeGroup { chat, change } => {
+                self.change_group(Some(live), chat, change);
                 None
             }
             Cmd::Settings => {
@@ -2643,6 +2662,34 @@ impl Actor {
         });
     }
 
+    /// Changes a group on the server, on the side, and reads it again when the change is taken.
+    fn change_group(&self, live: Option<&mut Live>, chat: Jid, change: zapspace_wa::GroupChange) {
+        use zapspace_wa::GroupRefusal;
+        let shared = self.shared.clone();
+        let Some(commands) = live.filter(|live| live.online).map(|live| live.commands.clone()) else {
+            shared.emit(Event::GroupNotChanged { account: shared.id, chat, reason: GroupRefusal::Failed });
+            return;
+        };
+        tokio::spawn(async move {
+            let (reply, answer) = oneshot::channel();
+            let command = Command::ChangeGroup { chat: chat.clone(), change, reply };
+            let done = match commands.send(command).await {
+                Ok(()) => answer.await.unwrap_or(Err(GroupRefusal::Failed)),
+                Err(_) => Err(GroupRefusal::Failed),
+            };
+            if let Err(reason) = done {
+                shared.emit(Event::GroupNotChanged { account: shared.id, chat, reason });
+                return;
+            }
+            let (reply, answer) = oneshot::channel();
+            let group = match commands.send(Command::GroupMembers { chat: chat.clone(), reply }).await {
+                Ok(()) => answer.await.unwrap_or(Err(())).ok(),
+                Err(_) => None,
+            };
+            shared.emit(Event::GroupMembers { account: shared.id, chat, group });
+        });
+    }
+
     /// Asks the server who is in a group, on the side; nobody can say with the account away.
     fn group_members(&self, live: Option<&mut Live>, chat: Jid) {
         let shared = self.shared.clone();
@@ -2651,12 +2698,12 @@ impl Actor {
             live.online && live.commands.try_send(Command::GroupMembers { chat: chat.clone(), reply }).is_ok()
         });
         if !asked {
-            shared.emit(Event::GroupMembers { account: shared.id, chat, members: None });
+            shared.emit(Event::GroupMembers { account: shared.id, chat, group: None });
             return;
         }
         tokio::spawn(async move {
-            let members = answer.await.unwrap_or(Err(())).ok();
-            shared.emit(Event::GroupMembers { account: shared.id, chat, members });
+            let group = answer.await.unwrap_or(Err(())).ok();
+            shared.emit(Event::GroupMembers { account: shared.id, chat, group });
         });
     }
 

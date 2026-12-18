@@ -166,6 +166,50 @@ pub struct GroupMember {
     /// Set on this account's own entry when the group lets only who runs it write, and
     /// this account does not run it.
     pub hushed: bool,
+    /// They run the group.
+    pub admin: bool,
+    /// It is this account's own entry.
+    pub own: bool,
+}
+
+/// A group, as the server tells it now.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GroupInfo {
+    pub members: Vec<GroupMember>,
+    /// What the group says about itself.
+    pub description: Option<String>,
+    /// Only who runs the group may change its name and what it says about itself.
+    pub locked: bool,
+    /// Only who runs the group may put people in it.
+    pub admins_add: bool,
+}
+
+/// One change to a group, for everybody in it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GroupChange {
+    /// What the group is called.
+    Name(String),
+    /// What the group says about itself; nothing takes it away.
+    Description(String),
+    /// Put these people in the group.
+    Add(Vec<Jid>),
+    /// Put in the group whoever has this phone number (digits only, with the country code).
+    AddNumber(String),
+    /// Take these people out of the group.
+    Remove(Vec<Jid>),
+}
+
+/// Why a [`GroupChange`] did not hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GroupRefusal {
+    /// The group lets only who runs it do that, and this account does not.
+    NotAllowed,
+    /// The phone number is not on the service.
+    NoSuchNumber,
+    /// The person does not let themselves be put in groups by this account.
+    Private,
+    /// It could not be asked now, or the service did not take it.
+    Failed,
 }
 
 /// The message a text answers, as it goes out with the answer.
@@ -361,11 +405,18 @@ pub enum Command {
         change: SettingChange,
         reply: oneshot::Sender<bool>,
     },
-    /// Ask who is in a group. `Err` when the server could not be asked. A text sent to
+    /// Ask who is in a group, and what it says about itself. `Err` when the server could not be asked. A text sent to
     /// a group with "@" and the digits of a member's address points at that member.
     GroupMembers {
         chat: Jid,
-        reply: oneshot::Sender<Result<Vec<GroupMember>, ()>>,
+        reply: oneshot::Sender<Result<GroupInfo, ()>>,
+    },
+    /// Change a group: its name, what it says about itself, who is in it. `reply` hears
+    /// whether the service took it. A new name comes as [`Event::GroupNames`] too.
+    ChangeGroup {
+        chat: Jid,
+        change: GroupChange,
+        reply: oneshot::Sender<Result<(), GroupRefusal>>,
     },
     /// Ask what the groups the account is in are called. Answered with
     /// [`Event::GroupNames`], when the server could be asked: one answer for all of them.

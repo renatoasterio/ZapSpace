@@ -1753,13 +1753,13 @@ async fn who_is_in_a_group_is_asked_as_each_kind_of_group_tells_it() {
     };
     let (command, answer) = members(Jid::tg_super(CLASS));
     run.tell(command).await;
-    let found = heard(answer).await.unwrap();
+    let found = heard(answer).await.unwrap().members;
     let who: Vec<(Jid, Option<&str>)> =
         found.iter().map(|member| (member.jid.clone(), member.phone.as_deref())).collect();
     assert_eq!(who, [(ana(), None), (Jid::tg_user(7), Some("5511977776666"))]);
     let (command, answer) = members(Jid::tg_chat(GROUP));
     run.tell(command).await;
-    assert_eq!(heard(answer).await.unwrap().len(), 1);
+    assert_eq!(heard(answer).await.unwrap().members.len(), 1);
     // A person is not a group.
     let (command, answer) = members(ana());
     run.tell(command).await;

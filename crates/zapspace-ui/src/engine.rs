@@ -959,15 +959,26 @@ async fn open_demo(
             server.queue_history(talk);
         }
         server.queue_history(group_history(&group, &members, history, 3));
-        let in_group = members
-            .iter()
-            .map(|(jid, _)| zapspace_wa::GroupMember {
+        // The account runs its group, as whoever made it does.
+        let me = zapspace_wa::GroupMember {
+            phone: Some(account.phone.to_owned()),
+            jid: person_jid(account.phone),
+            hushed: false,
+            admin: true,
+            own: true,
+        };
+        let in_group = std::iter::once(me)
+            .chain(members.iter().enumerate().map(|(index, (jid, _))| zapspace_wa::GroupMember {
                 phone: Some(jid.user().to_owned()),
                 jid: jid.clone(),
                 hushed: false,
-            })
+                admin: index == 0,
+                own: false,
+            }))
             .collect();
         server.set_group_members(&group, in_group);
+        server.set_admin_of(&group);
+        server.set_group_description(&group, "Pedidos, prazos e recados do time. Assuntos pessoais, no particular.");
         // Some have a picture and some do not, as in life.
         for (index, (_, number, _)) in account.people.iter().enumerate().filter(|(index, _)| index % 3 != 2) {
             server.set_avatar(&person_jid(number), pretend_face(index as u32 + account.phone.len() as u32));

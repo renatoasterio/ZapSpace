@@ -7,7 +7,9 @@ use std::sync::Arc;
 
 use grammers_client::{InvocationError, tl};
 use zapspace_model::{Change, ChatFlags, ChatMeta, FetchError, Jid, LinkPreview, MediaPart, MessageChange, MessageId};
-use zapspace_wa::{BotCommand, ButtonAnswer, Command, Event, GroupEnd, GroupMember, Sponsored};
+use zapspace_wa::{
+    BotCommand, ButtonAnswer, Command, Event, GroupEnd, GroupInfo, GroupMember, GroupRefusal, Sponsored,
+};
 
 use crate::convert;
 use crate::folders;
@@ -111,7 +113,12 @@ pub async fn handle<W: Wire>(ctx: Arc<Ctx<W>>, command: Command) {
             let _ = reply.send(GroupEnd { left, closed: false, deleted_everywhere: left });
         }
         Command::GroupMembers { chat, reply } => {
-            let _ = reply.send(members(ctx, &chat).await);
+            let group = members(ctx, &chat).await.map(|members| GroupInfo { members, ..GroupInfo::default() });
+            let _ = reply.send(group);
+        }
+        // Who is in a group, and what it is called, is not changed from here yet.
+        Command::ChangeGroup { reply, .. } => {
+            let _ = reply.send(Err(GroupRefusal::Failed));
         }
         Command::FindHandle { handle, reply } => {
             let _ = reply.send(find(ctx, &handle).await);
@@ -485,6 +492,8 @@ async fn members<W: Wire>(ctx: &Ctx<W>, chat: &Jid) -> Result<Vec<GroupMember>, 
                 jid: Jid::tg_user(user.id),
                 phone: user.phone.clone().filter(|phone| !phone.is_empty()),
                 hushed: false,
+                admin: false,
+                own: false,
             }),
             _ => None,
         })

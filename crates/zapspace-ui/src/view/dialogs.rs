@@ -4,7 +4,7 @@
 use eframe::egui::{self, Color32, Context, Key, Rect, RichText, Sense, Stroke, Ui, pos2, vec2};
 use zapspace_model::{Channel, Cursor, LinkState, MediaPart, Message, MessageKind, Rgb, Secret, StoredMessage};
 use zapspace_store::MediaShelf;
-use zapspace_wa::{PrivacyKind, PrivacyRule, SettingChange};
+use zapspace_wa::{GroupChange, PrivacyKind, PrivacyRule, SettingChange};
 use zeroize::Zeroizing;
 
 use super::icons::{self, Icon};
@@ -16,7 +16,7 @@ use crate::engine::{ACCOUNT_COLORS, Control};
 use crate::fonts;
 use crate::format;
 use crate::open::{Busy, Want};
-use crate::state::{AccountTab, ContactCard, Model, Scope, SettingsState};
+use crate::state::{AccountTab, ContactCard, GroupPerson, GroupSheet, Model, Scope, SettingsState};
 use crate::theme::{Palette, account_color, mix, on_color};
 
 /// Width of the contents of the small windows, in points.
@@ -83,7 +83,19 @@ enum Page {
     Delete,
     /// The question before the group is left, closed and deleted.
     EndGroup,
+    /// Another name for the group.
+    GroupName,
+    /// What the group says about itself, to be written.
+    GroupAbout,
+    /// Who to put in the group.
+    GroupAdd,
+    /// The question before somebody is taken out of the group.
+    GroupRemove,
 }
+
+/// The longest name of a group, and the longest text it says about itself, in characters.
+const GROUP_NAME_MAX: usize = 100;
+const GROUP_ABOUT_MAX: usize = 2048;
 
 /// The attachments read so far for the page that lists them.
 #[derive(Default)]
@@ -110,6 +122,13 @@ pub struct Dialogs {
     muting: bool,
     /// The number was copied since the window opened.
     copied: bool,
+    /// The name of the group, or what it says about itself, being written; and what is
+    /// typed to find who to put in it.
+    group_text: String,
+    /// Who is about to be taken out of the group: the address and the name.
+    removing: Option<(zapspace_model::Jid, String)>,
+    /// The field of a page about the group takes the cursor the first time it is drawn.
+    focus_group: bool,
     label: String,
     phone: String,
     color: Rgb,
@@ -176,6 +195,10 @@ enum Outcome {
     DeleteChat,
     /// Leave the group on screen, close it when the account may, and delete it.
     EndGroup,
+    /// Change the group on screen: its name, what it says about itself, who is in it.
+    Group(GroupChange),
+    /// Ask before this person is taken out of the group on screen.
+    AskRemove(zapspace_model::Jid, String),
     /// Change a setting of the account at this position, on WhatsApp.
     Setting(usize, SettingChange),
     /// Ask again what the account at this position is set to.
@@ -213,6 +236,9 @@ impl Default for Dialogs {
             card: None,
             muting: false,
             copied: false,
+            group_text: String::new(),
+            removing: None,
+            focus_group: false,
             label: String::new(),
             phone: String::new(),
             color: ACCOUNT_COLORS[0],
@@ -358,6 +384,9 @@ impl Dialogs {
         (self.page, self.shelf) = (Page::Card, Shelf::default());
         if self.card.is_some() {
             self.open = Open::Contact;
+            // Who is in a group changes without a word to this device: asked each time.
+            model.group_note = None;
+            model.ask_group();
         }
     }
 
@@ -497,7 +526,24 @@ impl Dialogs {
                 if page == Page::Card {
                     self.card = model.contact_card();
                 }
+                // The pages that change a group start from what the group is now.
+                let group = self.card.as_ref().and_then(|card| Some((card, model.group_sheet(card.tab, &card.jid)?)));
+                self.group_text = match (page, group) {
+                    (Page::GroupName, Some((card, _))) => card.title.clone(),
+                    (Page::GroupAbout, Some((_, group))) => group.description.clone().unwrap_or_default(),
+                    _ => String::new(),
+                };
+                self.focus_group = true;
                 (self.page, self.shelf) = (page, Shelf::default());
+            }
+            Outcome::Group(change) => {
+                model.change_current_group(change);
+                self.removing = None;
+                (self.page, self.shelf) = (Page::Card, Shelf::default());
+            }
+            Outcome::AskRemove(jid, name) => {
+                self.removing = Some((jid, name));
+                self.page = Page::GroupRemove;
             }
             Outcome::Media(message, part, want) => model.open_media(&message, part, want),
             Outcome::DeleteChat => {
@@ -913,6 +959,17 @@ impl Dialogs {
             Page::Shelf(which) => return self.shelf_form(ui, model, palette, which),
             Page::Delete => return self.delete_form(ui, model, palette),
             Page::EndGroup => return self.end_group_form(ui, model, palette),
+            Page::GroupName | Page::GroupAbout => return self.group_text_form(ui, model, palette),
+            Page::GroupAdd => return self.group_add_form(ui, model, palette),
+            Page::GroupRemove => return self.group_remove_form(ui, model, palette),
+        }
+        // A group that was given another name is called by it at once.
+        if let (Some(card), Some(row)) = (&mut self.card, model.current_row())
+            && card.group
+            && card.title != row.title
+        {
+            card.title = row.title.clone();
+            card.initials = format::initials(&row.title);
         }
         let Some(card) = &self.card else {
             return Outcome::Close;
@@ -1028,6 +1085,13 @@ impl Dialogs {
                     row(ui, palette, &Line { title: "Nome na agenda", value: Some(saved), ..Line::default() }, None);
                 });
                 ui.add_space(12.0);
+            }
+
+            if card.group
+                && !card.jid.is_topic()
+                && let Some(asked) = group_lines(ui, model, palette, card, tab)
+            {
+                outcome = asked;
             }
 
             group(ui, palette, |ui| {
@@ -1434,6 +1498,249 @@ impl Dialogs {
         ui.horizontal(|ui| {
             if primary(ui, "Sair e excluir", palette.alert, online).clicked() {
                 outcome = Outcome::EndGroup;
+            }
+            if secondary(ui, "Cancelar").clicked() {
+                outcome = Outcome::Page(Page::Card);
+            }
+        });
+        outcome
+    }
+
+    /// The page where the name of the group, or what it says about itself, is written.
+    fn group_text_form(&mut self, ui: &mut Ui, model: &Model, palette: &Palette) -> Outcome {
+        let Some(card) = self.card.as_ref() else {
+            return Outcome::Close;
+        };
+        let Some(tab) = model.tabs.get(card.tab).filter(|_| model.is_open(card.tab, &card.jid)) else {
+            return Outcome::Close;
+        };
+        let naming = self.page == Page::GroupName;
+        let was = match naming {
+            true => card.title.clone(),
+            false => {
+                model.group_sheet(card.tab, &card.jid).and_then(|group| group.description.clone()).unwrap_or_default()
+            }
+        };
+        let (accent, online) = (account_color(tab.profile.color), tab.link.is_online());
+        heading(ui, palette, if naming { "Nome do grupo" } else { "Descrição do grupo" });
+        hint(
+            ui,
+            palette,
+            if naming {
+                "Muda para todos os participantes, e eles são avisados na conversa."
+            } else {
+                "Aparece para todos os participantes. Deixe em branco para tirar a descrição."
+            },
+        );
+        ui.add_space(10.0);
+        let field = if naming {
+            let edit = egui::TextEdit::singleline(&mut self.group_text)
+                .font(fonts::regular(14.5))
+                .hint_text("Nome do grupo")
+                .char_limit(GROUP_NAME_MAX);
+            styled_field(ui, palette, accent, Icon::Pencil, edit)
+        } else {
+            let shown = egui::Frame::new()
+                .fill(palette.raised)
+                .corner_radius(12)
+                .inner_margin(egui::Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height(220.0)
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::multiline(&mut self.group_text)
+                                    .font(fonts::regular(14.5))
+                                    .hint_text("Do que o grupo trata, regras, avisos…")
+                                    .frame(egui::Frame::NONE)
+                                    .desired_width(f32::INFINITY)
+                                    .desired_rows(6)
+                                    .char_limit(GROUP_ABOUT_MAX),
+                            )
+                        })
+                        .inner
+                });
+            let field = shown.inner;
+            let ring = if field.has_focus() { Stroke::new(1.5, accent) } else { Stroke::NONE };
+            ui.painter().rect_stroke(shown.response.rect, 12.0, ring, egui::StrokeKind::Inside);
+            field
+        };
+        if std::mem::take(&mut self.focus_group) {
+            field.request_focus();
+        }
+        let typed = self.group_text.trim();
+        let limit = if naming { GROUP_NAME_MAX } else { GROUP_ABOUT_MAX };
+        hint(ui, palette, &format!("{} de {limit}", self.group_text.chars().count()));
+        if !online {
+            ui.label(
+                RichText::new(format!("\"{}\" não está conectada agora.", tab.profile.label))
+                    .color(palette.warning_text)
+                    .size(12.0),
+            );
+        }
+        ui.add_space(14.0);
+        let ready = online && typed != was.trim() && !(naming && typed.is_empty());
+        let enter = naming && field.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter));
+        let mut outcome = Outcome::Stay;
+        ui.horizontal(|ui| {
+            if primary(ui, "Salvar", accent, ready).clicked() || (enter && ready) {
+                let typed = typed.to_owned();
+                outcome =
+                    Outcome::Group(if naming { GroupChange::Name(typed) } else { GroupChange::Description(typed) });
+            }
+            if secondary(ui, "Cancelar").clicked() {
+                outcome = Outcome::Page(Page::Card);
+            }
+        });
+        outcome
+    }
+
+    /// The page that puts somebody in the group: the people the account talks to, found
+    /// by name or number, or a number typed whole.
+    fn group_add_form(&mut self, ui: &mut Ui, model: &Model, palette: &Palette) -> Outcome {
+        let Some(card) = self.card.as_ref() else {
+            return Outcome::Close;
+        };
+        let Some(tab) = model.tabs.get(card.tab).filter(|_| model.is_open(card.tab, &card.jid)) else {
+            return Outcome::Close;
+        };
+        let (accent, online) = (account_color(tab.profile.color), tab.link.is_online());
+        let mut outcome = Outcome::Stay;
+        ui.horizontal(|ui| {
+            if secondary(ui, "Voltar").clicked() {
+                outcome = Outcome::Page(Page::Card);
+            }
+            ui.add_space(6.0);
+            ui.label(RichText::new("Adicionar participante").font(fonts::bold(18.0)).color(palette.text));
+        });
+        hint(ui, palette, &format!("Quem entra em \"{}\" passa a ver as mensagens novas do grupo.", card.title));
+        ui.add_space(8.0);
+        let edit = egui::TextEdit::singleline(&mut self.group_text)
+            .font(fonts::regular(14.5))
+            .hint_text("Nome, ou número com o código do país e o DDD")
+            .char_limit(64);
+        let field = styled_field(ui, palette, accent, Icon::Search, edit);
+        if std::mem::take(&mut self.focus_group) {
+            field.request_focus();
+        }
+        if !online {
+            ui.label(
+                RichText::new(format!("\"{}\" não está conectada agora.", tab.profile.label))
+                    .color(palette.warning_text)
+                    .size(12.0),
+            );
+        }
+        ui.add_space(8.0);
+
+        let found = model.invitable(card.tab, &card.jid, &self.group_text);
+        // What was typed is a whole number when it is nothing but one: it can be put in as it is.
+        let typed = self.group_text.trim();
+        let number: String = typed.chars().filter(char::is_ascii_digit).collect();
+        let whole = (10..=15).contains(&number.len())
+            && typed.chars().all(|letter| letter.is_ascii_digit() || " +-().".contains(letter));
+        let tall = (ui.ctx().content_rect().height() - 320.0).clamp(160.0, 420.0);
+        egui::ScrollArea::vertical().max_height(tall).min_scrolled_height(tall).auto_shrink([false, false]).show(
+            ui,
+            |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                if whole {
+                    group(ui, palette, |ui| {
+                        let title = format!("Adicionar {}", format::pretty_digits(&number));
+                        let line = Line {
+                            icon: Some(Icon::Plus),
+                            title: &title,
+                            under: Some("O WhatsApp confere se o número tem conta."),
+                            ..Line::default()
+                        };
+                        if row(ui, palette, &line, online.then_some(Icon::ChevronRight)).clicked() && online {
+                            outcome = Outcome::Group(GroupChange::AddNumber(number.clone()));
+                        }
+                    });
+                    ui.add_space(12.0);
+                }
+                if found.is_empty() {
+                    if !whole {
+                        ui.add_space(30.0);
+                        ui.vertical_centered(|ui| {
+                        let text = if typed.is_empty() {
+                            "Todos com quem esta conta conversa já estão no grupo."
+                        } else {
+                            "Ninguém com esse nome nas conversas desta conta. Digite o número inteiro para adicionar."
+                        };
+                        ui.add(
+                            egui::Label::new(RichText::new(text).font(fonts::regular(13.5)).color(palette.weak)).wrap(),
+                        );
+                    });
+                    }
+                    return;
+                }
+                group(ui, palette, |ui| {
+                    for (index, person) in found.iter().enumerate() {
+                        if index > 0 {
+                            divider(ui, palette);
+                        }
+                        let look = Face {
+                            key: person.jid.as_str(),
+                            name: &person.name,
+                            under: person.number.as_deref(),
+                            tint: person.tint,
+                            initials: &person.initials,
+                        };
+                        let click = person_row(
+                            ui,
+                            palette,
+                            &look,
+                            None,
+                            online.then_some((Icon::Plus, accent, "Adicionar ao grupo")),
+                        );
+                        if click && online {
+                            outcome = Outcome::Group(GroupChange::Add(vec![person.jid.clone()]));
+                        }
+                    }
+                });
+            },
+        );
+        outcome
+    }
+
+    /// The question before somebody is taken out of the group on screen.
+    fn group_remove_form(&mut self, ui: &mut Ui, model: &Model, palette: &Palette) -> Outcome {
+        let Some((card, tab)) = self.card_on_screen(model) else {
+            return Outcome::Close;
+        };
+        let Some((jid, name)) = &self.removing else {
+            return Outcome::Page(Page::Card);
+        };
+        let online = tab.link.is_online();
+        heading(ui, palette, &format!("Remover {name} do grupo?"));
+        ui.add_space(4.0);
+        ui.add(
+            egui::Label::new(
+                RichText::new(format!(
+                    "{name} sai de \"{}\" e deixa de receber as mensagens do grupo. Os outros participantes são \
+                     avisados na conversa.",
+                    card.title
+                ))
+                .font(fonts::regular(13.5))
+                .color(palette.text),
+            )
+            .wrap(),
+        );
+        ui.add_space(8.0);
+        hint(
+            ui,
+            palette,
+            if online {
+                "A pessoa pode ser adicionada de novo depois."
+            } else {
+                "Esta conta está desconectada: conecte-a para remover alguém."
+            },
+        );
+        ui.add_space(14.0);
+        let mut outcome = Outcome::Stay;
+        ui.horizontal(|ui| {
+            if primary(ui, "Remover", palette.alert, online).clicked() {
+                outcome = Outcome::Group(GroupChange::Remove(vec![jid.clone()]));
             }
             if secondary(ui, "Cancelar").clicked() {
                 outcome = Outcome::Page(Page::Card);
@@ -1910,6 +2217,148 @@ fn tile(ui: &mut Ui, palette: &Palette, width: f32, icon: Icon, label: &str, acc
     let at = pos2(rect.center().x, rect.top() + 46.0);
     paint::centered_line(ui.painter(), at, label, fonts::medium(12.5), palette.text, width - 10.0);
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// What a group is, in the window that tells of it: its name and what it says about
+/// itself, then everybody in it. Says what the user asked for, if anything.
+fn group_lines(ui: &mut Ui, model: &Model, palette: &Palette, card: &ContactCard, tab: &AccountTab) -> Option<Outcome> {
+    let mut outcome = None;
+    let sheet = model.group_sheet(card.tab, &card.jid);
+    let (online, busy) = (tab.link.is_online(), model.group_busy(card.tab, &card.jid));
+    // Groups are changed from here on WhatsApp only, by an account that is connected and
+    // has nothing else asked of this group.
+    let here = tab.profile.channel == Channel::WhatsApp && online && !busy;
+    let may = |allowed: fn(&GroupSheet) -> bool| here && sheet.is_some_and(allowed);
+    if let Some((_, note)) = model.group_note.as_ref().filter(|(chat, _)| *chat == card.jid) {
+        callout(ui, palette, Icon::Warning, note);
+        ui.add_space(12.0);
+    }
+
+    group(ui, palette, |ui| {
+        let line =
+            Line { icon: Some(Icon::Pencil), title: "Nome do grupo", value: Some(&card.title), ..Line::default() };
+        if row(ui, palette, &line, may(|group| group.may_edit).then_some(Icon::ChevronRight)).clicked() {
+            outcome = Some(Outcome::Page(Page::GroupName));
+        }
+        divider(ui, palette);
+        let about = match sheet {
+            Some(group) => group.description.as_deref().unwrap_or("Sem descrição."),
+            None if online => "Perguntando ao servidor…",
+            None => "Conecte a conta para ver a descrição.",
+        };
+        let line = Line { icon: Some(Icon::File), title: "Descrição", under: Some(about), ..Line::default() };
+        if row(ui, palette, &line, may(|group| group.may_edit).then_some(Icon::ChevronRight)).clicked() {
+            outcome = Some(Outcome::Page(Page::GroupAbout));
+        }
+    });
+    ui.add_space(12.0);
+
+    let title = match sheet.map(|group| group.people.len()) {
+        Some(1) => "1 participante".to_owned(),
+        Some(many) => format!("{many} participantes"),
+        None => "Participantes".to_owned(),
+    };
+    ui.horizontal(|ui| {
+        section(ui, palette, &title);
+        if busy {
+            ui.add(egui::Spinner::new().size(12.0).color(palette.weak));
+            ui.label(RichText::new("Aplicando no WhatsApp…").font(fonts::regular(12.5)).color(palette.weak));
+        }
+    });
+    ui.add_space(4.0);
+    group(ui, palette, |ui| {
+        let Some(sheet) = sheet else {
+            let text = if online {
+                "Perguntando ao servidor quem está no grupo…"
+            } else {
+                "Conecte a conta para ver quem está no grupo."
+            };
+            row(ui, palette, &Line { icon: Some(Icon::Person), title: text, ..Line::default() }, None);
+            return;
+        };
+        if may(|group| group.may_add) {
+            let line = Line { icon: Some(Icon::Plus), title: "Adicionar participante", ..Line::default() };
+            if row(ui, palette, &line, Some(Icon::ChevronRight)).clicked() {
+                outcome = Some(Outcome::Page(Page::GroupAdd));
+            }
+            divider(ui, palette);
+        }
+        let removes = may(|group| group.admin);
+        for (index, person) in sheet.people.iter().enumerate() {
+            if index > 0 {
+                divider(ui, palette);
+            }
+            let GroupPerson { name, number, tint, initials, .. } = person;
+            let look = Face { key: person.jid.as_str(), name, under: number.as_deref(), tint: *tint, initials };
+            let tag = person.admin.then_some("Admin");
+            let action = (removes && !person.own).then_some((Icon::Close, palette.alert, "Remover do grupo"));
+            if person_row(ui, palette, &look, tag, action) {
+                outcome = Some(Outcome::AskRemove(person.jid.clone(), name.clone()));
+            }
+        }
+    });
+    ui.add_space(12.0);
+    outcome
+}
+
+/// Who a line of people shows.
+struct Face<'a> {
+    /// What tells this person from the others of the list: their address.
+    key: &'a str,
+    name: &'a str,
+    /// The number, when the name is not it.
+    under: Option<&'a str>,
+    tint: usize,
+    initials: &'a str,
+}
+
+/// A line of a card that shows a person: the face, the name, the number under it, a word
+/// on the right, and a round button for what can be done to them (its drawing, its colour
+/// under the pointer, what it does). Says whether the button was clicked.
+fn person_row(
+    ui: &mut Ui,
+    palette: &Palette,
+    face: &Face<'_>,
+    tag: Option<&str>,
+    action: Option<(Icon, Color32, &str)>,
+) -> bool {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 54.0), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return false;
+    }
+    let painter = ui.painter().clone();
+    paint::avatar(&painter, pos2(rect.left() + 18.0, rect.center().y), 18.0, face.tint, face.initials);
+    let right = if action.is_some() { 40.0 } else { 0.0 };
+    let tag = tag.map(|tag| painter.layout_no_wrap(tag.to_owned(), fonts::medium(11.5), palette.weak));
+    let taken = tag.as_ref().map_or(0.0, |tag| tag.size().x + 26.0);
+    let room = (rect.width() - 48.0 - right - taken).max(60.0);
+    let name = paint::ellipsis_galley(&painter, face.name, fonts::medium(14.5), palette.text, room);
+    let under =
+        face.under.map(|under| paint::ellipsis_galley(&painter, under, fonts::regular(12.5), palette.weak, room));
+    let height = name.size().y + under.as_ref().map_or(0.0, |under| under.size().y + 2.0);
+    let top = rect.center().y - height / 2.0;
+    let name_height = name.size().y;
+    painter.galley(pos2(rect.left() + 48.0, top), name, palette.text);
+    if let Some(under) = under {
+        painter.galley(pos2(rect.left() + 48.0, top + name_height + 2.0), under, palette.weak);
+    }
+    if let Some(tag) = tag {
+        let size = tag.size() + vec2(16.0, 8.0);
+        let pill = Rect::from_min_size(pos2(rect.right() - right - size.x, rect.center().y - size.y / 2.0), size);
+        painter.rect_filled(pill, size.y / 2.0, mix(palette.raised, palette.weak, 0.18));
+        painter.galley(pill.min + vec2(8.0, 4.0), tag, palette.weak);
+    }
+    let Some((icon, ink, what)) = action else {
+        return false;
+    };
+    let spot = Rect::from_center_size(pos2(rect.right() - 15.0, rect.center().y), vec2(32.0, 32.0));
+    let click = ui.interact(spot, egui::Id::unique(("person-act", face.key)), Sense::click());
+    click.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, what));
+    if click.hovered() {
+        painter.circle_filled(spot.center(), 16.0, palette.hover);
+    }
+    icons::draw(&painter, spot.center(), 15.0, icon, if click.hovered() { ink } else { palette.weak });
+    click.on_hover_text(what).on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 
 /// The name of a part of a long window, over its card.

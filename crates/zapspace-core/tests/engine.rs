@@ -1686,7 +1686,7 @@ async fn a_call_to_a_group_rings_everybody_and_tells_who_came_in_with_their_pict
     let group = Jid::new("120363000000000009@g.us");
     let (ana, bia) = (Jid::new("196847041777911@lid"), Jid::new("196847041777912@lid"));
     let caio = Jid::new("196847041777913@lid");
-    let member = |jid: &Jid| GroupMember { jid: jid.clone(), phone: None, hushed: false };
+    let member = |jid: &Jid| GroupMember { jid: jid.clone(), phone: None, hushed: false, admin: false, own: false };
     server.set_group_members(&group, vec![member(&ana), member(&bia), member(&caio)]);
     server.answer_calls_after(Some(Duration::from_millis(30)));
 
@@ -1811,11 +1811,13 @@ async fn a_call_with_pictures_carries_them_both_ways_and_a_group_says_who_is_in_
         jid: Jid::new("196847041777902@lid"),
         phone: Some("5511999990001".into()),
         hushed: false,
+        admin: false,
+        own: false,
     };
     server.set_group_members(&group, vec![member.clone()]);
     account.ask_group_members(&group);
     let told = wait_for(&mut h.events, |event| match event {
-        Event::GroupMembers { chat, members, .. } => Some((chat.clone(), members.clone())),
+        Event::GroupMembers { chat, group, .. } => Some((chat.clone(), group.clone().map(|group| group.members))),
         _ => None,
     })
     .await;
@@ -1864,6 +1866,66 @@ async fn the_settings_of_an_account_are_read_and_changed_on_the_server() {
     server.fail_sends(false);
     assert_eq!(rule(&server.settings(), PrivacyKind::Photo), Some(PrivacyRule::Everyone));
     assert_eq!(rule(&server.settings(), PrivacyKind::LastSeen), Some(PrivacyRule::Nobody));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_group_is_renamed_described_and_its_people_put_in_and_taken_out() {
+    use zapspace_wa::{GroupChange, GroupMember, GroupRefusal};
+    let mut h = harness().await;
+    let (account, server) = add_online(&mut h, "Empresa").await;
+    let group = Jid::new("120363000000000021@g.us");
+    let (ana, bia) = (Jid::new("5511999990001@s.whatsapp.net"), Jid::new("5511999990002@s.whatsapp.net"));
+    let me = GroupMember {
+        jid: Jid::new("5511988887777@s.whatsapp.net"),
+        phone: None,
+        hushed: false,
+        admin: true,
+        own: true,
+    };
+    let other = GroupMember { jid: ana.clone(), phone: None, hushed: false, admin: false, own: false };
+    server.set_group_members(&group, vec![me, other]);
+    let next = async |h: &mut Harness| {
+        wait_for(&mut h.events, |event| match event {
+            Event::GroupMembers { group, .. } => Some(Ok(group.clone())),
+            Event::GroupNotChanged { reason, .. } => Some(Err(*reason)),
+            _ => None,
+        })
+        .await
+    };
+
+    // Who is in the group is for who runs it to say.
+    account.change_group(&group, GroupChange::Add(vec![bia.clone()]));
+    assert_eq!(next(&mut h).await, Err(GroupRefusal::NotAllowed));
+    server.set_admin_of(&group);
+
+    account.change_group(&group, GroupChange::Add(vec![bia.clone()]));
+    let read = next(&mut h).await.unwrap().expect("the group is read again");
+    assert_eq!(read.members.len(), 3);
+    account.change_group(&group, GroupChange::AddNumber("5511999990003".into()));
+    assert_eq!(next(&mut h).await.unwrap().unwrap().members.len(), 4);
+    account.change_group(&group, GroupChange::Remove(vec![ana.clone()]));
+    let read = next(&mut h).await.unwrap().unwrap();
+    assert!(read.members.iter().all(|member| member.jid != ana) && read.members.len() == 3);
+
+    account.change_group(&group, GroupChange::Description("Pedidos da semana".into()));
+    assert_eq!(next(&mut h).await.unwrap().unwrap().description.as_deref(), Some("Pedidos da semana"));
+    account.change_group(&group, GroupChange::Name("Time Comercial".into()));
+    assert!(next(&mut h).await.is_ok());
+    assert_eq!(server.group_name(&group).as_deref(), Some("Time Comercial"));
+
+    // Somebody who does not let themselves be put in groups, a number nobody has, and a
+    // server that refuses leave the group as it was.
+    let carla = Jid::new("5511999990004@s.whatsapp.net");
+    server.set_private(&carla);
+    account.change_group(&group, GroupChange::Add(vec![carla]));
+    assert_eq!(next(&mut h).await, Err(GroupRefusal::Private));
+    server.no_such_number("5511900000000");
+    account.change_group(&group, GroupChange::AddNumber("5511900000000".into()));
+    assert_eq!(next(&mut h).await, Err(GroupRefusal::NoSuchNumber));
+    server.fail_sends(true);
+    account.change_group(&group, GroupChange::Remove(vec![bia]));
+    assert_eq!(next(&mut h).await, Err(GroupRefusal::Failed));
+    assert_eq!(server.group_members(&group).len(), 3);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

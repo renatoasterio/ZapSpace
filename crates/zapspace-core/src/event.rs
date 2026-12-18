@@ -105,12 +105,20 @@ pub enum Event {
     SettingNotChanged {
         account: AccountId,
     },
-    /// What came of [`crate::AccountHandle::ask_group_members`]: who is in the group, or
-    /// `None` when the server could not be asked.
+    /// What came of [`crate::AccountHandle::ask_group_members`], or of a change to the
+    /// group that was taken: who is in the group and what it says about itself, or `None`
+    /// when the server could not be asked.
     GroupMembers {
         account: AccountId,
         chat: Jid,
-        members: Option<Vec<zapspace_wa::GroupMember>>,
+        group: Option<zapspace_wa::GroupInfo>,
+    },
+    /// The service did not take a change of [`crate::AccountHandle::change_group`]: the
+    /// group is as it was.
+    GroupNotChanged {
+        account: AccountId,
+        chat: Jid,
+        reason: zapspace_wa::GroupRefusal,
     },
     /// What came of [`crate::AccountHandle::ask_status_reach`]: who would see a status
     /// published now, or `None` when it could not be asked (the account is offline).
