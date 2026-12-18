@@ -120,6 +120,10 @@ pub async fn handle<W: Wire>(ctx: Arc<Ctx<W>>, command: Command) {
         Command::ChangeGroup { reply, .. } => {
             let _ = reply.send(Err(GroupRefusal::Failed));
         }
+        // What is sold on Telegram is not a catalog of the account.
+        Command::Catalog { reply } => {
+            let _ = reply.send(Err(zapspace_wa::CatalogRefusal::NotAllowed));
+        }
         Command::FindHandle { handle, reply } => {
             let _ = reply.send(find(ctx, &handle).await);
         }

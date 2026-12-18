@@ -778,6 +778,40 @@ fn pretend_cards(talk: &mut [Message], account: &DemoAccount) {
 /// Web addresses at the newest end of a conversation, each with the page it went or came
 /// with: a wide picture over the words, an address alone, an emblem beside them, and a
 /// page with no picture. They are made up here: nothing is asked of any site.
+/// What the first account of the demonstration sells.
+fn pretend_catalog() -> Vec<zapspace_wa::CatalogItem> {
+    let things = [
+        ("Bolo de cenoura", "R$ 49,90", "Com cobertura de chocolate, para 12 fatias.", (false, false)),
+        (
+            "Pão de fermentação natural",
+            "R$ 22,00",
+            "Casca crocante e miolo macio. Sai do forno às 7h e às 16h.",
+            (false, false),
+        ),
+        ("Torta de limão", "R$ 64,00", "Massa amanteigada, creme de limão e merengue maçaricado.", (false, true)),
+        ("Caixa de brigadeiros", "R$ 38,50", "Doze brigadeiros de chocolate belga.", (false, false)),
+        ("Cesta de café da manhã", "R$ 189,00", "Pães, frios, geleia, suco e bolo, para duas pessoas.", (true, false)),
+        ("Encomenda para festas", "", "Bolos e doces sob medida. Fale com a gente para um orçamento.", (false, false)),
+    ];
+    let made = things.into_iter().enumerate().map(|(index, (name, price, about, (hidden, sold_out)))| {
+        let id = format!("76543210987654{index:02}");
+        zapspace_wa::CatalogItem {
+            url: Some(format!("https://wa.me/p/{id}/5511983330002")),
+            id,
+            name: name.to_owned(),
+            description: Some(about.to_owned()),
+            price: Some(price.to_owned()).filter(|price| !price.is_empty()),
+            // The last one has no picture, as a product may not.
+            picture: (index < 5)
+                .then(|| zapspace_media::card_picture(&DynamicImage::ImageRgb8(pretend_scene(200, 200, index))).ok())
+                .flatten(),
+            hidden,
+            sold_out,
+        }
+    });
+    made.collect()
+}
+
 fn pretend_pages(talk: &mut [Message]) {
     let count = talk.len();
     if count < 5 {
@@ -1002,6 +1036,7 @@ async fn open_demo(
         if linked.is_empty() {
             let news = Jid::new(DEMO_NEWS);
             server.queue_history(group_history(&news, &members[..1], 3, 2));
+            server.set_catalog(pretend_catalog());
             server.set_communities(vec![zapspace_model::Community {
                 jid: Jid::new("120363020000000100@g.us"),
                 name: Some("Rede de Lojas".to_owned()),

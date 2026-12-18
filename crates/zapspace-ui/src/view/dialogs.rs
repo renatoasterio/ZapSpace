@@ -16,7 +16,7 @@ use crate::engine::{ACCOUNT_COLORS, Control};
 use crate::fonts;
 use crate::format;
 use crate::open::{Busy, Want};
-use crate::state::{AccountTab, ContactCard, GroupPerson, GroupSheet, Model, Scope, SettingsState};
+use crate::state::{AccountTab, CatalogState, ContactCard, GroupPerson, GroupSheet, Model, Scope, SettingsState};
 use crate::theme::{Palette, account_color, mix, on_color};
 
 /// Width of the contents of the small windows, in points.
@@ -55,6 +55,8 @@ enum Open {
     Contact,
     /// What the account at this position is set to on WhatsApp.
     Settings(usize),
+    /// What the account at this position sells: the catalog of a company.
+    Catalog(usize),
     /// A new name for a folder, or the question before one is deleted: what [`Dialogs::folder`] says.
     Folder,
     /// The model the recognizer reads: the question before it is brought, and how far it
@@ -127,6 +129,8 @@ pub struct Dialogs {
     group_text: String,
     /// Who is about to be taken out of the group: the address and the name.
     removing: Option<(zapspace_model::Jid, String)>,
+    /// The pictures of the catalog on screen, by product; `None` for one that cannot be shown.
+    catalog_faces: std::collections::HashMap<String, Option<egui::TextureHandle>>,
     /// The field of a page about the group takes the cursor the first time it is drawn.
     focus_group: bool,
     label: String,
@@ -205,6 +209,10 @@ enum Outcome {
     Setting(usize, SettingChange),
     /// Ask again what the account at this position is set to.
     AskSettings(usize),
+    /// Read again what the account at this position sells.
+    AskCatalog(usize),
+    /// Ask before this address is opened in the browser.
+    OpenLink(String),
     /// Play a sound, to hear it while choosing.
     Hear(Chime),
     /// Change a folder of the account at this position.
@@ -240,6 +248,7 @@ impl Default for Dialogs {
             copied: false,
             group_text: String::new(),
             removing: None,
+            catalog_faces: std::collections::HashMap::new(),
             focus_group: false,
             label: String::new(),
             phone: String::new(),
@@ -457,7 +466,7 @@ impl Dialogs {
         let palette = Palette::of(ctx.global_style().visuals.dark_mode);
         let width = match self.open {
             Open::Manage => WIDE,
-            Open::Contact | Open::Settings(_) => CONTACT,
+            Open::Contact | Open::Settings(_) | Open::Catalog(_) => CONTACT,
             _ => WIDTH,
         };
         let frame = egui::Frame::new()
@@ -480,6 +489,7 @@ impl Dialogs {
                 Open::NewChat(tab) => self.new_chat_form(ui, model, tab, &palette),
                 Open::Contact => self.contact_form(ui, model, &palette),
                 Open::Settings(tab) => self.settings_form(ui, model, tab, &palette),
+                Open::Catalog(tab) => self.catalog_form(ui, model, tab, &palette),
                 Open::Folder => self.folder_form(ui, model, &palette),
                 Open::Speech => speech_form(ui, model, &palette),
                 Open::Nothing => Outcome::Close,
@@ -521,6 +531,12 @@ impl Dialogs {
             Outcome::Open(Open::Settings(tab)) => self.settings(model, tab),
             Outcome::Setting(tab, change) => model.change_setting(tab, change),
             Outcome::AskSettings(tab) => model.ask_settings(tab),
+            Outcome::Open(Open::Catalog(tab)) | Outcome::AskCatalog(tab) => {
+                self.open = Open::Catalog(tab);
+                self.catalog_faces.clear();
+                model.ask_catalog(tab);
+            }
+            Outcome::OpenLink(url) => model.service.open_asked = Some(url),
             Outcome::Open(other) => self.open = other,
             Outcome::Pin(pinned) => model.pin_current(pinned),
             Outcome::Page(page) => {
@@ -1866,6 +1882,19 @@ impl Dialogs {
             });
             ui.add_space(12.0);
 
+            section(ui, palette, "Conta comercial");
+            group(ui, palette, |ui| {
+                let line = Line {
+                    title: "Catálogo de produtos",
+                    under: Some("O que esta conta vende, como os clientes veem no perfil."),
+                    ..Line::default()
+                };
+                if row(ui, palette, &line, Some(Icon::ChevronRight)).clicked() {
+                    outcome = Outcome::Open(Open::Catalog(tab));
+                }
+            });
+            ui.add_space(12.0);
+
             section(ui, palette, "Privacidade");
             group(ui, palette, |ui| {
                 for (index, (kind, rule)) in settings.privacy.iter().copied().enumerate() {
@@ -1935,6 +1964,86 @@ impl Dialogs {
             } else {
                 ""
             };
+            ui.label(RichText::new(state).font(fonts::regular(12.5)).color(palette.weak));
+        });
+        outcome
+    }
+
+    /// What a company's account sells: its catalog on WhatsApp, to look at and to pass on.
+    fn catalog_form(&mut self, ui: &mut Ui, model: &Model, tab: usize, palette: &Palette) -> Outcome {
+        use zapspace_wa::CatalogRefusal;
+        let Some(account) = model.tabs.get(tab) else {
+            return Outcome::Close;
+        };
+        let accent = account_color(account.profile.color);
+        let mut outcome = Outcome::Stay;
+        heading(ui, palette, &format!("Catálogo de {}", account.profile.label));
+        hint(
+            ui,
+            palette,
+            "Os produtos desta conta no WhatsApp. Para mudar o catálogo, use o WhatsApp Business no celular.",
+        );
+        ui.add_space(8.0);
+
+        let asking = account.catalog_state == CatalogState::Asking;
+        let trouble = match account.catalog_state {
+            CatalogState::Refused(CatalogRefusal::ConfirmOnPhone) => Some(
+                "O WhatsApp pede que a conta seja confirmada no celular antes de mostrar o catálogo. Abra o WhatsApp \
+                 Business no celular e tente de novo.",
+            ),
+            CatalogState::Refused(CatalogRefusal::NotAllowed) => {
+                Some("O WhatsApp não mostrou um catálogo para esta conta. Só contas do WhatsApp Business têm catálogo.")
+            }
+            CatalogState::Refused(CatalogRefusal::Failed) => {
+                Some("Não foi possível ler o catálogo agora. A conta precisa estar conectada.")
+            }
+            _ => None,
+        };
+        if account.catalog.is_empty() {
+            let text = match (trouble, asking) {
+                (Some(trouble), _) => trouble,
+                (None, true) => "Lendo o catálogo no WhatsApp…",
+                (None, false) => "Nenhum produto no catálogo desta conta.",
+            };
+            ui.add_space(18.0);
+            ui.label(RichText::new(text).font(fonts::regular(14.0)).color(palette.weak));
+            ui.add_space(18.0);
+        } else {
+            if let Some(trouble) = trouble {
+                hint(ui, palette, trouble);
+                ui.add_space(4.0);
+            }
+            section(ui, palette, &format!("Produtos ({})", account.catalog.len()));
+            let tall = (ui.ctx().content_rect().height() - 250.0).clamp(220.0, 540.0);
+            egui::ScrollArea::vertical().max_height(tall).auto_shrink([false, true]).show(ui, |ui| {
+                group(ui, palette, |ui| {
+                    for (index, item) in account.catalog.iter().enumerate() {
+                        if index > 0 {
+                            divider(ui, palette);
+                        }
+                        let face = self.catalog_faces.entry(item.id.clone()).or_insert_with(|| {
+                            let name = format!("catalog-{tab}-{}", item.id);
+                            super::media::small_texture(ui.ctx(), &name, item.picture.as_deref()?, 144)
+                        });
+                        match product_row(ui, palette, item, face.as_ref()) {
+                            Some(ProductAct::Open(url)) => outcome = Outcome::OpenLink(url),
+                            Some(ProductAct::Copy(url)) => ui.ctx().copy_text(url),
+                            None => {}
+                        }
+                    }
+                });
+            });
+        }
+
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            if secondary(ui, "Voltar").clicked() {
+                outcome = Outcome::Open(Open::Settings(tab));
+            }
+            if primary(ui, "Atualizar", accent, !asking && account.link.is_online()).clicked() {
+                outcome = Outcome::AskCatalog(tab);
+            }
+            let state = if asking && !account.catalog.is_empty() { "Lendo o catálogo…" } else { "" };
             ui.label(RichText::new(state).font(fonts::regular(12.5)).color(palette.weak));
         });
         outcome
@@ -2543,6 +2652,92 @@ struct Line<'a> {
     value: Option<&'a str>,
     /// The title is the subject of the card, not a label.
     big: bool,
+}
+
+/// What was asked of a product in a catalog.
+enum ProductAct {
+    /// See it where anybody sees it.
+    Open(String),
+    /// Take its address, to send to somebody.
+    Copy(String),
+}
+
+/// A product of a catalog: its picture, its name, what it costs and what is said of it.
+/// One with an address opens when clicked, and has a button that copies the address.
+fn product_row(
+    ui: &mut Ui,
+    palette: &Palette,
+    item: &zapspace_wa::CatalogItem,
+    face: Option<&egui::TextureHandle>,
+) -> Option<ProductAct> {
+    let sense = if item.url.is_some() { Sense::click() } else { Sense::hover() };
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 72.0), sense);
+    if !ui.is_rect_visible(rect) {
+        return None;
+    }
+    let painter = ui.painter().clone();
+    let frame = Rect::from_center_size(pos2(rect.left() + 28.0, rect.center().y), vec2(56.0, 56.0));
+    match face {
+        Some(texture) => {
+            // The middle of the picture, as wide as it is tall.
+            let size = texture.resolution_vec2();
+            let (wide, tall) = if size.x > size.y { (size.y / size.x, 1.0) } else { (1.0, size.x / size.y) };
+            let uv = Rect::from_center_size(pos2(0.5, 0.5), vec2(wide, tall));
+            paint::picture(&painter, frame, 10, texture.id(), uv, Color32::WHITE);
+        }
+        None => {
+            painter.rect_filled(frame, 10, mix(palette.raised, palette.weak, 0.16));
+            icons::draw(&painter, frame.center(), 22.0, Icon::Photo, palette.weak);
+        }
+    }
+
+    let right = if item.url.is_some() { 40.0 } else { 0.0 };
+    let tag = match (item.hidden, item.sold_out) {
+        (true, _) => Some("Oculto"),
+        (false, true) => Some("Esgotado"),
+        (false, false) => None,
+    };
+    let tag = tag.map(|tag| painter.layout_no_wrap(tag.to_owned(), fonts::medium(11.5), palette.weak));
+    let taken = tag.as_ref().map_or(0.0, |tag| tag.size().x + 26.0);
+    let left = rect.left() + 70.0;
+    let room = (rect.right() - left - right - taken).max(60.0);
+    let name = paint::ellipsis_galley(&painter, &item.name, fonts::medium(14.5), palette.text, room);
+    let price = item
+        .price
+        .as_deref()
+        .map(|price| painter.layout_no_wrap(price.to_owned(), fonts::semibold(13.0), palette.text));
+    let about = item
+        .description
+        .as_deref()
+        .map(|about| about.split_whitespace().collect::<Vec<_>>().join(" "))
+        .map(|about| paint::ellipsis_galley(&painter, &about, fonts::regular(12.5), palette.weak, room));
+    let lines = [Some(name), price, about];
+    let height: f32 = lines.iter().flatten().map(|line| line.size().y + 2.0).sum::<f32>() - 2.0;
+    let mut top = rect.center().y - height / 2.0;
+    for line in lines.into_iter().flatten() {
+        let tall = line.size().y;
+        painter.galley(pos2(left, top), line, palette.text);
+        top += tall + 2.0;
+    }
+    if let Some(tag) = tag {
+        let size = tag.size() + vec2(16.0, 8.0);
+        let pill = Rect::from_min_size(pos2(rect.right() - right - size.x, rect.center().y - size.y / 2.0), size);
+        painter.rect_filled(pill, size.y / 2.0, mix(palette.raised, palette.weak, 0.18));
+        painter.galley(pill.min + vec2(8.0, 4.0), tag, palette.weak);
+    }
+
+    let url = item.url.as_ref()?;
+    let spot = Rect::from_center_size(pos2(rect.right() - 15.0, rect.center().y), vec2(32.0, 32.0));
+    let copy = ui.interact(spot, egui::Id::unique(("product-copy", &item.id)), Sense::click());
+    copy.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Copiar o link do produto"));
+    if copy.hovered() {
+        painter.circle_filled(spot.center(), 16.0, palette.hover);
+    }
+    icons::draw(&painter, spot.center(), 15.0, Icon::Copy, if copy.hovered() { palette.text } else { palette.weak });
+    if copy.on_hover_text("Copiar o link do produto").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+        return Some(ProductAct::Copy(url.clone()));
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked().then(|| ProductAct::Open(url.clone()))
 }
 
 /// A line of a card. With `more`, it is something to click, and the drawing says so.

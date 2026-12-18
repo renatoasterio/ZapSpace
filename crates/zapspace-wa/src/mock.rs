@@ -163,6 +163,8 @@ struct Inner {
     descriptions: HashMap<Jid, String>,
     /// The communities the account has groups in.
     communities: Vec<zapspace_model::Community>,
+    /// What the account sells; `None` when it is not a company's.
+    catalog: Option<Vec<crate::CatalogItem>>,
     /// The people who do not let themselves be put in groups.
     private_people: std::collections::HashSet<Jid>,
     group_names: Vec<(Jid, String)>,
@@ -295,6 +297,7 @@ impl Default for Inner {
             members: HashMap::new(),
             descriptions: HashMap::new(),
             communities: Vec::new(),
+            catalog: None,
             private_people: std::collections::HashSet::new(),
             group_names: Vec::new(),
             group_names_asks: 0,
@@ -665,6 +668,11 @@ impl MockServer {
     /// Says which communities the account has groups in: told with the names of the groups.
     pub fn set_communities(&self, communities: Vec<zapspace_model::Community>) {
         self.lock().communities = communities;
+    }
+
+    /// Says what the account sells: it is a company's from here on.
+    pub fn set_catalog(&self, items: Vec<crate::CatalogItem>) {
+        self.lock().catalog = Some(items);
     }
 
     /// Says what a group says about itself.
@@ -1731,6 +1739,14 @@ async fn on_command(
                 })
             };
             let _ = reply.send(answer);
+        }
+        Command::Catalog { reply } => {
+            let inner = server.lock();
+            let _ = reply.send(match &inner.catalog {
+                _ if inner.fail_sends => Err(crate::CatalogRefusal::Failed),
+                Some(items) => Ok(items.clone()),
+                None => Err(crate::CatalogRefusal::NotAllowed),
+            });
         }
         Command::ChangeGroup { chat, change, reply } => {
             let (done, renamed) = {

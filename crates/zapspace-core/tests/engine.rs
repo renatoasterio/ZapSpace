@@ -1869,6 +1869,37 @@ async fn the_settings_of_an_account_are_read_and_changed_on_the_server() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_a_company_sells_is_read_when_asked() {
+    use zapspace_wa::{CatalogItem, CatalogRefusal};
+    let mut h = harness().await;
+    let (account, server) = add_online(&mut h, "Empresa").await;
+    let next = async |h: &mut Harness| {
+        wait_for(&mut h.events, |event| match event {
+            Event::Catalog { catalog, .. } => Some(catalog.clone()),
+            _ => None,
+        })
+        .await
+    };
+    // An account that is not a company's has none.
+    account.ask_catalog();
+    assert_eq!(next(&mut h).await, Err(CatalogRefusal::NotAllowed));
+
+    let cake = CatalogItem {
+        id: "7654321098765432".into(),
+        name: "Bolo de cenoura".into(),
+        description: Some("Com cobertura de chocolate.".into()),
+        price: Some("R$ 49,90".into()),
+        url: Some("https://wa.me/p/7654321098765432/5511988887777".into()),
+        picture: Some(vec![0xff, 0xd8, 0xff]),
+        hidden: false,
+        sold_out: false,
+    };
+    server.set_catalog(vec![cake.clone()]);
+    account.ask_catalog();
+    assert_eq!(next(&mut h).await, Ok(vec![cake]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_group_is_renamed_described_and_its_people_put_in_and_taken_out() {
     use zapspace_wa::{GroupChange, GroupMember, GroupRefusal};
     let mut h = harness().await;

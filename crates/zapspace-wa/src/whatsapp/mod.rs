@@ -1310,6 +1310,12 @@ async fn session(context: AccountContext, mut commands: mpsc::Receiver<Command>,
                         let _ = reply.send(account_settings(&client).await);
                     });
                 }
+                Some(Command::Catalog { reply }) => {
+                    let client = client.clone();
+                    tokio::spawn(async move {
+                        let _ = reply.send(own_catalog(&client).await);
+                    });
+                }
                 Some(Command::ChangeSetting { change, reply }) => {
                     let client = client.clone();
                     tokio::spawn(async move {
@@ -2215,6 +2221,105 @@ async fn avatar(client: &Client, jid: &Jid) -> Result<Option<Vec<u8>>, ()> {
         return Err(());
     }
     Ok(Some(response.body).filter(|body| !body.is_empty() && body.len() <= AVATAR_MAX_BYTES))
+}
+
+// -- the catalog of a company ------------------------------------------------------------
+
+/// How long one page of a catalog is waited for, and a picture of it.
+const CATALOG_WAIT: Duration = Duration::from_secs(40);
+const CATALOG_PICTURE_WAIT: Duration = Duration::from_secs(15);
+/// How much of a catalog is read: the products of a page, the pages, and the side of the
+/// pictures asked for, in pixels.
+const CATALOG_PAGE: u32 = 50;
+const CATALOG_PAGES: usize = 6;
+const CATALOG_PICTURE_SIDE: u32 = 200;
+/// The pictures brought at the same time, and the biggest one kept, in bytes.
+const CATALOG_PICTURES_AT_ONCE: usize = 6;
+const CATALOG_PICTURE_BYTES: usize = 256 * 1024;
+
+/// What the account itself sells, with a small picture of each thing.
+async fn own_catalog(client: &Arc<Client>) -> Result<Vec<crate::CatalogItem>, crate::CatalogRefusal> {
+    use crate::CatalogRefusal as Refusal;
+    use whatsapp_rust::features::{BusinessError, CatalogOptions};
+    let Some(own) = client.pn() else {
+        return Err(Refusal::Failed);
+    };
+    let mut products = Vec::new();
+    let mut after: Option<String> = None;
+    for page in 0..CATALOG_PAGES {
+        let mut options = CatalogOptions::default()
+            .with_limit(CATALOG_PAGE)
+            .with_image_dimensions(CATALOG_PICTURE_SIDE, CATALOG_PICTURE_SIDE);
+        if let Some(after) = after.take() {
+            options = options.with_after(after);
+        }
+        let found = match timeout(CATALOG_WAIT, client.business().get_catalog(&own, &options)).await {
+            Ok(Ok(found)) => found,
+            Ok(Err(error)) => {
+                // Said aloud: this is how a catalog that does not open is understood later.
+                warn!(%error, page, "the catalog of the account could not be read");
+                if page > 0 {
+                    break;
+                }
+                return Err(match error {
+                    BusinessError::CatalogOwnerRecoveryRequired => Refusal::ConfirmOnPhone,
+                    BusinessError::OwnCatalogUnsupported
+                    | BusinessError::CatalogOwnerAuthentication { .. }
+                    | BusinessError::CatalogGraphQl { .. } => Refusal::NotAllowed,
+                    _ => Refusal::Failed,
+                });
+            }
+            Err(_) => {
+                warn!(page, "reading the catalog of the account took too long");
+                if page > 0 {
+                    break;
+                }
+                return Err(Refusal::Failed);
+            }
+        };
+        let read = found.products.len();
+        products.extend(found.products);
+        after = found.after_cursor.filter(|cursor| !cursor.is_empty() && read > 0);
+        if after.is_none() {
+            break;
+        }
+    }
+    info!(products = products.len(), "read the catalog of the account");
+
+    let addresses: Vec<Option<String>> = products
+        .iter()
+        .map(|product| {
+            let image = product.images.first()?;
+            image.request_image_url.clone().or_else(|| image.original_image_url.clone())
+        })
+        .collect();
+    let mut pictures: Vec<Option<Vec<u8>>> = vec![None; products.len()];
+    let wanted: Vec<(usize, String)> =
+        addresses.into_iter().enumerate().filter_map(|(index, url)| Some((index, url?))).collect();
+    for batch in wanted.chunks(CATALOG_PICTURES_AT_ONCE) {
+        let mut tasks = tokio::task::JoinSet::new();
+        for (index, url) in batch.iter().cloned() {
+            let client = client.clone();
+            tasks.spawn(async move { (index, catalog_picture(&client, url).await) });
+        }
+        while let Some(done) = tasks.join_next().await {
+            if let Ok((index, picture)) = done {
+                pictures[index] = picture;
+            }
+        }
+    }
+    Ok(products.iter().zip(pictures).map(|(product, picture)| convert::catalog_item(product, picture)).collect())
+}
+
+/// The picture of something in a catalog, from the address the service gave for it.
+async fn catalog_picture(client: &Client, url: String) -> Option<Vec<u8>> {
+    if !url.starts_with("https://") {
+        return None;
+    }
+    let response =
+        timeout(CATALOG_PICTURE_WAIT, client.http_client().execute(HttpRequest::get(url))).await.ok()?.ok()?;
+    (response.status_code == 200 && !response.body.is_empty() && response.body.len() <= CATALOG_PICTURE_BYTES)
+        .then_some(response.body)
 }
 
 // -- presence and read receipts ---------------------------------------------------------

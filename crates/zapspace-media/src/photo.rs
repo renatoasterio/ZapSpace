@@ -277,6 +277,27 @@ pub fn decode_preview(bytes: &[u8]) -> Result<RgbaImage, MediaError> {
     Ok(reader.decode().map_err(picture)?.to_rgba8())
 }
 
+/// Opens a picture a service sent to be shown small (what a catalog shows of a product),
+/// made no bigger than `side` pixels. It came from outside, so one that is too big to be
+/// what was asked for is refused before it is opened.
+pub fn decode_small(bytes: &[u8], side: u32) -> Result<RgbaImage, MediaError> {
+    const MOST: u32 = 4096;
+    let reader = || ImageReader::new(Cursor::new(bytes)).with_guessed_format().map_err(MediaError::Io);
+    let (width, height) = reader()?.into_dimensions().map_err(picture)?;
+    if width == 0 || height == 0 || width.max(height) > MOST {
+        return Err(MediaError::Picture(format!("a small picture of {width}x{height} pixels")));
+    }
+    let mut reader = reader()?;
+    let mut limits = Limits::no_limits();
+    limits.max_image_width = Some(MOST);
+    limits.max_image_height = Some(MOST);
+    limits.max_alloc = Some(96 * 1024 * 1024);
+    reader.limits(limits);
+    let image = reader.decode().map_err(picture)?;
+    let image = if width.max(height) > side { image.thumbnail(side, side) } else { image };
+    Ok(image.to_rgba8())
+}
+
 /// A picture with transparency is laid over white: JPEG has none, and what lies
 /// under a transparent pixel is usually black.
 fn flatten(image: &DynamicImage) -> Cow<'_, DynamicImage> {

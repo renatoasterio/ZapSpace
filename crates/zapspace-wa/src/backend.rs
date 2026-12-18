@@ -212,6 +212,45 @@ pub enum GroupRefusal {
     Failed,
 }
 
+/// Something a company sells, as its catalog on the service shows it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CatalogItem {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    /// What it costs, written to be read ("R$ 49,90"); `None` when no price is set.
+    pub price: Option<String>,
+    /// The address anybody opens to see it.
+    pub url: Option<String>,
+    /// A small picture of it (JPEG, PNG or WebP), when one could be brought.
+    pub picture: Option<Vec<u8>>,
+    /// The company keeps it out of sight of its customers.
+    pub hidden: bool,
+    /// The service says there is none to sell now.
+    pub sold_out: bool,
+}
+
+impl std::fmt::Debug for CatalogItem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CatalogItem")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("picture", &self.picture.as_ref().map(Vec::len))
+            .finish_non_exhaustive()
+    }
+}
+
+/// Why a catalog could not be read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CatalogRefusal {
+    /// The service wants the account confirmed on the phone before it shows its catalog.
+    ConfirmOnPhone,
+    /// The service did not let this account read a catalog (it may not be a company's).
+    NotAllowed,
+    /// It could not be asked now, or the answer could not be read.
+    Failed,
+}
+
 /// The message a text answers, as it goes out with the answer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Reply {
@@ -417,6 +456,10 @@ pub enum Command {
         chat: Jid,
         change: GroupChange,
         reply: oneshot::Sender<Result<(), GroupRefusal>>,
+    },
+    /// Ask for what the account itself sells: the catalog of a company's account.
+    Catalog {
+        reply: oneshot::Sender<Result<Vec<CatalogItem>, CatalogRefusal>>,
     },
     /// Ask what the groups the account is in are called. Answered with
     /// [`Event::GroupNames`], when the server could be asked: one answer for all of them.

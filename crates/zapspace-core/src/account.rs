@@ -311,6 +311,8 @@ pub(crate) enum Cmd {
     },
     /// Ask what the account is set to on WhatsApp.
     Settings,
+    /// Ask for what the account itself sells.
+    Catalog,
     /// Change one of those settings.
     ChangeSetting {
         change: zapspace_wa::SettingChange,
@@ -689,6 +691,12 @@ impl AccountHandle {
     /// and what is found may be a person, a program, a group or a channel.
     pub fn start_chat(&self, phone: &str) {
         let _ = self.commands.send(Cmd::FindNumber { phone: phone.to_owned() });
+    }
+
+    /// Asks the service for what the account itself sells, when it is a company's;
+    /// [`Event::Catalog`] brings the answer.
+    pub fn ask_catalog(&self) {
+        let _ = self.commands.send(Cmd::Catalog);
     }
 
     /// Asks the server what the account is set to on WhatsApp (privacy, who is blocked, the
@@ -1076,6 +1084,7 @@ impl Actor {
                 Some(Cmd::GroupMembers { chat }) => self.group_members(None, chat),
                 Some(Cmd::ChangeGroup { chat, change }) => self.change_group(None, chat, change),
                 Some(Cmd::Settings) => self.settings(None),
+                Some(Cmd::Catalog) => self.catalog(None),
                 Some(Cmd::ChangeSetting { change }) => self.change_setting(None, change),
                 Some(Cmd::SetChat { meta }) => self.refuse_chat(meta.jid),
                 Some(Cmd::Folder(_)) => self.refuse_folder(),
@@ -1141,6 +1150,7 @@ impl Actor {
                 Some(Cmd::GroupMembers { chat }) => self.group_members(None, chat),
                 Some(Cmd::ChangeGroup { chat, change }) => self.change_group(None, chat, change),
                 Some(Cmd::Settings) => self.settings(None),
+                Some(Cmd::Catalog) => self.catalog(None),
                 Some(Cmd::ChangeSetting { change }) => self.change_setting(None, change),
                     Some(Cmd::SetChat { meta }) => self.refuse_chat(meta.jid),
                     Some(Cmd::Folder(_)) => self.refuse_folder(),
@@ -1329,6 +1339,10 @@ impl Actor {
             }
             Cmd::Settings => {
                 self.settings(Some(live));
+                None
+            }
+            Cmd::Catalog => {
+                self.catalog(Some(live));
                 None
             }
             Cmd::ChangeSetting { change } => {
@@ -2660,6 +2674,22 @@ impl Actor {
         tokio::spawn(async move {
             let settings = answer.await.unwrap_or(Err(())).ok();
             shared.emit(Event::Settings { account: shared.id, settings });
+        });
+    }
+
+    /// Asks the service for what the account sells, on the side.
+    fn catalog(&self, live: Option<&mut Live>) {
+        use zapspace_wa::CatalogRefusal;
+        let shared = self.shared.clone();
+        let (reply, answer) = oneshot::channel();
+        let asked = live.is_some_and(|live| live.online && live.commands.try_send(Command::Catalog { reply }).is_ok());
+        if !asked {
+            shared.emit(Event::Catalog { account: shared.id, catalog: Err(CatalogRefusal::Failed) });
+            return;
+        }
+        tokio::spawn(async move {
+            let catalog = answer.await.unwrap_or(Err(CatalogRefusal::Failed));
+            shared.emit(Event::Catalog { account: shared.id, catalog });
         });
     }
 

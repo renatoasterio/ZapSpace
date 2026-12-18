@@ -463,6 +463,22 @@ fn raw_to_keep(message: &wa::Message, kind: MessageKind) -> Option<Vec<u8>> {
     (!bare_text).then(|| whatsapp_rust::waproto::codec::message_to_vec(message))
 }
 
+/// Something of a catalog as the app shows it, with the picture brought for it.
+pub fn catalog_item(product: &whatsapp_rust::features::Product, picture: Option<Vec<u8>>) -> crate::CatalogItem {
+    use whatsapp_rust::features::ProductAvailability;
+    let price = product.price.as_ref().filter(|price| price.amount_1000 > 0);
+    crate::CatalogItem {
+        id: product.id.clone(),
+        name: non_empty(product.name.as_deref()).unwrap_or_else(|| "Produto sem nome".to_owned()),
+        description: non_empty(product.description.as_deref()),
+        price: price.map(|price| zapspace_model::price_text(price.amount_1000, price.currency.as_deref())),
+        url: non_empty(product.url.as_deref()).filter(|url| url.starts_with("https://")),
+        picture,
+        hidden: product.is_hidden == Some(true),
+        sold_out: product.availability == Some(ProductAvailability::OutOfStock),
+    }
+}
+
 /// Where a product of a catalog is seen: the address WhatsApp itself gives a product.
 fn product_address(product: &wa::message::ProductMessage) -> Option<String> {
     let id = non_empty(product.product.as_option()?.product_id.as_deref())?;

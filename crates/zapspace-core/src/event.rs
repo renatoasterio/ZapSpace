@@ -95,6 +95,12 @@ pub enum Event {
         phone: String,
         chat: Result<Option<Jid>, ()>,
     },
+    /// What the account sells (see [`crate::AccountHandle::ask_catalog`]), or why it could
+    /// not be read.
+    Catalog {
+        account: AccountId,
+        catalog: Result<Vec<zapspace_wa::CatalogItem>, zapspace_wa::CatalogRefusal>,
+    },
     /// What the account is set to on WhatsApp (see [`crate::AccountHandle::ask_settings`]), or
     /// `None` when the server could not be asked (the account is offline).
     Settings {

@@ -218,10 +218,25 @@ pub struct AccountTab {
     /// What the account is set to on WhatsApp, as the server last told it.
     pub settings: Option<AccountSettings>,
     pub settings_state: SettingsState,
+    /// What the account sells, as the service last told it, when it is a company's.
+    pub catalog: Vec<zapspace_wa::CatalogItem>,
+    pub catalog_state: CatalogState,
     /// The folders the account sorts its chats into, as the service last told them.
     pub folders: Vec<Folder>,
     /// The communities the account has groups in, as the service last told them.
     pub communities: Vec<zapspace_model::Community>,
+}
+
+/// How much is known of what an account sells.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CatalogState {
+    /// Nobody asked yet.
+    #[default]
+    Unasked,
+    Asking,
+    Known,
+    /// It could not be read, and why.
+    Refused(zapspace_wa::CatalogRefusal),
 }
 
 /// How much is known of what an account is set to on WhatsApp.
@@ -361,6 +376,8 @@ impl AccountTab {
             pointing: HashMap::new(),
             settings: None,
             settings_state: SettingsState::Unasked,
+            catalog: Vec::new(),
+            catalog_state: CatalogState::Unasked,
             folders,
         }
     }
@@ -1446,6 +1463,19 @@ impl Model {
                     "Não foi possível encaminhar: a conta precisa estar conectada, e a mensagem precisa ser uma que \
                      ainda dá para enviar (não apagada, e com o anexo ainda guardado pelo {service})."
                 ));
+            }
+            Event::Catalog { account, catalog } => {
+                let Some(tab) = self.tab_mut(account) else {
+                    return;
+                };
+                match catalog {
+                    Ok(items) => {
+                        tab.catalog = items;
+                        tab.catalog_state = CatalogState::Known;
+                    }
+                    // What was read before stays on screen: it is still what was there.
+                    Err(reason) => tab.catalog_state = CatalogState::Refused(reason),
+                }
             }
             Event::Settings { account, settings } => {
                 let Some(tab) = self.tab_mut(account) else {
@@ -4211,6 +4241,14 @@ impl Model {
         std::mem::take(&mut self.tasks)
     }
 
+    /// Asks the service for what an account sells; `catalog` of the tab has the answer.
+    pub fn ask_catalog(&mut self, tab: usize) {
+        if let Some(tab) = self.tabs.get_mut(tab) {
+            tab.catalog_state = CatalogState::Asking;
+            tab.handle.ask_catalog();
+        }
+    }
+
     /// Asks the server what an account is set to on WhatsApp; `settings` of the tab has the answer.
     pub fn ask_settings(&mut self, tab: usize) {
         if let Some(tab) = self.tabs.get_mut(tab) {
@@ -6782,6 +6820,40 @@ mod tests {
 
         fixture.model.close_chat();
         assert!(fixture.model.find.is_none(), "a search belongs to its chat");
+    }
+
+    #[test]
+    fn what_an_account_sells_is_read_and_kept_when_it_cannot_be_read_again() {
+        let mut fixture = Fixture::new();
+        assert_eq!(fixture.model.tabs[EMPRESA].catalog_state, CatalogState::Unasked);
+        fixture.model.ask_catalog(EMPRESA);
+        assert_eq!(fixture.model.tabs[EMPRESA].catalog_state, CatalogState::Asking);
+        fixture.settle();
+        let refused = CatalogState::Refused(zapspace_wa::CatalogRefusal::NotAllowed);
+        assert_eq!(fixture.model.tabs[EMPRESA].catalog_state, refused, "not a company's account");
+
+        let cake = zapspace_wa::CatalogItem {
+            id: "1".into(),
+            name: "Bolo de cenoura".into(),
+            description: None,
+            price: Some("R$ 49,90".into()),
+            url: None,
+            picture: None,
+            hidden: false,
+            sold_out: false,
+        };
+        fixture.servers[EMPRESA].set_catalog(vec![cake.clone()]);
+        fixture.model.ask_catalog(EMPRESA);
+        fixture.settle();
+        assert_eq!(fixture.model.tabs[EMPRESA].catalog_state, CatalogState::Known);
+        assert_eq!(fixture.model.tabs[EMPRESA].catalog, vec![cake.clone()]);
+
+        fixture.servers[EMPRESA].fail_sends(true);
+        fixture.model.ask_catalog(EMPRESA);
+        fixture.settle();
+        let failed = CatalogState::Refused(zapspace_wa::CatalogRefusal::Failed);
+        assert_eq!(fixture.model.tabs[EMPRESA].catalog_state, failed);
+        assert_eq!(fixture.model.tabs[EMPRESA].catalog, vec![cake], "what was read stays");
     }
 
     #[test]
