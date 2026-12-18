@@ -881,6 +881,9 @@ pub enum Event {
     /// [`Command::GroupNames`], or one that was just given another name. A group that
     /// has no chat yet is not given one by this.
     GroupNames(Vec<(Jid, String)>),
+    /// Every community the account has groups in, after [`Command::GroupNames`]: what was
+    /// kept before is replaced.
+    Communities(Vec<zapspace_model::Community>),
     /// A person's or a group's profile picture is no longer the one that was fetched.
     AvatarChanged(Jid),
     /// History sync progress, 0 to 100.

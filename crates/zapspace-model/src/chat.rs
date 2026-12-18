@@ -132,6 +132,90 @@ impl fmt::Debug for ChatMeta {
     }
 }
 
+/// A price as it is read: thousandths of a unit of the currency (an ISO 4217 code), the
+/// way the services count money. Reais are written as in Brazil ("R$ 1.234,50"); anything
+/// else as the number and the code ("12.50 USD").
+pub fn price_text(amount_1000: i64, currency: Option<&str>) -> String {
+    let cents = (amount_1000.unsigned_abs() + 5) / 10;
+    let (whole, cents) = (cents / 100, cents % 100);
+    let sign = if amount_1000 < 0 { "-" } else { "" };
+    match currency.map(str::trim).filter(|code| !code.is_empty()) {
+        Some(code) if code.eq_ignore_ascii_case("BRL") => {
+            let digits = whole.to_string();
+            let mut dotted = String::new();
+            for (index, digit) in digits.chars().enumerate() {
+                if index > 0 && (digits.len() - index) % 3 == 0 {
+                    dotted.push('.');
+                }
+                dotted.push(digit);
+            }
+            format!("{sign}R$ {dotted},{cents:02}")
+        }
+        Some(code) => format!("{sign}{whole}.{cents:02} {}", code.to_ascii_uppercase()),
+        None => format!("{sign}{whole}.{cents:02}"),
+    }
+}
+
+/// A community: groups gathered under one name, as WhatsApp has them. The community is
+/// not a chat itself; its groups are.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Community {
+    /// The address of the community: what its groups name as the one they belong to.
+    pub jid: Jid,
+    pub name: Option<String>,
+    /// The groups of it the account is in.
+    pub groups: Vec<CommunityGroup>,
+}
+
+/// One group of a [`Community`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommunityGroup {
+    pub jid: Jid,
+    pub name: Option<String>,
+    /// The group where who runs the community tells everybody of it.
+    pub announcements: bool,
+}
+
+impl Community {
+    /// The communities as one text, to be kept: a line for each community and for each
+    /// group under it, the fields set apart by tabs.
+    pub fn encode(communities: &[Community]) -> String {
+        let plain = |name: &Option<String>| name.as_deref().unwrap_or("").replace(['\t', '\n', '\r'], " ");
+        let mut out = String::new();
+        for community in communities {
+            out.push_str(&format!("C\t{}\t{}\n", community.jid.as_str(), plain(&community.name)));
+            for group in &community.groups {
+                let kind = if group.announcements { "A" } else { "G" };
+                out.push_str(&format!("{kind}\t{}\t{}\n", group.jid.as_str(), plain(&group.name)));
+            }
+        }
+        out
+    }
+
+    /// Reads back what [`Community::encode`] wrote. A line that is not understood is left out.
+    pub fn decode(text: &str) -> Vec<Community> {
+        let mut communities: Vec<Community> = Vec::new();
+        for line in text.lines() {
+            let mut fields = line.splitn(3, '\t');
+            let (Some(kind), Some(jid), Some(name)) = (fields.next(), fields.next(), fields.next()) else {
+                continue;
+            };
+            if jid.is_empty() {
+                continue;
+            }
+            let (jid, name) = (Jid::new(jid), Some(name.to_owned()).filter(|name| !name.is_empty()));
+            match (kind, communities.last_mut()) {
+                ("C", _) => communities.push(Community { jid, name, groups: Vec::new() }),
+                ("A" | "G", Some(community)) => {
+                    community.groups.push(CommunityGroup { jid, name, announcements: kind == "A" });
+                }
+                _ => {}
+            }
+        }
+        communities
+    }
+}
+
 /// What became known about a person: any of a name from the address book, the name
 /// they gave themselves, and the phone number behind an address that hides it.
 /// `None` means "not told", never "forget it".
@@ -553,5 +637,36 @@ mod tests {
     fn the_pixels_of_a_page_s_picture_are_the_ones_said_or_the_picture_s_own() {
         assert_eq!(page().picture_size(), None, "three bytes of a picture say no size");
         assert_eq!(LinkPreview { size: Some((320, 168)), thumbnail: None, ..page() }.picture_size(), Some((320, 168)));
+    }
+
+    #[test]
+    fn prices_are_written_to_be_read() {
+        assert_eq!(price_text(49_900, Some("BRL")), "R$ 49,90");
+        assert_eq!(price_text(1_234_500, Some("brl")), "R$ 1.234,50");
+        assert_eq!(price_text(12_495, Some("usd")), "12.50 USD");
+        assert_eq!(price_text(5_000, None), "5.00");
+    }
+
+    #[test]
+    fn communities_are_read_back_as_they_were_written() {
+        let community = Community {
+            jid: Jid::new("120363000000000100@g.us"),
+            name: Some("Condomínio\tSol".into()),
+            groups: vec![
+                CommunityGroup { jid: Jid::new("120363000000000101@g.us"), name: None, announcements: true },
+                CommunityGroup {
+                    jid: Jid::new("120363000000000102@g.us"),
+                    name: Some("Portaria".into()),
+                    announcements: false,
+                },
+            ],
+        };
+        let lone = Community { jid: Jid::new("120363000000000200@g.us"), name: None, groups: Vec::new() };
+        let read = Community::decode(&Community::encode(&[community.clone(), lone.clone()]));
+        assert_eq!(read.len(), 2);
+        assert_eq!(read[0].name.as_deref(), Some("Condomínio Sol"));
+        assert_eq!(read[0].groups, community.groups);
+        assert_eq!(read[1], lone);
+        assert!(Community::decode("nonsense\nG\t1@g.us\tSolto\n").is_empty());
     }
 }

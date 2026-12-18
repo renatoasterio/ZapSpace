@@ -161,6 +161,8 @@ struct Inner {
     members: HashMap<Jid, Vec<crate::GroupMember>>,
     /// What each group says about itself.
     descriptions: HashMap<Jid, String>,
+    /// The communities the account has groups in.
+    communities: Vec<zapspace_model::Community>,
     /// The people who do not let themselves be put in groups.
     private_people: std::collections::HashSet<Jid>,
     group_names: Vec<(Jid, String)>,
@@ -292,6 +294,7 @@ impl Default for Inner {
             camera_switches: Vec::new(),
             members: HashMap::new(),
             descriptions: HashMap::new(),
+            communities: Vec::new(),
             private_people: std::collections::HashSet::new(),
             group_names: Vec::new(),
             group_names_asks: 0,
@@ -657,6 +660,11 @@ impl MockServer {
             .get(group)
             .map(|members| members.iter().map(|member| member.jid.clone()).collect())
             .unwrap_or_default()
+    }
+
+    /// Says which communities the account has groups in: told with the names of the groups.
+    pub fn set_communities(&self, communities: Vec<zapspace_model::Community>) {
+        self.lock().communities = communities;
     }
 
     /// Says what a group says about itself.
@@ -1766,13 +1774,20 @@ async fn on_command(
         // The pretend server has no companies.
         Command::NameBusinesses { .. } => {}
         Command::GroupNames => {
-            let names = {
+            let (names, communities) = {
                 let mut inner = server.lock();
                 inner.group_names_asks += 1;
-                if inner.fail_sends { Vec::new() } else { inner.group_names.clone() }
+                if inner.fail_sends {
+                    (Vec::new(), None)
+                } else {
+                    (inner.group_names.clone(), Some(inner.communities.clone()))
+                }
             };
             if !names.is_empty() {
                 events.send(Event::GroupNames(names)).await.ok()?;
+            }
+            if let Some(communities) = communities {
+                events.send(Event::Communities(communities)).await.ok()?;
             }
         }
         Command::SyncAddressBook => {

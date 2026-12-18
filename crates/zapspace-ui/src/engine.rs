@@ -383,6 +383,9 @@ fn pretend_face(seed: u32) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+/// The group for announcements of the pretend community.
+const DEMO_NEWS: &str = "120363020000000101@g.us";
+
 fn person_jid(number: &str) -> Jid {
     Jid::new(format!("{number}@s.whatsapp.net"))
 }
@@ -777,7 +780,7 @@ fn pretend_cards(talk: &mut [Message], account: &DemoAccount) {
 /// page with no picture. They are made up here: nothing is asked of any site.
 fn pretend_pages(talk: &mut [Message]) {
     let count = talk.len();
-    if count < 4 {
+    if count < 5 {
         return;
     }
     let picture = |wide: u32, tall: u32, scene: usize| {
@@ -820,6 +823,17 @@ fn pretend_pages(talk: &mut [Message]) {
             true,
             "Achei o horário: https://exemplo.com.br/horarios",
             page("https://exemplo.com.br/horarios", "Horários de funcionamento", "", None),
+        ),
+        // A product sent from the catalog of a company, as it is kept: the card of its address.
+        (
+            false,
+            "https://wa.me/p/7654321098765432/5511983330002",
+            page(
+                "https://wa.me/p/7654321098765432/5511983330002",
+                "Bolo de cenoura",
+                "R$ 49,90 · Com cobertura de chocolate, para 12 fatias.",
+                picture(240, 240, 2),
+            ),
         ),
     ];
     let theirs = talk.iter().find(|message| !message.from_me).cloned();
@@ -984,6 +998,23 @@ async fn open_demo(
             server.set_avatar(&person_jid(number), pretend_face(index as u32 + account.phone.len() as u32));
         }
         server.set_avatar(&group, pretend_face(7));
+        // The first account's group is of a community, which has a group for announcements too.
+        if linked.is_empty() {
+            let news = Jid::new(DEMO_NEWS);
+            server.queue_history(group_history(&news, &members[..1], 3, 2));
+            server.set_communities(vec![zapspace_model::Community {
+                jid: Jid::new("120363020000000100@g.us"),
+                name: Some("Rede de Lojas".to_owned()),
+                groups: vec![
+                    zapspace_model::CommunityGroup { jid: news, name: Some("Avisos".to_owned()), announcements: true },
+                    zapspace_model::CommunityGroup {
+                        jid: group.clone(),
+                        name: Some(account.group.0.to_owned()),
+                        announcements: false,
+                    },
+                ],
+            }]);
+        }
         linked.push((handle, server, account));
     }
 
@@ -1008,8 +1039,13 @@ async fn open_demo(
     }
 
     // What the phone says about its chats: names of groups, a pin, a mute, unread counts.
-    for (_, server, account) in &linked {
+    for (index, (_, server, account)) in linked.iter().enumerate() {
         let mut metas = Vec::new();
+        if index == 0 {
+            let mut news = ChatMeta::new(Jid::new(DEMO_NEWS));
+            news.name = Some("Avisos".to_owned());
+            metas.push(news);
+        }
         let mut group = ChatMeta::new(Jid::new(account.group.1));
         group.name = Some(account.group.0.to_owned());
         group.muted_until = Some(Some(Timestamp::MAX));

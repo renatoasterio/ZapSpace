@@ -2525,6 +2525,7 @@ async fn group_names(client: &Client, bridge: &Bridge) {
                     if !names.is_empty() {
                         bridge.emit(Event::GroupNames(names)).await;
                     }
+                    bridge.emit(Event::Communities(communities(&groups))).await;
                 }
                 Ok(Err(error)) => debug!(%error, "what the groups are called could not be asked"),
                 Err(_) => debug!("asking what the groups are called took too long"),
@@ -2537,6 +2538,39 @@ async fn group_names(client: &Client, bridge: &Bridge) {
         }
         naming.again = false;
     }
+}
+
+/// The communities among the groups the account is in, each with its groups: the one for
+/// announcements first, then the others by name.
+fn communities(groups: &[whatsapp_rust::GroupOverview]) -> Vec<zapspace_model::Community> {
+    use zapspace_model::{Community, CommunityGroup};
+    let named = |group: &whatsapp_rust::GroupOverview| {
+        group.subject.as_deref().map(str::trim).filter(|name| !name.is_empty()).map(str::to_owned)
+    };
+    let mut found: Vec<Community> = Vec::new();
+    for group in groups {
+        let Some(parent) = group.parent_group_jid() else {
+            continue;
+        };
+        let parent = convert::jid(parent);
+        let at = found.iter().position(|community| community.jid == parent).unwrap_or_else(|| {
+            let name = groups.iter().find(|other| convert::jid(&other.id) == parent).and_then(named);
+            found.push(Community { jid: parent.clone(), name, groups: Vec::new() });
+            found.len() - 1
+        });
+        found[at].groups.push(CommunityGroup {
+            jid: convert::jid(&group.id),
+            name: named(group),
+            announcements: group.is_default_sub_group(),
+        });
+    }
+    for community in &mut found {
+        community
+            .groups
+            .sort_by_cached_key(|group| (!group.announcements, group.name.clone().unwrap_or_default().to_lowercase()));
+    }
+    found.sort_by_cached_key(|community| community.name.clone().unwrap_or_default().to_lowercase());
+    found
 }
 
 /// Who is in a group and what it says about itself, as the server tells it now.

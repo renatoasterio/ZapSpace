@@ -113,6 +113,11 @@ pub enum Event {
         chat: Jid,
         group: Option<zapspace_wa::GroupInfo>,
     },
+    /// The communities the account has groups in are not what they were:
+    /// [`crate::AccountHandle::communities`] has them.
+    CommunitiesChanged {
+        account: AccountId,
+    },
     /// The service did not take a change of [`crate::AccountHandle::change_group`]: the
     /// group is as it was.
     GroupNotChanged {

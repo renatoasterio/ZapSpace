@@ -143,6 +143,8 @@ pub enum Show {
     Everything,
     Unread,
     Groups,
+    /// The groups that belong to a community, each community's together.
+    Communities,
 }
 
 /// One line of the list: a chat of one of the accounts.
@@ -218,6 +220,8 @@ pub struct AccountTab {
     pub settings_state: SettingsState,
     /// The folders the account sorts its chats into, as the service last told them.
     pub folders: Vec<Folder>,
+    /// The communities the account has groups in, as the service last told them.
+    pub communities: Vec<zapspace_model::Community>,
 }
 
 /// How much is known of what an account is set to on WhatsApp.
@@ -313,6 +317,16 @@ const MEMBERS_AGAIN: Duration = Duration::from_secs(30);
 const MEMBERS_STALE: Duration = Duration::from_secs(600);
 
 impl AccountTab {
+    /// The community a group belongs to, and the group as the community lists it.
+    pub fn community_of(&self, jid: &Jid) -> Option<(&zapspace_model::Community, &zapspace_model::CommunityGroup)> {
+        if !jid.is_group() {
+            return None;
+        }
+        self.communities
+            .iter()
+            .find_map(|community| Some((community, community.groups.iter().find(|group| group.jid == *jid)?)))
+    }
+
     /// Takes the state the engine tells, and notes when it changed.
     fn set_link(&mut self, state: LinkState) {
         if self.link != state {
@@ -323,7 +337,9 @@ impl AccountTab {
 
     fn new(handle: AccountHandle) -> Self {
         let folders = handle.folders();
+        let communities = handle.communities();
         Self {
+            communities,
             profile: handle.profile(),
             link: handle.link_state(),
             link_since: Instant::now(),
@@ -1476,6 +1492,12 @@ impl Model {
                 };
                 self.notice = Some(format!("{what}{rest}"));
             }
+            Event::CommunitiesChanged { account } => {
+                if let Some(tab) = self.tab_mut(account) {
+                    tab.communities = tab.handle.communities();
+                }
+                self.list_stale = true;
+            }
             Event::FoldersChanged { account } => {
                 if let Some(tab) = self.tab_mut(account) {
                     tab.folders = tab.handle.folders();
@@ -1850,8 +1872,14 @@ impl Model {
                     Show::Everything => true,
                     Show::Unread => row.chat.unread > 0 || is_open,
                     Show::Groups => row.chat.is_group,
+                    Show::Communities => self.tabs[index].community_of(&row.chat.jid).is_some(),
                 };
-                if shown && matches_query(&query, row) {
+                // A group is found by the name of its community too.
+                let community =
+                    self.tabs[index].community_of(&row.chat.jid).and_then(|(community, _)| community.name.as_deref());
+                let found = matches_query(&query, row)
+                    || community.is_some_and(|name| format::contains_all_words(&format::fold(name), &query));
+                if shown && found {
                     self.list.push(Entry { tab: index, row: position });
                 }
             }
@@ -1863,6 +1891,18 @@ impl Model {
             self.list.sort_by(|a, b| {
                 let (a, b) = (&tabs[a.tab].chats[a.row].chat, &tabs[b.tab].chats[b.row].chat);
                 b.pinned.cmp(&a.pinned).then(b.last_timestamp.cmp(&a.last_timestamp))
+            });
+        }
+        if self.show == Show::Communities && self.folder.is_none() && forum.is_none() {
+            // The groups of a community stay together, the one for announcements first.
+            let tabs = &self.tabs;
+            self.list.sort_by_cached_key(|entry| {
+                let tab = &tabs[entry.tab];
+                let chat = &tab.chats[entry.row].chat;
+                let place = tab.community_of(&chat.jid).map(|(community, group)| {
+                    (format::fold(community.name.as_deref().unwrap_or("")), community.jid.clone(), !group.announcements)
+                });
+                (entry.tab, place, std::cmp::Reverse(chat.last_timestamp))
             });
         }
     }
@@ -5679,6 +5719,52 @@ mod tests {
         fixture.settle();
         assert!(fixture.model.group_note.as_ref().is_some_and(|(chat, _)| *chat == group));
         assert!(!fixture.model.group_busy(EMPRESA, &group));
+    }
+
+    #[test]
+    fn the_groups_of_a_community_are_found_by_it_and_shown_together() {
+        use zapspace_model::{Community, CommunityGroup};
+        let mut fixture = Fixture::new();
+        fixture.settle();
+        let (news, sales, loose) =
+            (jid("120363111111111101@g.us"), jid("120363111111111102@g.us"), jid("120363111111111103@g.us"));
+        for (group, age) in [(&sales, 10), (&loose, 20), (&news, 30)] {
+            let said = zapspace_wa::mock::fake_incoming(group, "Ana Souza", Duration::from_secs(age));
+            fixture.servers[EMPRESA].deliver(vec![said]);
+        }
+        fixture.servers[EMPRESA].set_communities(vec![Community {
+            jid: jid("120363111111111100@g.us"),
+            name: Some("Rede de Lojas".into()),
+            groups: vec![
+                CommunityGroup { jid: news.clone(), name: Some("Avisos".into()), announcements: true },
+                CommunityGroup { jid: sales.clone(), name: Some("Vendas".into()), announcements: false },
+            ],
+        }]);
+        // The communities come with the names of the groups, asked when the account connects.
+        fixture.servers[EMPRESA].drop_connection();
+        fixture.settle();
+        let tab = &fixture.model.tabs[EMPRESA];
+        assert_eq!(
+            tab.community_of(&sales).map(|(community, group)| (community.name.as_deref(), group.announcements)),
+            Some((Some("Rede de Lojas"), false))
+        );
+        assert!(tab.community_of(&loose).is_none());
+
+        let shown = |fixture: &Fixture| -> Vec<Jid> {
+            fixture
+                .model
+                .list
+                .iter()
+                .map(|entry| fixture.model.tabs[entry.tab].chats[entry.row].chat.jid.clone())
+                .collect()
+        };
+        fixture.model.set_show(Show::Communities);
+        assert_eq!(shown(&fixture), [news.clone(), sales.clone()], "the announcements first, whatever came last");
+        fixture.model.set_show(Show::Everything);
+        fixture.model.search = "rede de lojas".into();
+        fixture.model.search_changed();
+        let found = shown(&fixture);
+        assert!(found.len() == 2 && found.contains(&news) && found.contains(&sales));
     }
 
     #[test]

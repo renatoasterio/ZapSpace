@@ -197,6 +197,8 @@ enum Outcome {
     EndGroup,
     /// Change the group on screen: its name, what it says about itself, who is in it.
     Group(GroupChange),
+    /// Show another chat of the account whose chat is on screen.
+    OpenChat(usize, zapspace_model::Jid),
     /// Ask before this person is taken out of the group on screen.
     AskRemove(zapspace_model::Jid, String),
     /// Change a setting of the account at this position, on WhatsApp.
@@ -540,6 +542,10 @@ impl Dialogs {
                 model.change_current_group(change);
                 self.removing = None;
                 (self.page, self.shelf) = (Page::Card, Shelf::default());
+            }
+            Outcome::OpenChat(tab, jid) => {
+                model.open_chat(tab, &jid);
+                self.open = Open::Nothing;
             }
             Outcome::AskRemove(jid, name) => {
                 self.removing = Some((jid, name));
@@ -2298,6 +2304,34 @@ fn group_lines(ui: &mut Ui, model: &Model, palette: &Palette, card: &ContactCard
         }
     });
     ui.add_space(12.0);
+
+    // The community the group belongs to, with its other groups: one click away.
+    if let Some((community, _)) = tab.community_of(&card.jid) {
+        section(ui, palette, &format!("Comunidade {}", community.name.as_deref().unwrap_or("sem nome")));
+        ui.add_space(4.0);
+        group(ui, palette, |ui| {
+            for (index, other) in community.groups.iter().enumerate() {
+                if index > 0 {
+                    divider(ui, palette);
+                }
+                let here = other.jid == card.jid;
+                let known = tab.chats.iter().find(|row| row.chat.jid == other.jid);
+                let title = known.map(|row| row.title.as_str()).or(other.name.as_deref()).unwrap_or("Grupo sem nome");
+                let value = match (here, other.announcements) {
+                    (true, _) => Some("Este grupo"),
+                    (false, true) => Some("Grupo de avisos"),
+                    (false, false) => None,
+                };
+                let icon = if other.announcements { Icon::Megaphone } else { Icon::Person };
+                let line = Line { icon: Some(icon), title, value, ..Line::default() };
+                let opens = !here && known.is_some();
+                if row(ui, palette, &line, opens.then_some(Icon::ChevronRight)).clicked() && opens {
+                    outcome = Some(Outcome::OpenChat(card.tab, other.jid.clone()));
+                }
+            }
+        });
+        ui.add_space(12.0);
+    }
     outcome
 }
 

@@ -556,6 +556,18 @@ fn filters(ui: &mut Ui, model: &mut Model, palette: &Palette, accent: Color32) -
         ),
         (Chip::Show(Show::Groups), "Grupos".to_owned(), model.folder.is_none() && model.show == Show::Groups),
     ];
+    // Offered where an account in view has groups in a community, and while it is chosen.
+    let tabs = match model.scope {
+        Scope::All => 0..model.tabs.len(),
+        Scope::Account(index) => index..(index + 1).min(model.tabs.len()),
+    };
+    if model.show == Show::Communities || model.tabs[tabs].iter().any(|tab| !tab.communities.is_empty()) {
+        chips.push((
+            Chip::Show(Show::Communities),
+            "Comunidades".to_owned(),
+            model.folder.is_none() && model.show == Show::Communities,
+        ));
+    }
     // With more than one account in view, a folder carries the colour of its own.
     let mixed = model.scope == Scope::All && model.tabs.len() > 1;
     let shown = model.folder_shown().map(|(tab, folder)| (tab, folder.id.clone()));
@@ -890,6 +902,8 @@ fn empty(ui: &mut Ui, model: &Model, palette: &Palette) {
         ("Nenhuma conversa não lida".to_owned(), "Você está em dia.".to_owned())
     } else if model.show == Show::Groups {
         ("Nenhum grupo".to_owned(), "Os grupos dos seus números aparecem aqui.".to_owned())
+    } else if model.show == Show::Communities {
+        ("Nenhuma comunidade".to_owned(), "Os grupos das comunidades dos seus números aparecem aqui.".to_owned())
     } else if let Some(percent) = waiting.and_then(|tab| tab.history) {
         (format!("Sincronizando o histórico: {percent}%"), "As conversas aparecem aqui conforme chegam.".to_owned())
     } else if let Some(tab) = waiting.filter(|tab| tab.profile.channel == zapspace_model::Channel::Telegram) {
@@ -1004,8 +1018,16 @@ fn paint_row(
     let left = rect.left() + TEXT_LEFT;
     let unread = chat.unread > 0;
     let muted = chat.muted_until.is_some();
-    let first_line = rect.top() + 27.0;
-    let second_line = rect.top() + 50.0;
+    // A group of a community says which, in a small line over its name.
+    let community = tab.community_of(&chat.jid).map(|(community, _)| community.name.as_deref().unwrap_or("Comunidade"));
+    let (first_line, second_line) = match community {
+        Some(_) => (rect.top() + 34.0, rect.top() + 55.0),
+        None => (rect.top() + 27.0, rect.top() + 50.0),
+    };
+    if let Some(name) = community {
+        let room = rect.right() - 14.0 - left;
+        paint::ellipsized(painter, pos2(left, rect.top() + 15.0), name, fonts::medium(10.5), palette.weak, room);
+    }
 
     // First line, right side: the time, in the account's colour when there is something new, and the account's name.
     let stamp_color = if unread && !muted { account } else { palette.weak };

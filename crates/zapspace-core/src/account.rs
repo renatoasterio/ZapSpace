@@ -85,6 +85,8 @@ const NAMELESS_AT_ONCE: usize = 200;
 
 /// Set in the archive once the address book was asked for, so that it is asked once.
 const ADDRESS_BOOK_ASKED: &str = "contacts.address_book_asked";
+/// Where the communities the account has groups in are kept, as [`zapspace_model::Community::encode`] writes them.
+const COMMUNITIES: &str = "groups.communities";
 
 /// The profile pictures waiting to be asked for, one at a time.
 #[derive(Default)]
@@ -783,6 +785,12 @@ impl AccountHandle {
     /// [`Event::FoldersChanged`]; [`Event::FolderRefused`] says when it did not.
     pub fn change_folder(&self, change: FolderChange) {
         let _ = self.commands.send(Cmd::Folder(change));
+    }
+
+    /// The communities the account has groups in, as they were last told.
+    pub fn communities(&self) -> Vec<zapspace_model::Community> {
+        let kept = self.archive().meta(COMMUNITIES).ok().flatten().unwrap_or_default();
+        zapspace_model::Community::decode(&kept)
     }
 
     /// The account's folders as they were last told, in order.
@@ -1916,6 +1924,7 @@ impl Actor {
             }
             WaEvent::Contacts(contacts) => self.on_contacts(contacts).await,
             WaEvent::GroupNames(names) => self.on_group_names(names).await,
+            WaEvent::Communities(communities) => self.on_communities(communities).await,
             WaEvent::AvatarChanged(jid) => self.on_avatar_changed(jid).await,
             WaEvent::Receipt { chat, ids, status, by, at } => {
                 if let Some(by) = by {
@@ -2113,6 +2122,23 @@ impl Actor {
     }
 
     /// Stores what groups are called and tells the UI about the ones it was news for.
+    /// Keeps which communities the account has groups in, and tells the UI when it was news.
+    async fn on_communities(&mut self, communities: Vec<zapspace_model::Community>) {
+        let told = zapspace_model::Community::encode(&communities);
+        let result = self
+            .blocking(move |archive| {
+                let news = archive.meta(COMMUNITIES)?.unwrap_or_default() != told;
+                if news {
+                    archive.set_meta(COMMUNITIES, &told)?;
+                }
+                Ok(news)
+            })
+            .await;
+        if self.checked(result) == Some(true) {
+            self.shared.emit(Event::CommunitiesChanged { account: self.shared.id });
+        }
+    }
+
     async fn on_group_names(&mut self, names: Vec<(Jid, String)>) {
         let result = self.blocking(move |archive| archive.name_groups(&names)).await;
         if let Some(chats) = self.checked(result).filter(|chats| !chats.is_empty()) {
