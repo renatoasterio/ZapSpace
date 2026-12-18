@@ -211,7 +211,7 @@ pub fn prepare(image: &DynamicImage, outbox: &Path, options: &PhotoOptions) -> R
         thumbnail: Some(thumbnail),
         ..MediaInfo::default()
     };
-    Ok(OutgoingMedia { kind: MessageKind::Image, caption: None, info, path: fresh.keep() })
+    Ok(OutgoingMedia { kind: MessageKind::Image, caption: None, info, path: fresh.keep(), once: false })
 }
 
 /// The preview of a picture that was received, made here from its file: as big as a preview

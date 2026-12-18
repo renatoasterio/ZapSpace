@@ -84,7 +84,7 @@ fn convert(source: &Path, outbox: &Path, _cancel: &Cancel) -> Result<OutgoingMed
         return Err(MediaError::TooBig { size, limit: MAX_BYTES });
     }
     let info = MediaInfo { mime: mime.into(), size, duration_ms, ..MediaInfo::default() };
-    Ok(OutgoingMedia { kind: MessageKind::Audio, caption: None, info, path: fresh.keep() })
+    Ok(OutgoingMedia { kind: MessageKind::Audio, caption: None, info, path: fresh.keep(), once: false })
 }
 
 /// The first bytes of a file, enough to tell what it is.
@@ -157,7 +157,7 @@ fn convert(source: &Path, outbox: &Path, cancel: &Cancel) -> Result<OutgoingMedi
     let duration_ms = duration_ms(fresh.path(), cancel)?;
 
     let info = MediaInfo { mime: "audio/mp4".into(), size, duration_ms, ..MediaInfo::default() };
-    Ok(OutgoingMedia { kind: MessageKind::Audio, caption: None, info, path: fresh.keep() })
+    Ok(OutgoingMedia { kind: MessageKind::Audio, caption: None, info, path: fresh.keep(), once: false })
 }
 
 /// How long the audio plays, asked of the system's `afinfo`.

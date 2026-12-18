@@ -704,6 +704,10 @@ pub struct Model {
     /// Messages arrive with no banner and no sound, whatever number they are for. A number
     /// can be left so by itself: that is its profile's `quiet`.
     pub messages_silent: bool,
+    /// What was sent to be seen a single time and was asked for, until its file is here.
+    once_asked: std::collections::HashSet<MediaKey>,
+    /// The files of what was seen a single time, to delete once they are closed.
+    once_files: Vec<(MediaKey, PathBuf)>,
     /// Stickers whose file was asked for so that the conversation can show them. One that
     /// could not be brought stays here, so that it is not asked for again and again.
     previewing: std::collections::HashSet<(AccountId, MessageId)>,
@@ -832,6 +836,8 @@ impl Model {
             editing: None,
             alerts: Vec::new(),
             messages_silent: false,
+            once_asked: std::collections::HashSet::new(),
+            once_files: Vec::new(),
             previewing: std::collections::HashSet::new(),
             sticker_files: HashMap::new(),
             thumbed: Vec::new(),
@@ -1481,7 +1487,24 @@ impl Model {
                     None => {}
                 }
                 self.write_down_arrived();
-                match self.opened.arrived(key, outcome) {
+                // Something to be seen a single time: with its file here it counts as opened.
+                // It cannot be brought again, and whoever sent it is told.
+                let once = part == MediaPart::Main && self.once_asked.remove(&key);
+                if once
+                    && let Ok(path) = &outcome
+                    && let Some(tab) = self.tabs.iter().find(|tab| tab.handle.id() == account)
+                {
+                    tab.handle.open_once(&key.chat, &key.id);
+                    self.once_files.push((key.clone(), path.clone()));
+                }
+                let once_key = once.then(|| key.clone());
+                let next = self.opened.arrived(key, outcome);
+                if let (Some(key), Some(viewer)) = (once_key, self.opened.viewer.as_mut())
+                    && viewer.key == key
+                {
+                    viewer.once = true;
+                }
+                match next {
                     Next::Nothing => {}
                     Next::LoadPicture { key, path } => self.tasks.push(Task::Picture { key, path }),
                     Next::PrepareSound { key, path } => self.tasks.push(Task::Sound { key, path }),
@@ -2544,8 +2567,12 @@ impl Model {
             self.status_reach.remove(&target.account);
             tab.handle.ask_status_reach();
         }
+        let once_offered = tab.profile.channel.caps().view_once;
         match self.attach.stage(target, sources, &work) {
             Ok(staged) => {
+                for item in self.attach.sheet.iter_mut().flat_map(|sheet| sheet.items.iter_mut()) {
+                    item.once_offered = once_offered;
+                }
                 self.tasks.extend(staged.tasks);
                 if staged.left_out > 0 {
                     let left_out = match staged.left_out {
@@ -2646,6 +2673,50 @@ impl Model {
         if self.opened.ask(key, want, message) {
             tab.handle.fetch_media(&target.chat, &message.id, part);
         }
+    }
+
+    /// The user opened something of the chat on screen that was sent to be seen a single
+    /// time: it is shown or played as its kind is, and from then on it is gone.
+    pub fn open_once(&mut self, message: &Message) {
+        let Some((want, part)) = Want::by_default(message).filter(|_| message.can_open_once()) else {
+            return;
+        };
+        let Some(target) = self.attach_target() else {
+            return;
+        };
+        let Some(tab) = self.tabs.iter().find(|tab| tab.handle.id() == target.account) else {
+            return;
+        };
+        if !tab.link.is_online() {
+            // Nothing is spent on a try that cannot work.
+            self.notice = Some("Conecte a conta para abrir: uma visualização única é baixada na hora.".to_owned());
+            return;
+        }
+        let key = MediaKey { account: target.account, chat: target.chat.clone(), id: message.id.clone(), part };
+        if self.opened.is_waiting(&key) {
+            return;
+        }
+        if self.opened.ask(key.clone(), want, message) {
+            self.once_asked.insert(key);
+            tab.handle.fetch_media(&target.chat, &message.id, part);
+        }
+    }
+
+    /// Deletes the files of what was seen a single time and is no longer on show or playing.
+    pub fn sweep_once(&mut self) {
+        if self.once_files.is_empty() {
+            return;
+        }
+        let opened = &self.opened;
+        self.once_files.retain(|(key, path)| {
+            if opened.holds(key, path) {
+                return true;
+            }
+            // The sound made ready to be played sits beside it.
+            let _ = std::fs::remove_file(path.with_extension("wav"));
+            let _ = std::fs::remove_file(path);
+            false
+        });
     }
 
     /// The user asked to have what is said in a sound of the chat on screen written down.
@@ -2853,7 +2924,7 @@ impl Model {
     /// Where the picture or video on show stands among the ones of its chat (1 is the
     /// oldest) and how many there are.
     pub fn viewed_place(&self) -> Option<(u64, u64)> {
-        let key = &self.opened.viewer.as_ref()?.key;
+        let key = &self.opened.viewer.as_ref().filter(|viewer| !viewer.once)?.key;
         let tab = self.tabs.iter().find(|tab| tab.handle.id() == key.account)?;
         tab.handle.archive().picture_place(&key.chat, &key.id).ok()
     }
@@ -2861,7 +2932,7 @@ impl Model {
     /// The message of the picture or video on show, when it can be sent on to other chats:
     /// one of the chat on screen (the sheet sends from there), that reached the server.
     pub fn viewed_forwardable(&self) -> Option<Message> {
-        let key = &self.opened.viewer.as_ref()?.key;
+        let key = &self.opened.viewer.as_ref().filter(|viewer| !viewer.once)?.key;
         let (index, chat) = self.current_chat()?;
         let tab = &self.tabs[index];
         if tab.handle.id() != key.account || *chat != key.chat {
@@ -3892,21 +3963,22 @@ impl Model {
 
     /// Copies the picture on show to the Downloads folder.
     pub fn save_viewed(&mut self) {
-        if let Some(viewer) = &self.opened.viewer {
+        if let Some(viewer) = self.opened.viewer.as_ref().filter(|viewer| !viewer.once) {
             self.tasks.push(Task::Save { from: viewer.path.clone(), name: viewer.name.clone() });
         }
     }
 
     /// Copies the picture or the film on show to where the user says.
     pub fn save_viewed_as(&mut self) {
-        if let Some((from, name)) = self.opened.viewer.as_ref().map(|viewer| (viewer.path.clone(), viewer.name.clone()))
-        {
+        let viewer = self.opened.viewer.as_ref().filter(|viewer| !viewer.once);
+        if let Some((from, name)) = viewer.map(|viewer| (viewer.path.clone(), viewer.name.clone())) {
             self.ask_save_as(from, &name);
         }
     }
 
-    /// Sends what the microphone recorded to the chat on screen, as a voice note.
-    pub fn send_voice(&mut self, recording: Recording) {
+    /// Sends what the microphone recorded to the chat on screen, as a voice note; with
+    /// `once`, one that is heard a single time, where the service has that.
+    pub fn send_voice(&mut self, recording: Recording, once: bool) {
         let Some(target) = self.attach_target() else {
             return;
         };
@@ -3915,7 +3987,8 @@ impl Model {
         };
         match tab.handle.outbox_dir() {
             Ok(outbox) => {
-                let job = self.attach.voice_job(&target, recording.rate, recording.samples);
+                let once = once && tab.profile.channel.caps().view_once;
+                let job = self.attach.voice_job(&target, recording.rate, recording.samples, once);
                 self.tasks.push(Task::Dispatch(Box::new(Dispatch {
                     job,
                     handle: tab.handle.clone(),
@@ -4201,6 +4274,15 @@ fn name_people(page: &mut zapspace_model::MessagePage, tab: &AccountTab) -> Vec<
     let mut known: HashMap<String, Option<String>> = HashMap::new();
     let mut marks = Vec::new();
     for stored in &mut page.messages {
+        // The words of the message it answers point at people the same way.
+        if let Some(quote) = stored.message.quote.as_mut().filter(|quote| quote.text.contains('@')) {
+            let pointed = format::name_mentions(&quote.text, |digits| {
+                known.entry(digits.to_owned()).or_insert_with(|| mentioned(archive, own, digits)).clone()
+            });
+            if let Some(named) = pointed.text {
+                quote.text = named;
+            }
+        }
         // Words the service dressed are kept as they came: its marks count their bytes.
         if stored.message.extra.as_ref().is_some_and(|extra| !extra.spans.is_empty()) {
             continue;
@@ -4970,6 +5052,7 @@ mod tests {
             image: None,
             failed: false,
             film: false,
+            once: false,
         });
 
         // From the viewer: the file is here, the window is asked for at once, in Downloads.
@@ -5347,6 +5430,14 @@ mod tests {
         // Somebody of the address book, the account itself under its hidden address and
         // under its number, and a stranger.
         said.text = Some("@196847041777902 e @777000111222333 (@5511900000001), falem com @5511955554444".to_owned());
+        // It answers a photo whose caption points at somebody too.
+        said.quote = Some(zapspace_model::Quote {
+            id: MessageId::new("3EB0FOTOANTIGA"),
+            sender: jid(ANA),
+            kind: zapspace_model::MessageKind::Image,
+            text: "Foto: @196847041777902".to_owned(),
+            origin: None,
+        });
         fixture.servers[EMPRESA].deliver(vec![said]);
         fixture.settle();
         let named = "@Carla Obras e @Você (@Você), falem com @5511955554444";
@@ -5357,6 +5448,8 @@ mod tests {
         let thread = fixture.model.thread.as_ref().unwrap();
         let last = thread.rows().last().unwrap();
         assert_eq!(last.message.text.as_deref(), Some(named));
+        let quoted = last.message.quote.as_ref().map(|quote| quote.text.as_str());
+        assert_eq!(quoted, Some("Foto: @Carla Obras"), "and so do the words it answers");
         let marked: Vec<&str> = last.mentions.iter().map(|span| &named[span.clone()]).collect();
         assert_eq!(marked, ["@Carla Obras", "@Você", "@Você", "@5511955554444"]);
     }

@@ -97,6 +97,8 @@ pub struct View {
     recorder: Option<Recorder>,
     /// The voice note that was stopped, to be heard before it is sent.
     review: Option<Review>,
+    /// The voice note on the way goes to be heard a single time.
+    voice_once: bool,
     /// Make a voice up instead of opening the microphone (the scripted demo).
     pretend_microphone: bool,
     /// A sheet a message asked for, until the window opens it.
@@ -171,6 +173,8 @@ const QUOTE_HEIGHT: f32 = 44.0;
 const QUOTE_GAP: f32 = 5.0;
 /// The room the arrow takes before "Encaminhada".
 const FORWARDED_MARK: f32 = 16.0;
+/// The room the mark of something to be seen a single time takes before its words.
+const ONCE_MARK: f32 = 23.0;
 const QUOTE_INSET: f32 = 11.0;
 /// How wide the card of a shared contact is, at most.
 const CARD_WIDTH: f32 = 260.0;
@@ -1189,12 +1193,14 @@ fn composer(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, 
                 });
                 ui.add_space(6.0);
             }
+            // Heard a single time: offered where the service has that.
+            let once = who.caps.view_once.then_some(&mut view.voice_once);
             if let Some(recorder) = &view.recorder {
-                take = recording_row(ui, palette, who, recorder);
+                take = recording_row(ui, palette, who, recorder, once);
                 return;
             }
             if let Some(review) = &mut view.review {
-                take = review_row(ui, palette, who, review, scratch.as_deref());
+                take = review_row(ui, palette, who, review, scratch.as_deref(), once);
                 return;
             }
             let button = 46.0;
@@ -1498,10 +1504,12 @@ fn composer(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, 
         Take::Discard => {
             view.recorder = None;
             view.review = None;
+            view.voice_once = false;
             view.focus_composer = true;
         }
         Take::Lost => {
             view.recorder = None;
+            view.voice_once = false;
             model.notice = Some("O microfone parou de responder e a gravação foi descartada.".to_owned());
         }
         Take::CannotPlay => model.notice = Some("Não foi possível tocar a gravação.".to_owned()),
@@ -1521,11 +1529,13 @@ fn composer(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, 
                 match unfit(&recording) {
                     Some(why) => model.notice = Some(why.to_owned()),
                     None => {
-                        model.send_voice(recording);
+                        model.send_voice(recording, view.voice_once);
                         view.stick = true;
                     }
                 }
             }
+            // The next one is a voice note like any other until the user says otherwise.
+            view.voice_once = false;
             view.focus_composer = true;
         }
     }
@@ -1627,6 +1637,36 @@ fn pill_button(ui: &mut Ui, who: &Who, center: egui::Pos2, id: &'static str, ico
     response.on_hover_text(label).on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 
+/// "1" in a ring, inside the pill of the voice note: lit when the voice note goes to be
+/// heard a single time. A click turns it on or off.
+fn once_button(ui: &mut Ui, palette: &Palette, who: &Who, center: egui::Pos2, on: &mut bool) {
+    let rect = Rect::from_center_size(center, vec2(34.0, 34.0));
+    let response = ui.interact(rect, egui::Id::unique("composer-once"), Sense::click());
+    if response.clicked() {
+        *on = !*on;
+    }
+    let lit = *on;
+    response.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, lit, "Visualização única"));
+    let painter = ui.painter();
+    let ink = if lit {
+        painter.circle_filled(center, 15.0, who.color);
+        on_color(who.color)
+    } else {
+        if response.hovered() {
+            painter.circle_filled(center, 15.0, palette.selected);
+        }
+        if response.hovered() { palette.text } else { palette.weak }
+    };
+    icons::draw(painter, center, 20.0, Icon::Once, ink);
+    response
+        .on_hover_text(if lit {
+            "Visualização única: quem receber ouve uma vez só. Clique para enviar como áudio comum."
+        } else {
+            "Enviar como visualização única: quem receber ouve uma vez só"
+        })
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+}
+
 /// The message box while a stopped voice note waits: throw it away at the left, hear it in the
 /// middle, send it at the right.
 fn review_row(
@@ -1635,6 +1675,7 @@ fn review_row(
     who: &Who,
     review: &mut Review,
     scratch: Option<&std::path::Path>,
+    once: Option<&mut bool>,
 ) -> Take {
     let button = 46.0;
     let gap = ui.spacing().item_spacing.x + 2.0;
@@ -1652,6 +1693,14 @@ fn review_row(
     let pill =
         Rect::from_min_max(pos2(trash.right() + gap, row.top() + 1.0), pos2(send.left() - gap, row.bottom() - 1.0));
     ui.painter().rect_filled(pill, pill.height() / 2.0, palette.raised);
+    // At the right end of the pill, beside the button that sends it.
+    let pill = match once {
+        Some(on) => {
+            once_button(ui, palette, who, pos2(pill.right() - 23.0, pill.center().y), on);
+            Rect::from_min_max(pill.min, pos2(pill.right() - 30.0, pill.bottom()))
+        }
+        None => pill,
+    };
     let progress = review.progress();
     let (icon, label) = if progress.is_some() { (Icon::Stop, "Parar") } else { (Icon::Play, "Ouvir a gravação") };
     if pill_button(ui, who, pos2(pill.left() + 23.0, pill.center().y), "composer-hear", icon, label)
@@ -1687,7 +1736,7 @@ fn review_row(
 
 /// The message box while a voice note is being recorded: throw it away at the left, how long
 /// it is and how loud the voice comes in, and send at the right.
-fn recording_row(ui: &mut Ui, palette: &Palette, who: &Who, recorder: &Recorder) -> Take {
+fn recording_row(ui: &mut Ui, palette: &Palette, who: &Who, recorder: &Recorder, once: Option<&mut bool>) -> Take {
     recorder.tick();
     let button = 46.0;
     let gap = ui.spacing().item_spacing.x + 2.0;
@@ -1713,6 +1762,13 @@ fn recording_row(ui: &mut Ui, palette: &Palette, who: &Who, recorder: &Recorder)
         take = Take::Stop;
     }
     let pill = Rect::from_min_max(pill.min, pos2(pill.right() - 30.0, pill.bottom()));
+    let pill = match once {
+        Some(on) => {
+            once_button(ui, palette, who, pos2(pill.right() - 29.0, pill.center().y), on);
+            Rect::from_min_max(pill.min, pos2(pill.right() - 36.0, pill.bottom()))
+        }
+        None => pill,
+    };
     let painter = ui.painter();
     // The light that says "recording" breathes, so a still window is not mistaken for a stuck one.
     let beat = (ui.input(|input| input.time) * 3.2).sin() as f32 * 0.5 + 0.5;
@@ -1834,6 +1890,17 @@ impl<'a> Bubble<'a> {
         let contact =
             (message.kind == MessageKind::Contact).then(|| ContactCard::build(painter, message, inner, palette));
         let label = (message.kind != MessageKind::Text && media.is_none() && contact.is_none()).then(|| {
+            if let Some(once) = message.once() {
+                // What it is, after its mark, and under it what can be done about it.
+                let (what, about) = format::once_lines(message, once);
+                let ink = if message.can_open_once() { palette.text } else { palette.weak };
+                let mut job = egui::text::LayoutJob::default();
+                job.wrap.max_width = inner;
+                job.append(what, ONCE_MARK, egui::TextFormat::simple(fonts::medium(BODY - 1.0), ink));
+                job.append("\n", 0.0, egui::TextFormat::simple(fonts::regular(12.0), palette.weak));
+                job.append(about, ONCE_MARK, egui::TextFormat::simple(fonts::regular(12.0), palette.weak));
+                return painter.layout_job(job);
+            }
             let name = format::kind_label(message.kind);
             painter.layout(
                 if message.kind == MessageKind::Revoked { name.to_owned() } else { format!("[{name}]") },
@@ -2432,6 +2499,8 @@ fn messages(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, 
     for act in acts {
         match act {
             RowAct::Open(message, part, want) => model.open_media(&message, part, want),
+            RowAct::OpenOnce(message) => model.open_once(&message),
+            RowAct::StopSound => model.opened.stop_sound(),
             RowAct::Seek(message, part, to) => model.seek_media(&message, part, to),
             RowAct::Speed => model.opened.next_speed(),
             RowAct::Transcribe(message) => model.transcribe_media(&message),
@@ -2638,6 +2707,10 @@ fn jump_button(ui: &mut Ui, area: Rect, view: &mut View, palette: &Palette, who:
 enum RowAct {
     /// See, hear, look at or keep the file it carries.
     Open(Box<Message>, MediaPart, Want),
+    /// Open what was sent to be seen a single time: after this it cannot be opened again.
+    OpenOnce(Box<Message>),
+    /// Stop the sound that plays.
+    StopSound,
     /// Go on with its sound from a place in it, from 0 to 1 of the way through.
     Seek(Box<Message>, MediaPart, f32),
     /// Play the sound that plays, and the ones after it, faster.
@@ -2806,7 +2879,9 @@ fn draw_rows(
         let rect = Rect::from_min_size(pos2(left, top), bubble.size);
         // What reached the server, and is still a message, can be answered, sent on and picked.
         let there = !matches!(message.status, DeliveryStatus::Pending | DeliveryStatus::Failed) || !message.from_me;
-        let whole = there && !matches!(message.kind, MessageKind::Revoked | MessageKind::System);
+        // What is to be seen a single time is never sent on, so it is not picked either.
+        let whole =
+            there && !matches!(message.kind, MessageKind::Revoked | MessageKind::System) && message.once().is_none();
         let fill = if message.from_me { palette.outgoing(who.color) } else { palette.incoming };
         let band = Rect::from_min_max(pos2(origin.x, rect.top() - 1.0), pos2(origin.x + width, rect.bottom() + 1.0));
         if picked.is_some_and(|picked| picked.contains(&message.id)) {
@@ -2890,12 +2965,36 @@ fn draw_rows(
         let bare = picture && !has_sender && quote.is_none();
         let mut cursor = rect.top() + if bare { media::FRAME_PAD } else { PAD_TOP };
         let text_left = rect.left() + PAD_X;
-        for (galley, sent_on) in [(sender, false), (topic, false), (forwarded, true), (label, false)] {
+        // Something to be seen a single time: how its file is doing, once it was asked for.
+        let once = message.once();
+        let once_busy = match once {
+            Some(_) => opened.busy_at(thread.account, &thread.chat, &message.id, MediaPart::Main),
+            None => Busy::Idle,
+        };
+        let mut once_rect = None;
+        for (galley, sent_on, is_label) in
+            [(sender, false, false), (topic, false, false), (forwarded, true, false), (label, false, true)]
+        {
             let Some(galley) = galley else {
                 continue;
             };
             let height = galley.size().y;
             let mut left = text_left;
+            if is_label && once.is_some() {
+                // Its mark, before what it is: lit while it can be opened, breathing while
+                // its file is on the way or its sound plays.
+                let first = galley.rows.first().map_or(height, |row| row.rect().height());
+                let ink = if message.can_open_once() { who.color } else { palette.weak };
+                let ink = if once_busy == Busy::Idle {
+                    ink
+                } else {
+                    ui.ctx().request_repaint_after(Duration::from_millis(60));
+                    let beat = (ui.input(|input| input.time) * 3.2).sin() as f32 * 0.5 + 0.5;
+                    who.color.gamma_multiply(0.45 + 0.55 * beat)
+                };
+                icons::draw(&painter, pos2(left + 8.0, cursor + first / 2.0), 18.0, Icon::Once, ink);
+                once_rect = Some(Rect::from_min_size(pos2(left, cursor), galley.size()));
+            }
             if sent_on {
                 // The arrow that turns and goes on, before the word.
                 let (x, y) = (left + 1.0, cursor + height / 2.0);
@@ -3055,6 +3154,8 @@ fn draw_rows(
                 if message.from_me { format!(". {}", format::status_text(message.status)) } else { String::new() };
             WidgetInfo::labeled(Role::Label, true, format!("{who_wrote}, {}: {text}{status}", row.time))
         });
+        // Opened by a click on what stands for it, while nothing of it is on the way.
+        let once_want = Want::by_default(message).filter(|_| message.can_open_once() && once_busy == Busy::Idle);
         let mut menu = |ui: &mut Ui| {
             let plain = !matches!(message.kind, MessageKind::Revoked | MessageKind::System);
             // Anything that reached the server can be answered with an emoji.
@@ -3093,7 +3194,7 @@ fn draw_rows(
                     ui.close();
                 }
                 // What reached the server can be sent on to other chats.
-                if menu::item(ui, palette, Icon::Redo, "Encaminhar…") {
+                if once.is_none() && menu::item(ui, palette, Icon::Redo, "Encaminhar…") {
                     acts.push(RowAct::Ask(Asked::Forward(vec![message.clone()])));
                     ui.close();
                 }
@@ -3117,9 +3218,16 @@ fn draw_rows(
                 acts.push(RowAct::ChatWith(phone.to_owned()));
                 ui.close();
             }
-            if there && plain && menu::item(ui, palette, Icon::Check, "Selecionar") {
+            if there && plain && once.is_none() && menu::item(ui, palette, Icon::Check, "Selecionar") {
                 acts.push(RowAct::Pick(message.id.clone()));
                 ui.close();
+            }
+            if once_want.is_some() {
+                menu::rule(ui, palette);
+                if menu::item(ui, palette, Icon::Once, "Abrir uma vez") {
+                    acts.push(RowAct::OpenOnce(Box::new(message.clone())));
+                    ui.close();
+                }
             }
             if let Some((want, part)) = by_default {
                 menu::rule(ui, palette);
@@ -3323,6 +3431,22 @@ fn draw_rows(
                 palette.text,
                 egui::Stroke::NONE,
             );
+        }
+        // What is to be seen a single time is a button: a click opens it, the one time, and
+        // a click while its sound plays stops it.
+        if let Some(block) = once_rect.filter(|_| picked.is_none() && (once_want.is_some() || once_busy != Busy::Idle))
+        {
+            let button = ui
+                .interact(block.expand(4.0), ui.make_persistent_id(("once", row.seq)), Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            button.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Abrir uma vez"));
+            menu::context(&button, palette, menu::WIDE, &mut menu);
+            if button.clicked() {
+                later.push(match once_busy {
+                    Busy::Playing(_) => RowAct::StopSound,
+                    _ => RowAct::OpenOnce(Box::new(message.clone())),
+                });
+            }
         }
         // The attachment is a button of its own, over the bubble.
         if let (Some(block), Some((want, part))) = (media_rect, by_default) {

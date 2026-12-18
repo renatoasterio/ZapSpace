@@ -144,6 +144,7 @@ fn photo(path: &Path, caption: Option<&str>) -> OutgoingMedia {
             ..MediaInfo::default()
         },
         path: path.to_owned(),
+        once: false,
     }
 }
 
@@ -466,6 +467,7 @@ async fn a_sticker_takes_its_sound_along_and_both_files_are_let_go() {
             ..MediaInfo::default()
         },
         path: path.clone(),
+        once: false,
     };
     assert_eq!(sticker.sound_path().as_deref(), Some(sound.as_path()));
 
@@ -536,6 +538,72 @@ async fn the_file_of_a_message_is_brought_once_and_found_again_without_the_netwo
     assert_eq!(fetched(&mut h, &id, MediaPart::Main).await.as_ref(), Ok(&path));
     account.fetch_media(&alice, &expired_id, MediaPart::Main);
     assert_eq!(fetched(&mut h, &expired_id, MediaPart::Main).await, Err(FetchError::Offline));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_is_sent_to_be_seen_once_is_opened_one_time_and_never_brought_again() {
+    use zapspace_model::{Extra, Once};
+
+    let mut h = harness().await;
+    let (account, server) = add_online(&mut h, "Empresa").await;
+    let alice = Jid::new(ALICE);
+    let mut photo = old_attachment("3EB0UNICA", Duration::from_secs(60));
+    photo.raw = Some(b"keys-of-the-secret".to_vec());
+    photo.from_me = false;
+    photo.status = DeliveryStatus::Delivered;
+    photo.extra = Some(Extra { once: Some(Once::Sealed), ..Extra::default() });
+    let id = photo.id.clone();
+    server.deliver(vec![photo]);
+    eventually("the message to be stored", || account.archive().message(&alice, &id).unwrap().is_some()).await;
+    server.host_file(b"keys-of-the-secret", MediaPart::Main, vec![5; 777]);
+
+    // Nobody asked to open it: it is not brought (to be shown small, to be written down).
+    account.fetch_media_unasked(&alice, &id, MediaPart::Main);
+    assert_eq!(fetched(&mut h, &id, MediaPart::Main).await, Err(FetchError::NotMedia));
+    assert!(server.fetched().is_empty());
+    // And it is not sent on.
+    account.forward(&alice, &id, &[Jid::new(BOB)]);
+
+    // The user opens it: it comes, and whoever sent it is told.
+    account.fetch_media(&alice, &id, MediaPart::Main);
+    let path = fetched(&mut h, &id, MediaPart::Main).await.expect("it comes, the one time");
+    account.open_once(&alice, &id);
+    eventually("the sender to be told", || server.opened_once_log() == [(alice.clone(), id.clone())]).await;
+    let stored = account.archive().message(&alice, &id).unwrap().unwrap().message;
+    assert_eq!((stored.once(), stored.raw), (Some(Once::Opened), None));
+
+    // Asked again, even with the file still there: no, and the file goes.
+    account.fetch_media(&alice, &id, MediaPart::Main);
+    assert_eq!(fetched(&mut h, &id, MediaPart::Main).await, Err(FetchError::NotMedia));
+    assert!(!path.exists());
+    account.open_once(&alice, &id);
+    account.fetch_media(&alice, &MessageId::new("3EB0NUNCA"), MediaPart::Main);
+    assert_eq!(fetched(&mut h, &MessageId::new("3EB0NUNCA"), MediaPart::Main).await, Err(FetchError::NotMedia));
+    assert_eq!(server.opened_once_log().len(), 1, "told once");
+    assert!(server.forwarded().is_empty(), "never sent on");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_goes_to_be_seen_once_says_so_and_is_not_kept_to_be_opened_here() {
+    use zapspace_model::Once;
+
+    let mut h = harness().await;
+    let (account, server) = add_online(&mut h, "Empresa").await;
+    let alice = Jid::new(ALICE);
+    let path = prepared(&account, "segredo.jpg", &[7; 1234]);
+    let mut media = photo(&path, None);
+    media.once = true;
+    let id = account.send_media(&alice, media);
+    eventually("the prepared file to leave the outbox", || !path.exists()).await;
+
+    let sent = server.sent_media();
+    assert_eq!((sent.len(), sent[0].once, sent[0].file_len), (1, true, Some(1234)));
+    let stored = account.archive().message(&alice, &id).unwrap().unwrap();
+    assert_eq!((stored.message.once(), stored.message.raw.clone()), (Some(Once::Sealed), None));
+    assert_eq!(account.archive().thumbnail(stored.seq).unwrap(), None, "no preview is kept of it");
+    account.fetch_media(&alice, &id, MediaPart::Main);
+    assert_eq!(fetched(&mut h, &id, MediaPart::Main).await, Err(FetchError::NotMedia));
+    assert!(server.fetched().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

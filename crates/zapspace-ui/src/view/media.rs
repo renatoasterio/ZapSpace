@@ -102,6 +102,10 @@ pub struct Plan<'a> {
 /// to draw (the caller then writes what kind of message it is). `max_width` is the widest the bubble
 /// can be and `text_pad` how far text sits from its edge.
 pub fn plan(message: &Message, max_width: f32, text_pad: f32) -> Option<Plan<'_>> {
+    // What is to be seen a single time shows nothing of itself in the conversation.
+    if message.once().is_some() {
+        return None;
+    }
     let info = message.media.as_ref()?;
     let face = match message.kind {
         MessageKind::Image => Face::Photo,

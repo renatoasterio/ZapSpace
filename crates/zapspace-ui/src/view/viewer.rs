@@ -132,6 +132,8 @@ pub fn show(ctx: &Context, model: &mut Model, state: &mut State) -> Option<Messa
         }
     }
     let is_film = viewer.film;
+    // Sent to be seen a single time: it is looked at, and nothing else.
+    let once = viewer.once;
     let mut film_click = false;
     if state.shown.as_ref().is_some_and(|(key, _)| *key != viewer.key) {
         state.shown = None;
@@ -181,7 +183,11 @@ pub fn show(ctx: &Context, model: &mut Model, state: &mut State) -> Option<Messa
                         Color32::WHITE,
                     );
                     let click = ui.interact(rect, ui.scope_id().with("picture"), Sense::click());
-                    menu::context(&click, &palette, menu::NARROW, |ui| {
+                    menu::context(&click, &palette, if once { menu::WIDE } else { menu::NARROW }, |ui| {
+                        if once {
+                            menu::note(ui, &palette, "Visualização única: não pode ser salva");
+                            return;
+                        }
                         if pixels.is_some() && menu::item(ui, &palette, Icon::Copy, "Copiar imagem") {
                             copy = true;
                             ui.close();
@@ -348,10 +354,10 @@ pub fn show(ctx: &Context, model: &mut Model, state: &mut State) -> Option<Messa
                     outcome = Outcome::Close;
                 }
                 // Read from the left: Downloads first, as in the menus.
-                if ui.add_enabled(!failed || is_film, egui::Button::new(Want::SaveAs.verb())).clicked() {
+                if !once && ui.add_enabled(!failed || is_film, egui::Button::new(Want::SaveAs.verb())).clicked() {
                     outcome = Outcome::SaveAs;
                 }
-                if ui.add_enabled(!failed || is_film, egui::Button::new(Want::Save.verb())).clicked() {
+                if !once && ui.add_enabled(!failed || is_film, egui::Button::new(Want::Save.verb())).clicked() {
                     outcome = Outcome::Save;
                 }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -429,7 +435,10 @@ pub fn show(ctx: &Context, model: &mut Model, state: &mut State) -> Option<Messa
             film.set_paused(!paused);
         }
     }
-    if copy && let Some(pixels) = &pixels {
+    if copy
+        && !once
+        && let Some(pixels) = &pixels
+    {
         ctx.copy_image(ColorImage::clone(pixels));
         state.copied_at = Some(std::time::Instant::now());
         ctx.request_repaint();

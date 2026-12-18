@@ -47,7 +47,7 @@ pub fn prepare(source: &Path, outbox: &Path, cancel: &Cancel) -> Result<Outgoing
         thumbnail,
         ..MediaInfo::default()
     };
-    Ok(OutgoingMedia { kind: MessageKind::Document, caption: None, info, path: fresh.keep() })
+    Ok(OutgoingMedia { kind: MessageKind::Document, caption: None, info, path: fresh.keep(), once: false })
 }
 
 /// Puts the file in the outbox without copying its bytes when the disk allows

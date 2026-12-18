@@ -65,6 +65,8 @@ pub struct OutgoingMedia {
     /// `AccountDirs::outbox`). The engine deletes it once the server has taken
     /// the message.
     pub path: PathBuf,
+    /// Whoever receives it opens it a single time (a photo, a video, an audio).
+    pub once: bool,
 }
 
 impl OutgoingMedia {
@@ -193,6 +195,7 @@ mod tests {
                 ..MediaInfo::default()
             },
             path: PathBuf::from("/Users/fulano/Library/outbox/proposta-secreta.pdf"),
+            once: false,
         };
         let shown = format!("{media:?} {:?}", media.info);
         assert!(!shown.contains("secreta"), "{shown}");

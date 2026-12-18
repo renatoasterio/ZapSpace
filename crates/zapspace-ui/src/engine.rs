@@ -20,7 +20,7 @@ use zapspace_media::image::{DynamicImage, Rgb as Pixel, RgbImage};
 use zapspace_model::{
     AccountId, Button, ButtonAction, Change, ChatFlags, ChatMeta, DeliveryStatus, Extra, Folder, FolderRules, Jid,
     Keyboard, LinkPreview, LinkState, LoginAsk, LoginInput, LoginStep, MediaInfo, MediaPart, Message, MessageChange,
-    MessageId, MessageKind, PairingPrompt, Reaction, Rgb, Secret, Span, SpanStyle, Timestamp,
+    MessageId, MessageKind, Once, PairingPrompt, Reaction, Rgb, Secret, Span, SpanStyle, Timestamp,
 };
 use zapspace_wa::mock::{MockBackend, MockLogin, MockServer, fake_history, fake_incoming, spawn_chatter};
 use zapspace_wa::{BotCommand, ButtonAnswer, Sponsored};
@@ -498,7 +498,7 @@ fn pretend_files() -> Vec<(usize, Vec<u8>)> {
     use zapspace_media::voice;
 
     let mut files = Vec::new();
-    for (place, width, height, scene) in [(8, 1600, 1067, 0), (11, 1080, 1350, 2)] {
+    for (place, width, height, scene) in [(8, 1600, 1067, 0), (11, 1080, 1350, 2), (17, 1350, 1080, 1)] {
         let mut jpeg = Vec::new();
         if JpegEncoder::new_with_quality(&mut jpeg, 88).encode_image(&pretend_scene(width, height, scene)).is_ok() {
             files.push((place, jpeg));
@@ -514,6 +514,8 @@ fn pretend_files() -> Vec<(usize, Vec<u8>)> {
         voice::prepare_recording(16_000, &pretend_melody(17), scratch.path(), &zapspace_media::Cancel::new())
         && let Ok(bytes) = std::fs::read(&note.path)
     {
+        // The same voice for the note that is heard a single time.
+        files.push((18, bytes.clone()));
         files.push((10, bytes));
     }
     let (wav, m4a) = (scratch.path().join("audio.wav"), scratch.path().join("audio.m4a"));
@@ -698,6 +700,37 @@ fn pretend_attachment(place: usize, message: &mut Message) {
                     ..MediaInfo::default()
                 },
             )
+        }
+        // To be seen a single time: one that was opened, one only the phone was given, a
+        // photo and a voice note still to be opened, and one that went from here.
+        7 | 15 | 17 | 18 | 19 => {
+            let (kind, once, media) = match place {
+                7 => (MessageKind::Image, Once::Opened, Some(pretend_picture("image/jpeg", 1350, 1080, 1))),
+                15 => (MessageKind::Unsupported, Once::Elsewhere, None),
+                17 => (MessageKind::Image, Once::Sealed, Some(pretend_picture("image/jpeg", 1350, 1080, 1))),
+                18 => (
+                    MessageKind::Voice,
+                    Once::Sealed,
+                    Some(MediaInfo {
+                        mime: "audio/ogg; codecs=opus".to_owned(),
+                        size: 41_300,
+                        duration_ms: 17_000,
+                        ..MediaInfo::default()
+                    }),
+                ),
+                _ => {
+                    mine(message, DeliveryStatus::Read);
+                    (MessageKind::Image, Once::Sealed, Some(pretend_picture("image/jpeg", 1080, 1350, 2)))
+                }
+            };
+            message.kind = kind;
+            message.text = None;
+            message.media = media.map(|info| MediaInfo { thumbnail: None, ..info });
+            message.extra = Some(Extra { once: Some(once), ..Extra::default() });
+            if matches!(place, 17 | 18) {
+                message.raw = Some(pretend_raw(place));
+            }
+            return;
         }
         16 => {
             // Still on its way: it has no file in the outbox, so nothing tries to send it.

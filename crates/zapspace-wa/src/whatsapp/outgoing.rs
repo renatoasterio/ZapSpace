@@ -150,6 +150,11 @@ pub fn message(upload: Uploaded, sound: Option<Uploaded>, media: &OutgoingMedia)
             image.jpeg_thumbnail = thumbnail;
             image.width = nonzero(info.width);
             image.height = nonzero(info.height);
+            image.view_once = media.once.then_some(true);
+            if media.once {
+                // Nothing of it is to be seen before it is opened.
+                image.jpeg_thumbnail = None;
+            }
             message.image_message = MessageField::some(image);
         }
         MessageKind::Video => {
@@ -169,6 +174,12 @@ pub fn message(upload: Uploaded, sound: Option<Uploaded>, media: &OutgoingMedia)
             video.gif_playback = info.animated.then_some(true);
             video.width = nonzero(info.width);
             video.height = nonzero(info.height);
+            // A clip that loops is never one to be seen a single time.
+            let once = media.once && !info.animated;
+            video.view_once = once.then_some(true);
+            if once {
+                video.jpeg_thumbnail = None;
+            }
             message.video_message = MessageField::some(video);
         }
         MessageKind::Audio | MessageKind::Voice => {
@@ -185,6 +196,7 @@ pub fn message(upload: Uploaded, sound: Option<Uploaded>, media: &OutgoingMedia)
             audio.seconds = seconds(info.duration_ms);
             audio.ptt = Some(media.kind == MessageKind::Voice);
             audio.waveform = info.waveform.clone();
+            audio.view_once = media.once.then_some(true);
             message.audio_message = MessageField::some(audio);
         }
         MessageKind::Document => {
@@ -310,7 +322,7 @@ mod tests {
     }
 
     fn media(kind: MessageKind, info: MediaInfo) -> OutgoingMedia {
-        OutgoingMedia { kind, caption: None, info, path: "/outbox/x".into() }
+        OutgoingMedia { kind, caption: None, info, path: "/outbox/x".into(), once: false }
     }
 
     #[test]
@@ -394,6 +406,34 @@ mod tests {
         let song = message(uploaded(), None, &media(MessageKind::Audio, info)).unwrap();
         assert_eq!(song.audio_message.as_option().unwrap().ptt, Some(false));
         assert_eq!(describe(&song), Some((MessageKind::Audio, None)));
+    }
+
+    #[test]
+    fn what_is_to_be_seen_once_says_so_and_takes_no_preview_along() {
+        use whatsapp_rust::prelude::MessageExt as _;
+
+        let info = MediaInfo { mime: "image/jpeg".into(), thumbnail: Some(vec![0xff, 0xd8]), ..MediaInfo::default() };
+        let mut photo = media(MessageKind::Image, info.clone());
+        assert!(!message(uploaded(), None, &photo).unwrap().is_view_once());
+        photo.once = true;
+        let built = message(uploaded(), None, &photo).unwrap();
+        assert!(built.is_view_once());
+        let image = built.image_message.as_option().unwrap();
+        assert_eq!((image.view_once, image.jpeg_thumbnail.as_ref()), (Some(true), None));
+        // The server is told too: without it the phones show it as any photo.
+        assert!(whatsapp_rust::wacore::send::message_meta_from_message(&built).is_some());
+
+        for kind in [MessageKind::Video, MessageKind::Voice, MessageKind::Audio] {
+            let mut media = media(kind, info.clone());
+            media.once = true;
+            assert!(message(uploaded(), None, &media).unwrap().is_view_once(), "{kind:?}");
+        }
+        // A document and a sticker are never seen once.
+        for kind in [MessageKind::Document, MessageKind::Sticker] {
+            let mut media = media(kind, info.clone());
+            media.once = true;
+            assert!(!message(uploaded(), None, &media).unwrap().is_view_once(), "{kind:?}");
+        }
     }
 
     #[test]

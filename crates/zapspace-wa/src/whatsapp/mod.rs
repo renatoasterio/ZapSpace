@@ -255,6 +255,8 @@ const KINDS: &[EventKind] = &[
     EventKind::ConnectFailure,
     EventKind::StreamReplaced,
     EventKind::Messages,
+    // What only the phone was given, something to be seen a single time among it.
+    EventKind::UndecryptableMessage,
     EventKind::Receipt,
     EventKind::HistorySync,
     EventKind::SelfPushNameUpdated,
@@ -771,6 +773,14 @@ impl Bridge {
             }
 
             WaEvent::Messages(batch) => self.recovered(batch).await,
+            // Something to be seen a single time that only the phone was given: the
+            // conversation says it came, and where it can be opened.
+            WaEvent::UndecryptableMessage(lost) => {
+                if let Some(message) = convert::unavailable_once(lost) {
+                    let origin = if lost.info.is_offline { Origin::Offline } else { Origin::Live };
+                    self.emit(Event::Messages { origin, messages: vec![message], committed: None }).await;
+                }
+            }
             WaEvent::Receipt(receipt) => {
                 if let Some((chat, ids, status)) = convert::receipt(receipt) {
                     let (by, at) = convert::receipt_by(receipt);
@@ -1114,6 +1124,11 @@ enum Control {
         chat: Jid,
         messages: Vec<ReadTarget>,
     },
+    /// What was to be seen a single time was opened.
+    Opened {
+        chat: Jid,
+        message: ReadTarget,
+    },
     /// `author` is who wrote the message, for a reaction to what somebody else wrote.
     Change {
         chat: Jid,
@@ -1407,6 +1422,9 @@ async fn session(context: AccountContext, mut commands: mpsc::Receiver<Command>,
                 }
                 Some(Command::MarkRead { chat, messages }) => {
                     let _ = controls.try_send(Control::Read { chat, messages });
+                }
+                Some(Command::OpenedOnce { chat, message }) => {
+                    let _ = controls.try_send(Control::Opened { chat, message });
                 }
                 Some(Command::SetPresence { online }) => {
                     let _ = controls.try_send(Control::Presence(online));
@@ -2191,6 +2209,7 @@ async fn control_loop(client: Arc<Client>, bridge: Arc<Bridge>, mut controls: mp
         match control {
             Control::Presence(online) => bridge.presence(&client, online).await,
             Control::Read { chat, messages } => mark_read(&client, &chat, &messages).await,
+            Control::Opened { chat, message } => mark_opened(&client, &chat, &message).await,
             Control::Change { chat, id, change, author } => {
                 let event = if change_own(&client, &chat, &id, &change, author.as_ref()).await {
                     // Told as any change is: the app applies it as it does the ones from the phone.
@@ -2820,9 +2839,32 @@ async fn mark_read(client: &Client, chat: &Jid, messages: &[ReadTarget]) {
     }
 }
 
+/// Tells whoever sent something to be seen a single time that it was opened: the
+/// receipt a voice note gets when it is heard, which is what their phone shows as
+/// "opened" for these.
+async fn mark_opened(client: &Client, chat: &Jid, message: &ReadTarget) {
+    let Some(chat) = convert::wa_jid(chat) else {
+        return;
+    };
+    let author = if chat.is_group() { message.sender.as_str().parse::<whatsapp_rust::Jid>().ok() } else { None };
+    if chat.is_group() && author.is_none() {
+        return;
+    }
+    if let Err(error) = client.mark_as_played(&chat, author.as_ref(), &[message.id.as_str()]).await {
+        debug!(%error, "the receipt of something seen once was not sent");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Again, again, answered, pointed_digits, send_options, tries_again, upright_turns};
+
+    /// The library hands over only the kinds it was asked for: what is seen once and
+    /// stayed on the phone comes as one of them, and unasked it would never be shown.
+    #[test]
+    fn what_stayed_on_the_phone_is_listened_for() {
+        assert!(super::KINDS.contains(&super::EventKind::UndecryptableMessage));
+    }
 
     #[test]
     fn a_send_the_connection_did_not_carry_is_tried_again_and_not_given_up_on() {

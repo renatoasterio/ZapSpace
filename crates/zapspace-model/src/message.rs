@@ -150,6 +150,19 @@ pub struct Message {
     pub extra: Option<Extra>,
 }
 
+impl Message {
+    /// Where it stands as something to be seen a single time, when it is one.
+    pub fn once(&self) -> Option<Once> {
+        self.extra.as_ref().and_then(|extra| extra.once)
+    }
+
+    /// Whether its attachment can be opened here, this one time: it came from somebody
+    /// else and was not opened yet.
+    pub fn can_open_once(&self) -> bool {
+        !self.from_me && self.once() == Some(Once::Sealed) && self.kind.has_media()
+    }
+}
+
 /// What a message carries beyond its words and its attachment. Kept as one small
 /// JSON text beside the message; what is empty is not written.
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -179,6 +192,21 @@ pub struct Extra {
     /// The words go out without the page of their address: whoever wrote them said so.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub bare_link: bool,
+    /// Its attachment is to be seen a single time: where that stands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub once: Option<Once>,
+}
+
+/// A photo, a video or a voice note that whoever sent it lets be opened one time only.
+/// Nothing of it is shown in the conversation: not a preview, not its file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Once {
+    /// Not opened yet. One we sent stays like this: only who receives it opens it.
+    Sealed,
+    /// Opened here: its file and the keys to it are gone.
+    Opened,
+    /// It never reached this device: the service only hands it to the phone.
+    Elsewhere,
 }
 
 impl Extra {
@@ -191,6 +219,7 @@ impl Extra {
             && self.signature.is_none()
             && self.link.is_none()
             && !self.bare_link
+            && self.once.is_none()
     }
 
     /// `None` when there is nothing to keep.

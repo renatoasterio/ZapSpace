@@ -297,7 +297,7 @@ pub fn prepare(sticker: &Sticker, sound: Option<&Sound>, outbox: &Path) -> Resul
         }
         info.duration_ms = sound.duration_ms.max(1);
     }
-    Ok(OutgoingMedia { kind: MessageKind::Sticker, caption: None, info, path: fresh.keep() })
+    Ok(OutgoingMedia { kind: MessageKind::Sticker, caption: None, info, path: fresh.keep(), once: false })
 }
 
 /// The picture, whole, in the middle of a transparent square of [`SIDE`] pixels.
