@@ -243,6 +243,20 @@ pub struct CallRow {
     pub tint: usize,
 }
 
+/// Somebody an account blocked, as the list of the blocked shows them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlockedPerson {
+    /// The address the server lists them by; unblocking takes it.
+    pub jid: Jid,
+    /// The address their picture is asked by.
+    pub face: Jid,
+    pub name: String,
+    /// Their number, when the name is not it.
+    pub number: Option<String>,
+    pub initials: String,
+    pub tint: usize,
+}
+
 /// The most calls the window of calls shows: the newest.
 const CALLS_SHOWN: usize = 300;
 
@@ -4331,8 +4345,9 @@ impl Model {
         }
     }
 
-    /// The people an account blocked, by the name they are known by here (or their number).
-    pub fn blocked_people(&self, tab: usize) -> Vec<(Jid, String)> {
+    /// The people an account blocked, by the name they are known by here (or their number),
+    /// with what their line shows of them.
+    pub fn blocked_people(&self, tab: usize) -> Vec<BlockedPerson> {
         let Some(tab) = self.tabs.get(tab) else {
             return Vec::new();
         };
@@ -4341,11 +4356,25 @@ impl Model {
             .iter()
             .flat_map(|settings| &settings.blocked)
             .map(|blocked| {
+                let number = blocked.phone.as_deref().map(format::pretty_digits);
                 let name = mentioned(archive, None, blocked.jid.user())
                     .or_else(|| blocked.phone.as_deref().and_then(|phone| mentioned(archive, own, phone)))
-                    .or_else(|| blocked.phone.as_deref().map(format::pretty_digits))
+                    .or_else(|| number.clone())
                     .unwrap_or_else(|| "Contato sem número conhecido".to_owned());
-                (blocked.jid.clone(), name)
+                // The picture is asked by the number when it is known: that is the address
+                // the profile is kept by, whichever one the server lists them by.
+                let face = blocked
+                    .phone
+                    .as_deref()
+                    .map_or_else(|| blocked.jid.clone(), |phone| Jid::new(format!("{phone}@s.whatsapp.net")));
+                BlockedPerson {
+                    initials: format::initials(&name),
+                    tint: format::tint_index(&face, AVATAR_COLORS),
+                    number: number.filter(|number| *number != name),
+                    jid: blocked.jid.clone(),
+                    face,
+                    name,
+                }
             })
             .collect()
     }

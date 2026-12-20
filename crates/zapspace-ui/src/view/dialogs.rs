@@ -1966,13 +1966,22 @@ impl Dialogs {
                     };
                     row(ui, palette, &line, None);
                 }
-                for (index, (jid, name)) in blocked.iter().enumerate() {
+                for (index, person) in blocked.iter().enumerate() {
                     if index > 0 {
                         divider(ui, palette);
                     }
-                    let line = Line { title: name, value: Some("Desbloquear"), ..Line::default() };
-                    if row(ui, palette, &line, Some(Icon::Close)).clicked() && can {
-                        outcome = Outcome::Setting(tab, SettingChange::Unblock(jid.clone()));
+                    let look = Face {
+                        key: person.jid.as_str(),
+                        name: &person.name,
+                        under: person.number.as_deref(),
+                        under_ink: None,
+                        tint: person.tint,
+                        initials: &person.initials,
+                    };
+                    let picture = |ui: &Ui| model.faces.borrow_mut().get(ui.ctx(), &account.handle, &person.face);
+                    let action = can.then_some((Icon::Close, palette.alert, "Desbloquear"));
+                    if person_row(ui, palette, &look, picture, None, action) {
+                        outcome = Outcome::Setting(tab, SettingChange::Unblock(person.jid.clone()));
                     }
                 }
             });

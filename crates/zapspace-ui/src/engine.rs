@@ -1061,6 +1061,15 @@ async fn open_demo(
             server.set_avatar(&person_jid(number), pretend_face(index as u32 + account.phone.len() as u32));
         }
         server.set_avatar(&group, pretend_face(7));
+        // Two people blocked: a number that wrote out of nowhere, with a picture, and somebody
+        // of the account without one.
+        let pest = person_jid(&format!("5521977{}", &account.phone[account.phone.len() - 6..]));
+        server.set_avatar(&pest, pretend_face(11));
+        let mut settings = server.settings();
+        for blocked in [pest, person_jid(account.people[2 % account.people.len()].1)] {
+            settings.blocked.push(zapspace_wa::Blocked { phone: Some(blocked.user().to_owned()), jid: blocked });
+        }
+        server.set_settings(settings);
         // The first account's group is of a community, which has a group for announcements too.
         if linked.is_empty() {
             let news = Jid::new(DEMO_NEWS);
