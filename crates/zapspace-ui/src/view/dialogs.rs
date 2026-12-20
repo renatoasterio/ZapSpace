@@ -1705,6 +1705,7 @@ impl Dialogs {
                             key: person.jid.as_str(),
                             name: &person.name,
                             under: person.number.as_deref(),
+                            under_ink: None,
                             tint: person.tint,
                             initials: &person.initials,
                         };
@@ -1712,6 +1713,7 @@ impl Dialogs {
                             ui,
                             palette,
                             &look,
+                            |ui| model.faces.borrow_mut().get(ui.ctx(), &tab.handle, &person.jid),
                             None,
                             online.then_some((Icon::Plus, accent, "Adicionar ao grupo")),
                         );
@@ -2404,10 +2406,18 @@ fn group_lines(ui: &mut Ui, model: &Model, palette: &Palette, card: &ContactCard
                 divider(ui, palette);
             }
             let GroupPerson { name, number, tint, initials, .. } = person;
-            let look = Face { key: person.jid.as_str(), name, under: number.as_deref(), tint: *tint, initials };
+            let look = Face {
+                key: person.jid.as_str(),
+                name,
+                under: number.as_deref(),
+                under_ink: None,
+                tint: *tint,
+                initials,
+            };
             let tag = person.admin.then_some("Admin");
             let action = (removes && !person.own).then_some((Icon::Close, palette.alert, "Remover do grupo"));
-            if person_row(ui, palette, &look, tag, action) {
+            let picture = |ui: &Ui| model.faces.borrow_mut().get(ui.ctx(), &tab.handle, &person.jid);
+            if person_row(ui, palette, &look, picture, tag, action) {
                 outcome = Some(Outcome::AskRemove(person.jid.clone(), name.clone()));
             }
         }
@@ -2451,6 +2461,8 @@ struct Face<'a> {
     name: &'a str,
     /// The number, when the name is not it.
     under: Option<&'a str>,
+    /// The colour of what is under the name, when it is not the weak one.
+    under_ink: Option<Color32>,
     tint: usize,
     initials: &'a str,
 }
@@ -2458,10 +2470,14 @@ struct Face<'a> {
 /// A line of a card that shows a person: the face, the name, the number under it, a word
 /// on the right, and a round button for what can be done to them (its drawing, its colour
 /// under the pointer, what it does). Says whether the button was clicked.
+///
+/// `picture` gives the profile picture, when there is one ready; it is asked only for a
+/// line that is on screen, so a group of hundreds does not read hundreds of pictures.
 fn person_row(
     ui: &mut Ui,
     palette: &Palette,
     face: &Face<'_>,
+    picture: impl FnOnce(&Ui) -> Option<egui::TextureId>,
     tag: Option<&str>,
     action: Option<(Icon, Color32, &str)>,
 ) -> bool {
@@ -2470,20 +2486,30 @@ fn person_row(
         return false;
     }
     let painter = ui.painter().clone();
-    paint::avatar(&painter, pos2(rect.left() + 18.0, rect.center().y), 18.0, face.tint, face.initials);
+    let center = pos2(rect.left() + 18.0, rect.center().y);
+    match picture(ui) {
+        Some(texture) => paint::face(&painter, center, 18.0, texture),
+        None => paint::avatar(&painter, center, 18.0, face.tint, face.initials),
+    }
     let right = if action.is_some() { 40.0 } else { 0.0 };
     let tag = tag.map(|tag| painter.layout_no_wrap(tag.to_owned(), fonts::medium(11.5), palette.weak));
     let taken = tag.as_ref().map_or(0.0, |tag| tag.size().x + 26.0);
     let room = (rect.width() - 48.0 - right - taken).max(60.0);
     let name = paint::ellipsis_galley(&painter, face.name, fonts::medium(14.5), palette.text, room);
-    let under =
-        face.under.map(|under| paint::ellipsis_galley(&painter, under, fonts::regular(12.5), palette.weak, room));
+    let under = face.under.map(|under| {
+        let ink = face.under_ink.unwrap_or(palette.weak);
+        paint::ellipsis_galley(&painter, under, fonts::regular(12.5), ink, room)
+    });
     let height = name.size().y + under.as_ref().map_or(0.0, |under| under.size().y + 2.0);
     let top = rect.center().y - height / 2.0;
     let name_height = name.size().y;
     painter.galley(pos2(rect.left() + 48.0, top), name, palette.text);
     if let Some(under) = under {
-        painter.galley(pos2(rect.left() + 48.0, top + name_height + 2.0), under, palette.weak);
+        painter.galley(
+            pos2(rect.left() + 48.0, top + name_height + 2.0),
+            under,
+            face.under_ink.unwrap_or(palette.weak),
+        );
     }
     if let Some(tag) = tag {
         let size = tag.size() + vec2(16.0, 8.0);
