@@ -57,6 +57,8 @@ enum Open {
     Settings(usize),
     /// What the account at this position sells: the catalog of a company.
     Catalog(usize),
+    /// The history of calls of the account at this position, received and placed.
+    Calls(usize),
     /// A new name for a folder, or the question before one is deleted: what [`Dialogs::folder`] says.
     Folder,
     /// The model the recognizer reads: the question before it is brought, and how far it
@@ -177,6 +179,9 @@ pub struct Dialogs {
 enum Outcome {
     Stay,
     Close,
+    /// Call again whoever a call of the history was with, from the account at this
+    /// position: with pictures, when that one had them.
+    CallBack(usize, zapspace_model::Jid, bool),
     Add,
     /// Add a Telegram account, with the values of the application typed, or with the ones
     /// another account was given.
@@ -354,6 +359,14 @@ impl Dialogs {
     }
 
     /// Opens what an account is set to on WhatsApp, asking the server for it.
+    /// Opens the history of calls of the account at this position.
+    pub fn calls(&mut self, model: &mut Model, tab: usize) {
+        if tab < model.tabs.len() {
+            self.open = Open::Calls(tab);
+            model.ask_call_log(tab);
+        }
+    }
+
     pub fn settings(&mut self, model: &mut Model, tab: usize) {
         if tab < model.tabs.len() {
             self.open = Open::Settings(tab);
@@ -466,7 +479,7 @@ impl Dialogs {
         let palette = Palette::of(ctx.global_style().visuals.dark_mode);
         let width = match self.open {
             Open::Manage => WIDE,
-            Open::Contact | Open::Settings(_) | Open::Catalog(_) => CONTACT,
+            Open::Contact | Open::Settings(_) | Open::Catalog(_) | Open::Calls(_) => CONTACT,
             _ => WIDTH,
         };
         let frame = egui::Frame::new()
@@ -490,6 +503,7 @@ impl Dialogs {
                 Open::Contact => self.contact_form(ui, model, &palette),
                 Open::Settings(tab) => self.settings_form(ui, model, tab, &palette),
                 Open::Catalog(tab) => self.catalog_form(ui, model, tab, &palette),
+                Open::Calls(tab) => calls_form(ui, model, tab, &palette),
                 Open::Folder => self.folder_form(ui, model, &palette),
                 Open::Speech => speech_form(ui, model, &palette),
                 Open::Nothing => Outcome::Close,
@@ -505,8 +519,18 @@ impl Dialogs {
                 if self.open == Open::Speech {
                     model.hide_speech();
                 }
+                if matches!(self.open, Open::Calls(_)) {
+                    model.forget_call_log();
+                }
                 self.forget_typed();
                 self.open = Open::Nothing;
+            }
+            Outcome::CallBack(tab, jid, video) => {
+                model.forget_call_log();
+                self.open = Open::Nothing;
+                let account = model.tabs[tab].handle.id();
+                model.show_chat(account, &jid);
+                model.call_current(video);
             }
             Outcome::BringSpeech => model.bring_speech(),
             Outcome::CancelSpeech => model.cancel_speech(),
@@ -2450,6 +2474,86 @@ fn group_lines(ui: &mut Ui, model: &Model, palette: &Palette, card: &ContactCard
             }
         });
         ui.add_space(12.0);
+    }
+    outcome
+}
+
+/// The history of calls of an account, newest first: who, which way, how it ended, when
+/// and for how long, with a button to call again.
+fn calls_form(ui: &mut Ui, model: &Model, tab: usize, palette: &Palette) -> Outcome {
+    let Some(account) = model.tabs.get(tab) else {
+        return Outcome::Close;
+    };
+    let accent = account_color(account.profile.color);
+    let caps = account.profile.channel.caps();
+    let mut outcome = Outcome::Stay;
+    heading(ui, palette, &format!("Ligações de {}", account.profile.label));
+    let told = match account.profile.channel {
+        Channel::Telegram => "As ligações recebidas e feitas por esta conta, como o Telegram as guarda.",
+        _ => {
+            "As ligações recebidas e feitas por esta conta, aqui e no celular. O que é anterior a este aparelho \
+             vem do celular, quando ele manda."
+        }
+    };
+    hint(ui, palette, told);
+    ui.add_space(8.0);
+    let calls = account.calls.as_deref().unwrap_or_default();
+    if calls.is_empty() {
+        let text = if account.link.is_online() {
+            "Nenhuma ligação por enquanto."
+        } else {
+            "Nenhuma ligação guardada. Conecte a conta para buscar o histórico."
+        };
+        ui.add_space(18.0);
+        ui.label(RichText::new(text).font(fonts::regular(14.0)).color(palette.weak));
+        ui.add_space(18.0);
+    } else {
+        let missed = calls.iter().filter(|row| row.missed).count();
+        let title = match (calls.len(), missed) {
+            (1, _) => "1 ligação".to_owned(),
+            (all, 0) => format!("{all} ligações"),
+            (all, 1) => format!("{all} ligações · 1 perdida"),
+            (all, missed) => format!("{all} ligações · {missed} perdidas"),
+        };
+        section(ui, palette, &title);
+        ui.add_space(4.0);
+        let online = account.link.is_online();
+        let tall = (ui.ctx().content_rect().height() - 250.0).clamp(220.0, 540.0);
+        egui::ScrollArea::vertical().max_height(tall).auto_shrink([false, true]).show(ui, |ui| {
+            group(ui, palette, |ui| {
+                for (index, row) in calls.iter().enumerate() {
+                    if index > 0 {
+                        divider(ui, palette);
+                    }
+                    let look = Face {
+                        key: &row.call.id,
+                        name: &row.name,
+                        under: Some(&row.line),
+                        under_ink: row.missed.then_some(palette.alert),
+                        tint: row.tint,
+                        initials: &row.initials,
+                    };
+                    let chat = &row.call.chat;
+                    let may_call = online
+                        && caps.calls
+                        && (chat.is_person() || (chat.is_group() && caps.group_calls))
+                        && model.talk.is_none();
+                    let (icon, what) = if row.call.video {
+                        (Icon::Camera, "Ligar de novo, com vídeo")
+                    } else {
+                        (Icon::Phone, "Ligar de novo")
+                    };
+                    let picture = |ui: &Ui| model.faces.borrow_mut().get(ui.ctx(), &account.handle, chat);
+                    if person_row(ui, palette, &look, picture, None, may_call.then_some((icon, accent, what))) {
+                        outcome = Outcome::CallBack(tab, chat.clone(), row.call.video);
+                    }
+                }
+            });
+        });
+    }
+    ui.add_space(10.0);
+    if secondary(ui, "Fechar").clicked() {
+        outcome = Outcome::Close;
     }
     outcome
 }

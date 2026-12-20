@@ -386,6 +386,34 @@ fn pretend_face(seed: u32) -> Option<Vec<u8>> {
 /// The group for announcements of the pretend community.
 const DEMO_NEWS: &str = "120363020000000101@g.us";
 
+/// A history of calls, as the phone of a pretend account would send it: some received,
+/// some placed, one missed, one of the group, over the last days.
+fn pretend_calls(account: &DemoAccount, group: &Jid) -> Vec<zapspace_model::CallRecord> {
+    use zapspace_model::{CallOutcome, CallRecord};
+    let now = zapspace_model::Timestamp::now().as_secs();
+    let person = |index: usize| person_jid(account.people[index % account.people.len()].1);
+    let call = |n: usize, chat: Jid, outgoing: bool, video: bool, ago: i64, seconds: u32, outcome| CallRecord {
+        id: format!("DEMO-CALL-{}-{n}", account.phone),
+        group: chat.is_group(),
+        chat,
+        outgoing,
+        video,
+        at: zapspace_model::Timestamp::from_secs(now - ago),
+        seconds,
+        outcome,
+    };
+    vec![
+        call(1, person(0), false, false, 40 * 60, 0, CallOutcome::Missed),
+        call(2, person(1), true, false, 3 * 3600, 412, CallOutcome::Answered),
+        call(3, person(0), false, true, 26 * 3600, 1_385, CallOutcome::Answered),
+        call(4, group.clone(), false, false, 30 * 3600, 0, CallOutcome::Missed),
+        call(5, person(2), true, false, 2 * 86_400, 0, CallOutcome::Missed),
+        call(6, person(3), false, false, 3 * 86_400, 95, CallOutcome::Answered),
+        call(7, person(1), true, true, 5 * 86_400, 0, CallOutcome::Cancelled),
+        call(8, person(2), false, false, 9 * 86_400, 0, CallOutcome::Declined),
+    ]
+}
+
 fn person_jid(number: &str) -> Jid {
     Jid::new(format!("{number}@s.whatsapp.net"))
 }
@@ -1007,6 +1035,7 @@ async fn open_demo(
             server.queue_history(talk);
         }
         server.queue_history(group_history(&group, &members, history, 3));
+        server.set_call_log(pretend_calls(account, &group));
         // The account runs its group, as whoever made it does.
         let me = zapspace_wa::GroupMember {
             phone: Some(account.phone.to_owned()),

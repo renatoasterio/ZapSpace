@@ -188,6 +188,11 @@ pub enum Event {
     ContactsChanged {
         account: AccountId,
     },
+    /// The history of calls kept in the archive changed: calls came from the service, or
+    /// one heard here ended. Read it again with `Archive::calls`.
+    CallsChanged {
+        account: AccountId,
+    },
     /// The archive has a new answer about the picture of a person or a group: a
     /// picture, none, or one that is due for another look.
     AvatarChanged {

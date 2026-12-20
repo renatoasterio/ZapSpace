@@ -8,6 +8,7 @@
 //! cannot leak it.
 
 mod account;
+mod call;
 mod channel;
 mod chat;
 mod ids;
@@ -21,6 +22,7 @@ pub use account::{
     AccountProfile, BlockReason, CodeVia, LinkState, LoginAsk, LoginInput, LoginProblem, LoginStep, PairingPrompt, Rgb,
     Unread,
 };
+pub use call::{CallOutcome, CallRecord};
 pub use channel::{Capabilities, Channel};
 pub use chat::{
     Chat, ChatFilter, ChatFlags, ChatMeta, Community, CommunityGroup, ContactInfo, Cursor, Folder, FolderRules,

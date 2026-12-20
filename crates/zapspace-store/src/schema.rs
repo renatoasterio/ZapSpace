@@ -3,7 +3,7 @@ use rusqlite::Connection;
 use crate::error::StoreError;
 
 /// The schema version this build writes and understands.
-pub(crate) const LATEST: i64 = 15;
+pub(crate) const LATEST: i64 = 16;
 
 /// "ZAPS", so a file can be told apart from other SQLite databases.
 const APPLICATION_ID: i64 = 0x5A41_5053;
@@ -307,6 +307,27 @@ BEGIN
 END;
 "#;
 
+/// Version 16: the history of calls, received and placed.
+///
+/// * One row per call, by the service's own id, so that a call heard of twice (as it
+///   rang here, and again from the phone's history) is kept once.
+/// * `outgoing`, `video` and `grp` are 0 or 1; `outcome` is a `CallOutcome` code;
+///   `seconds` is how long the two sides talked.
+/// * The newest are read first, through the index on `at`.
+const V16: &str = "
+CREATE TABLE call (
+    id       TEXT PRIMARY KEY,
+    chat     TEXT NOT NULL,
+    outgoing INTEGER NOT NULL,
+    video    INTEGER NOT NULL,
+    grp      INTEGER NOT NULL,
+    at       INTEGER NOT NULL,
+    seconds  INTEGER NOT NULL DEFAULT 0,
+    outcome  INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX call_by_time ON call (at DESC);
+";
+
 /// Brings the file to [`LATEST`]. Refuses files from the future.
 pub(crate) fn migrate(conn: &Connection) -> Result<(), StoreError> {
     let current: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
@@ -362,6 +383,9 @@ pub(crate) fn migrate(conn: &Connection) -> Result<(), StoreError> {
     }
     if current < 15 {
         tx.execute_batch(V15)?;
+    }
+    if current < 16 {
+        tx.execute_batch(V16)?;
     }
     tx.execute_batch(&format!("PRAGMA user_version = {LATEST};"))?;
     tx.commit()?;

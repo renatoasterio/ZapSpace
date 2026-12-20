@@ -22,8 +22,8 @@ use whatsapp_rust::types::presence::ReceiptType;
 use whatsapp_rust::waproto::whatsapp as wa;
 use whatsapp_rust::waproto::whatsapp::web_message_info::Status as WaStatus;
 use zapspace_model::{
-    BlockReason, Change, ChatMeta, ContactInfo, DeliveryStatus, Extra, Jid, LinkPreview, LinkState, MediaInfo, Message,
-    MessageChange, MessageId, MessageKind, Once, Quote, Timestamp,
+    BlockReason, CallOutcome, CallRecord, Change, ChatMeta, ContactInfo, DeliveryStatus, Extra, Jid, LinkPreview,
+    LinkState, MediaInfo, Message, MessageChange, MessageId, MessageKind, Once, Quote, Timestamp,
 };
 
 /// Year 9999: what "muted forever" is stored as.
@@ -1045,6 +1045,68 @@ pub fn refusal(reason: ConnectFailureReason) -> Option<LinkState> {
     }
 }
 
+// -- calls ------------------------------------------------------------------
+
+/// The longest a call is taken to have lasted, in seconds: a day. What is beyond is a
+/// record that cannot be right.
+const LONGEST_CALL: i64 = 24 * 3600;
+
+/// A call of the phone's history, as the history of this app keeps it. `from_me` is
+/// whether the account placed it, as the library worked it out (the record's own
+/// `is_incoming` cannot be trusted, see `CallLogSync`); `creator` who placed it; `me`
+/// the account, to be told from the others of the call. `None` when the record does
+/// not say enough: no id, no time, nobody on the other side.
+pub fn call_record(
+    record: &wa::CallLogRecord,
+    creator: Option<&whatsapp_rust::Jid>,
+    from_me: Option<bool>,
+    me: Option<&Jid>,
+) -> Option<CallRecord> {
+    use wa::call_log_record::CallResult;
+    let id = non_empty(record.call_id.as_deref())?;
+    let start = record.start_time.filter(|secs| *secs > 0 && *secs < FOREVER_SECS)?;
+    let parse = |text: &str| text.parse::<whatsapp_rust::Jid>().ok().map(|parsed| jid(&parsed));
+    let creator =
+        creator.map(jid).or_else(|| non_empty(record.call_creator_jid.as_deref()).and_then(|text| parse(&text)));
+    let outgoing = match (from_me, &creator, me) {
+        (Some(from_me), _, _) => from_me,
+        (None, Some(creator), Some(me)) => creator == me,
+        _ => !record.is_incoming.unwrap_or(true),
+    };
+    let group = non_empty(record.group_jid.as_deref()).and_then(|text| parse(&text)).filter(Jid::is_group);
+    let chat = match (&group, outgoing) {
+        (Some(group), _) => group.clone(),
+        (None, false) => creator.filter(|creator| Some(creator) != me)?,
+        (None, true) => record
+            .participants
+            .iter()
+            .filter_map(|person| non_empty(person.user_jid.as_deref()).and_then(|text| parse(&text)))
+            .find(|person| Some(person) != me && Some(person) != creator.as_ref())?,
+    };
+    let seconds = record.duration.unwrap_or(0).clamp(0, LONGEST_CALL) as u32;
+    let outcome = match record.call_result {
+        _ if seconds > 0 => CallOutcome::Answered,
+        Some(CallResult::CONNECTED | CallResult::ACCEPTEDELSEWHERE | CallResult::ONGOING) => CallOutcome::Answered,
+        Some(CallResult::REJECTED) => CallOutcome::Declined,
+        Some(CallResult::MISSED) => CallOutcome::Missed,
+        Some(CallResult::CANCELLED | CallResult::ABANDONED) if outgoing => CallOutcome::Cancelled,
+        Some(CallResult::CANCELLED | CallResult::ABANDONED) => CallOutcome::Missed,
+        // A call set for later has not happened.
+        Some(CallResult::UPCOMING) => return None,
+        _ => CallOutcome::Failed,
+    };
+    Some(CallRecord {
+        id,
+        chat,
+        outgoing,
+        video: record.is_video.unwrap_or(false),
+        group: group.is_some() || record.participants.len() > 2,
+        at: Timestamp::from_secs(start),
+        seconds,
+        outcome,
+    })
+}
+
 #[cfg(test)]
 // The library's protocol types are `#[non_exhaustive]`, so a test cannot build
 // them with a struct literal (not even with `..Default::default()`): it makes a
@@ -1898,5 +1960,57 @@ mod tests {
         conversation.mute_end_time = Some(u64::MAX);
         let meta = conversation_meta(&conversation);
         assert_eq!(meta.muted_until, Some(Some(Timestamp::from_secs(FOREVER_SECS))));
+    }
+
+    #[test]
+    fn a_call_of_the_phone_s_history_is_kept_with_the_other_side() {
+        use wa::call_log_record::{CallResult, ParticipantInfo};
+        let me = Jid::new("5511900000000@s.whatsapp.net");
+        let ana: whatsapp_rust::Jid = "5511911112222@s.whatsapp.net".parse().unwrap();
+        let mut record = wa::CallLogRecord::default();
+        record.call_id = Some("C1".into());
+        record.start_time = Some(1_700_000_000);
+        record.duration = Some(95);
+        record.is_video = Some(true);
+        record.call_result = Some(CallResult::CONNECTED);
+        // Received: the other side is who placed it.
+        let got = call_record(&record, Some(&ana), Some(false), Some(&me)).unwrap();
+        assert_eq!(got.chat, Jid::new("5511911112222@s.whatsapp.net"));
+        assert!(!got.outgoing && got.video && !got.group);
+        assert_eq!(
+            (got.seconds, got.outcome, got.at),
+            (95, CallOutcome::Answered, Timestamp::from_secs(1_700_000_000))
+        );
+
+        // Placed: the other side is among who was in it.
+        let mut other = ParticipantInfo::default();
+        other.user_jid = Some("5511933334444@s.whatsapp.net".into());
+        record.participants = vec![other];
+        record.duration = None;
+        record.call_result = Some(CallResult::CANCELLED);
+        let me_wa: whatsapp_rust::Jid = me.as_str().parse().unwrap();
+        let placed = call_record(&record, Some(&me_wa), Some(true), Some(&me)).unwrap();
+        assert_eq!(placed.chat, Jid::new("5511933334444@s.whatsapp.net"));
+        assert_eq!((placed.outgoing, placed.outcome), (true, CallOutcome::Cancelled));
+
+        // Of a group: kept under the group.
+        record.group_jid = Some("120363000@g.us".into());
+        record.call_result = Some(CallResult::MISSED);
+        let grouped = call_record(&record, Some(&ana), Some(false), Some(&me)).unwrap();
+        assert_eq!(
+            (grouped.chat.as_str(), grouped.group, grouped.outcome),
+            ("120363000@g.us", true, CallOutcome::Missed)
+        );
+
+        // Without an id, a time or someone on the other side, there is nothing to keep.
+        let mut nameless = record.clone();
+        nameless.call_id = None;
+        assert!(call_record(&nameless, Some(&ana), None, None).is_none());
+        let mut timeless = record.clone();
+        timeless.start_time = None;
+        assert!(call_record(&timeless, Some(&ana), None, None).is_none());
+        record.group_jid = None;
+        record.participants.clear();
+        assert!(call_record(&record, Some(&me_wa), Some(true), Some(&me)).is_none());
     }
 }

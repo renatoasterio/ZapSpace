@@ -271,6 +271,10 @@ const KINDS: &[EventKind] = &[
     EventKind::IncomingCall,
     EventKind::MissedCall,
     EventKind::CallEndedElsewhere,
+    // The phone's history of calls: what it had when this device was linked, and each
+    // call after that, placed or received anywhere.
+    EventKind::CallLogSync,
+    EventKind::CallLogHistory,
     EventKind::LabelEditUpdate,
     EventKind::LabelAssociationUpdate,
     EventKind::OfflineSyncCompleted,
@@ -852,6 +856,26 @@ impl Bridge {
                 lock(&self.ringing).remove(&call.call_id);
                 self.call(&call.call_id, &call.from, false, false, CallState::Over).await;
             }
+            WaEvent::CallLogSync(sync) => {
+                let me = client.pn().map(|jid| convert::jid(&jid));
+                let record =
+                    convert::call_record(&sync.record, Some(&sync.call_creator_jid), Some(sync.from_me), me.as_ref());
+                if let Some(record) = record {
+                    self.emit(Event::CallLog(vec![record])).await;
+                }
+            }
+            WaEvent::CallLogHistory(history) => {
+                let me = client.pn().map(|jid| convert::jid(&jid));
+                let record = convert::call_record(
+                    &history.record,
+                    history.call_creator_jid.as_ref(),
+                    history.from_me,
+                    me.as_ref(),
+                );
+                if let Some(record) = record {
+                    self.emit(Event::CallLog(vec![record])).await;
+                }
+            }
             _ => {}
         }
     }
@@ -1322,6 +1346,9 @@ async fn session(context: AccountContext, mut commands: mpsc::Receiver<Command>,
                         let _ = reply.send(change_setting(&client, change).await);
                     });
                 }
+                // WhatsApp sends the phone's history of calls by itself (see `CallLogSync`):
+                // there is nothing to ask for.
+                Some(Command::CallLog) => {}
                 Some(Command::GroupNames) => {
                     let (client, bridge) = (client.clone(), bridge.clone());
                     tokio::spawn(async move { group_names(&client, &bridge).await });

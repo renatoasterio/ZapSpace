@@ -444,6 +444,10 @@ pub enum Command {
         change: SettingChange,
         reply: oneshot::Sender<bool>,
     },
+    /// Ask the service for the history of the account's calls, received and placed.
+    /// Answered with [`Event::CallLog`], when the service keeps one to ask for; where
+    /// the history comes by itself (WhatsApp sends what the phone has), nothing is asked.
+    CallLog,
     /// Ask who is in a group, and what it says about itself. `Err` when the server could not be asked. A text sent to
     /// a group with "@" and the digits of a member's address points at that member.
     GroupMembers {
@@ -891,6 +895,10 @@ pub enum Event {
     /// Who is in a call of several people answered or placed here, whenever that changes.
     /// The account itself is not in the list.
     CallPeople { id: String, people: Vec<CallPerson> },
+    /// Calls of the account's history, received and placed, here or on another device:
+    /// some or all of them, newest or oldest first. A call told again replaces what was
+    /// told of it.
+    CallLog(Vec<zapspace_model::CallRecord>),
     /// Delivery or read receipts for messages we sent.
     /// `by` is whose device or eyes they reached, when that is told, and `at` when.
     Receipt { chat: Jid, ids: Vec<MessageId>, status: DeliveryStatus, by: Option<Jid>, at: Timestamp },

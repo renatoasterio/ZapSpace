@@ -150,6 +150,11 @@ pub async fn handle<W: Wire>(ctx: Arc<Ctx<W>>, command: Command) {
                 tl::functions::messages::ClickSponsoredMessage { media: false, fullscreen: false, random_id: token };
             let _ = ctx.wire.invoke(&request).await;
         }
+        Command::CallLog => {
+            if let Some(calls) = call_log(ctx).await {
+                ctx.tell(Event::CallLog(calls)).await;
+            }
+        }
         // What only other services have: statuses, calls, their settings.
         other => turn_down(other, &ctx.events).await,
     }
@@ -316,6 +321,35 @@ async fn fetch<W: Wire>(ctx: &Ctx<W>, raw: &[u8], part: MediaPart, into: &Path) 
             Err(fetch_error(&error))
         }
     }
+}
+
+/// The most calls asked for at once: the newest of the history.
+const CALLS: i32 = 100;
+
+/// The account's history of calls, as the lines Telegram leaves of them in the chats:
+/// the newest, from every chat at once. `None` when the server could not be asked.
+async fn call_log<W: Wire>(ctx: &Ctx<W>) -> Option<Vec<zapspace_model::CallRecord>> {
+    let request = tl::functions::messages::Search {
+        peer: tl::enums::InputPeer::Empty,
+        q: String::new(),
+        from_id: None,
+        saved_peer_id: None,
+        saved_reaction: None,
+        top_msg_id: None,
+        filter: tl::types::InputMessagesFilterPhoneCalls { missed: false }.into(),
+        min_date: 0,
+        max_date: 0,
+        offset_id: 0,
+        add_offset: 0,
+        limit: CALLS,
+        max_id: 0,
+        min_id: 0,
+        hash: 0,
+    };
+    let (messages, _, chats, users) = sync::unpack(ctx.wire.invoke(&request).await.ok()?);
+    let book = ctx.book(&users, &chats);
+    ctx.learn(&book).await;
+    Some(messages.iter().filter_map(|raw| convert::call_record(raw, &book)).collect())
 }
 
 /// Asks for a message again, for what it says of its file now.

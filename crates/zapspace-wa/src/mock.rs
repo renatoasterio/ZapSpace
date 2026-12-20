@@ -161,6 +161,8 @@ struct Inner {
     members: HashMap<Jid, Vec<crate::GroupMember>>,
     /// What each group says about itself.
     descriptions: HashMap<Jid, String>,
+    /// The history of calls the pretend server keeps, told when it is asked for.
+    call_log: Vec<zapspace_model::CallRecord>,
     /// The communities the account has groups in.
     communities: Vec<zapspace_model::Community>,
     /// What the account sells; `None` when it is not a company's.
@@ -296,6 +298,7 @@ impl Default for Inner {
             camera_switches: Vec::new(),
             members: HashMap::new(),
             descriptions: HashMap::new(),
+            call_log: Vec::new(),
             communities: Vec::new(),
             catalog: None,
             private_people: std::collections::HashSet::new(),
@@ -673,6 +676,11 @@ impl MockServer {
     /// Says what the account sells: it is a company's from here on.
     pub fn set_catalog(&self, items: Vec<crate::CatalogItem>) {
         self.lock().catalog = Some(items);
+    }
+
+    /// The history of calls the pretend server tells when it is asked for it.
+    pub fn set_call_log(&self, calls: Vec<zapspace_model::CallRecord>) {
+        self.lock().call_log = calls;
     }
 
     /// Says what a group says about itself.
@@ -1804,6 +1812,12 @@ async fn on_command(
             }
             if let Some(communities) = communities {
                 events.send(Event::Communities(communities)).await.ok()?;
+            }
+        }
+        Command::CallLog => {
+            let calls = server.lock().call_log.clone();
+            if !calls.is_empty() {
+                events.send(Event::CallLog(calls)).await.ok()?;
             }
         }
         Command::SyncAddressBook => {

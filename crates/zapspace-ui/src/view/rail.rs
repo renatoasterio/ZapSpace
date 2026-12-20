@@ -31,6 +31,8 @@ pub enum Action {
     Edit(usize),
     /// What the account is set to on WhatsApp.
     Settings(usize),
+    /// The history of calls of the account at this position.
+    Calls(usize),
     Remove(usize),
     /// Say why the account at this position among the ones that did not open is not
     /// working, and offer to remove it.
@@ -301,6 +303,10 @@ fn account(ui: &mut Ui, model: &Model, index: usize, palette: &Palette) -> (Resp
         };
         if menu::item(ui, palette, icon, words) {
             chosen = Some(Action::Quiet(index, !tab.profile.quiet));
+            ui.close();
+        }
+        if tab.profile.channel.caps().calls && menu::item(ui, palette, Icon::Phone, "Ligações…") {
+            chosen = Some(Action::Calls(index));
             ui.close();
         }
         if tab.profile.channel.caps().remote_settings

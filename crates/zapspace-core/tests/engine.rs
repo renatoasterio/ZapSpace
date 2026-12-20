@@ -1676,6 +1676,55 @@ async fn a_call_is_answered_muted_and_hung_up_and_one_is_placed() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_calls_heard_here_and_those_the_service_keeps_make_the_history() {
+    use zapspace_model::{CallOutcome, CallRecord, Timestamp};
+    use zapspace_wa::{CallAudio, CallNotice, CallState};
+
+    let mut h = harness().await;
+    let (account, server) = add_online(&mut h, "Empresa").await;
+    let from = Jid::new("5511912341235@s.whatsapp.net");
+    let notice = |id: &str, state| CallNotice { id: id.into(), from: from.clone(), video: false, group: false, state };
+    let mut changed = async || {
+        wait_for(&mut h.events, |event| matches!(event, Event::CallsChanged { .. }).then_some(())).await;
+    };
+
+    // One rings and nobody answers.
+    server.call(notice("MISSED", CallState::Ringing));
+    server.call(notice("MISSED", CallState::Missed));
+    changed().await;
+    // One is answered here and hung up.
+    server.call(notice("TALKED", CallState::Ringing));
+    let ends = CallAudio { mic: async_channel::bounded(1).1, speaker: async_channel::bounded(1).0 };
+    account.answer_call("TALKED", ends, None);
+    account.hang_up("TALKED");
+    changed().await;
+    let kept = account.archive().calls(10).unwrap();
+    let by_id = |id: &str| kept.iter().find(|call| call.id == id).cloned().unwrap();
+    assert_eq!((by_id("MISSED").outcome, by_id("MISSED").outgoing), (CallOutcome::Missed, false));
+    assert_eq!((by_id("TALKED").outcome, by_id("TALKED").chat), (CallOutcome::Answered, from.clone()));
+
+    // What the service keeps comes when asked, and the same call is not kept twice.
+    let old = CallRecord {
+        id: "OLD".into(),
+        chat: Jid::new(BOB),
+        outgoing: true,
+        video: true,
+        group: false,
+        at: Timestamp::from_secs(1_600_000_000),
+        seconds: 42,
+        outcome: CallOutcome::Answered,
+    };
+    let again =
+        CallRecord { id: "MISSED".into(), chat: from.clone(), outgoing: false, at: Timestamp::now(), ..old.clone() };
+    server.set_call_log(vec![old.clone(), CallRecord { outcome: CallOutcome::Missed, seconds: 0, ..again }]);
+    account.ask_call_log();
+    changed().await;
+    let kept = account.archive().calls(10).unwrap();
+    assert_eq!(kept.len(), 3);
+    assert_eq!(kept.last(), Some(&old), "the oldest comes last");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_call_to_a_group_rings_everybody_and_tells_who_came_in_with_their_pictures() {
     use zapspace_wa::{CallAudio, CallState, GroupMember};
 

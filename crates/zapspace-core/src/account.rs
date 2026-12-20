@@ -304,6 +304,8 @@ pub(crate) enum Cmd {
     GroupMembers {
         chat: Jid,
     },
+    /// Ask the service for the history of calls.
+    CallLog,
     /// Change a group: its name, what it says about itself, who is in it.
     ChangeGroup {
         chat: Jid,
@@ -718,6 +720,13 @@ impl AccountHandle {
         let _ = self.commands.send(Cmd::GroupMembers { chat: chat.clone() });
     }
 
+    /// Asks the service for the account's history of calls, received and placed, when it
+    /// keeps one to ask for. What comes is kept in the archive (see `Archive::calls`), and
+    /// [`Event::CallsChanged`] says so; calls heard here are kept as they end.
+    pub fn ask_call_log(&self) {
+        let _ = self.commands.send(Cmd::CallLog);
+    }
+
     /// Changes a group on the service, for everybody in it: what it is called, what it says
     /// about itself, who is in it. When the service takes it, [`Event::GroupMembers`] brings
     /// the group as it is now; otherwise nothing changes and [`Event::GroupNotChanged`]
@@ -941,6 +950,9 @@ pub(crate) struct Actor {
     /// number: one person has one chat, kept under the number. Read from the archive
     /// when the first event arrives.
     pub(crate) homes: Option<HashMap<Jid, Jid>>,
+    /// The calls heard of while they ring or go on, until they end and are kept in the
+    /// history: what is known of each, and when its two sides got connected.
+    pub(crate) calls: HashMap<String, (zapspace_model::CallRecord, Option<Instant>)>,
 }
 
 /// State of the session that is running right now.
@@ -1082,6 +1094,8 @@ impl Actor {
                 Some(Cmd::StatusReach) => self.status_reach(None),
                 Some(Cmd::FindNumber { phone }) => self.number_found(phone, Err(())),
                 Some(Cmd::GroupMembers { chat }) => self.group_members(None, chat),
+                // Without the account online there is nobody to ask: the history kept here is what there is.
+                Some(Cmd::CallLog) => {}
                 Some(Cmd::ChangeGroup { chat, change }) => self.change_group(None, chat, change),
                 Some(Cmd::Settings) => self.settings(None),
                 Some(Cmd::Catalog) => self.catalog(None),
@@ -1148,6 +1162,8 @@ impl Actor {
                     Some(Cmd::Avatar { jid }) => self.want_avatar(None, jid),
                     Some(Cmd::StatusReach) => self.status_reach(None), Some(Cmd::FindNumber { phone }) => self.number_found(phone, Err(())),
                 Some(Cmd::GroupMembers { chat }) => self.group_members(None, chat),
+                // Without the account online there is nobody to ask: the history kept here is what there is.
+                Some(Cmd::CallLog) => {}
                 Some(Cmd::ChangeGroup { chat, change }) => self.change_group(None, chat, change),
                 Some(Cmd::Settings) => self.settings(None),
                 Some(Cmd::Catalog) => self.catalog(None),
@@ -1335,6 +1351,12 @@ impl Actor {
             }
             Cmd::ChangeGroup { chat, change } => {
                 self.change_group(Some(live), chat, change);
+                None
+            }
+            Cmd::CallLog => {
+                if live.online {
+                    let _ = live.commands.try_send(Command::CallLog);
+                }
                 None
             }
             Cmd::Settings => {
@@ -1906,6 +1928,7 @@ impl Actor {
                 }
             }
             WaEvent::Call(call) => self.at_home(&mut call.from),
+            WaEvent::CallLog(calls) => calls.iter_mut().for_each(|call| self.at_home(&mut call.chat)),
             WaEvent::CallPeople { people, .. } => people.iter_mut().for_each(|person| self.at_home(&mut person.who)),
             WaEvent::Changes { changes, .. } => changes.iter_mut().for_each(|change| self.at_home(&mut change.chat)),
             WaEvent::Receipt { chat, .. } => self.at_home(chat),
@@ -1932,7 +1955,11 @@ impl Actor {
             }
             WaEvent::Chats(metas) => self.on_chats(metas).await,
             WaEvent::Folders(folders) => self.on_folders(folders).await,
-            WaEvent::Call(call) => self.shared.emit(Event::Call { account: self.shared.id, call }),
+            WaEvent::Call(call) => {
+                self.hear_call(&call).await;
+                self.shared.emit(Event::Call { account: self.shared.id, call });
+            }
+            WaEvent::CallLog(calls) => self.keep_calls(calls).await,
             WaEvent::CallPeople { id, people } => {
                 self.shared.emit(Event::CallPeople { account: self.shared.id, id, people });
             }
@@ -2297,6 +2324,65 @@ impl Actor {
 
     /// The picture of a person or a group changed: the one kept is due for another
     /// look, which happens when the UI wants it again.
+    /// Follows a call as it rings, goes on and ends; once it ends, it is kept in the history.
+    async fn hear_call(&mut self, notice: &zapspace_wa::CallNotice) {
+        use zapspace_model::{CallOutcome, CallRecord};
+        use zapspace_wa::CallState;
+        if notice.id.is_empty() {
+            return;
+        }
+        let fresh = |outgoing: bool, outcome: CallOutcome| CallRecord {
+            id: notice.id.clone(),
+            chat: notice.from.clone(),
+            outgoing,
+            video: notice.video,
+            group: notice.group,
+            at: Timestamp::now(),
+            seconds: 0,
+            outcome,
+        };
+        let entry = match notice.state {
+            CallState::Ringing => fresh(false, CallOutcome::Missed),
+            CallState::Calling => fresh(true, CallOutcome::Cancelled),
+            // A call that ended without having been heard ringing here: the phone's
+            // history tells of it.
+            _ => match self.calls.get(&notice.id) {
+                Some((call, _)) => call.clone(),
+                None => return,
+            },
+        };
+        let (call, connected) = self.calls.entry(notice.id.clone()).or_insert((entry, None));
+        call.video |= notice.video;
+        call.group |= notice.group;
+        match notice.state {
+            CallState::Ringing | CallState::Calling => return,
+            CallState::Live => {
+                call.outcome = CallOutcome::Answered;
+                connected.get_or_insert_with(Instant::now);
+                return;
+            }
+            CallState::Missed => call.outcome = CallOutcome::Missed,
+            CallState::Failed if connected.is_none() => call.outcome = CallOutcome::Failed,
+            CallState::Over | CallState::Failed => {}
+        }
+        if let Some(since) = connected {
+            call.seconds = u32::try_from(since.elapsed().as_secs()).unwrap_or(u32::MAX);
+        }
+        let Some((call, _)) = self.calls.remove(&notice.id) else { return };
+        self.keep_calls(vec![call]).await;
+    }
+
+    /// Keeps calls in the history, and says so.
+    async fn keep_calls(&mut self, calls: Vec<zapspace_model::CallRecord>) {
+        if calls.is_empty() {
+            return;
+        }
+        let result = self.blocking(move |archive| archive.put_calls(&calls)).await;
+        if self.checked(result).is_some() {
+            self.shared.emit(Event::CallsChanged { account: self.shared.id });
+        }
+    }
+
     async fn on_avatar_changed(&mut self, jid: Jid) {
         let subject = jid.clone();
         let result = self.blocking(move |archive| archive.stale_avatar(&subject)).await;

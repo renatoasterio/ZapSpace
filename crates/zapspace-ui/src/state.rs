@@ -225,7 +225,26 @@ pub struct AccountTab {
     pub folders: Vec<Folder>,
     /// The communities the account has groups in, as the service last told them.
     pub communities: Vec<zapspace_model::Community>,
+    /// The history of calls, newest first, while the window that shows it is open.
+    pub calls: Option<Vec<CallRow>>,
 }
+
+/// A call of the history, as the window of calls lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CallRow {
+    pub call: zapspace_model::CallRecord,
+    /// Who it was with: the name of their chat, what is known of them, or the number.
+    pub name: String,
+    /// What is said under the name: which way, how it ended, when, how long.
+    pub line: String,
+    /// It came and was not answered.
+    pub missed: bool,
+    pub initials: String,
+    pub tint: usize,
+}
+
+/// The most calls the window of calls shows: the newest.
+const CALLS_SHOWN: usize = 300;
 
 /// How much is known of what an account sells.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -379,6 +398,7 @@ impl AccountTab {
             catalog: Vec::new(),
             catalog_state: CatalogState::Unasked,
             folders,
+            calls: None,
         }
     }
 
@@ -1356,6 +1376,13 @@ impl Model {
                 }
             }
             Event::AvatarChanged { account, jid } => self.faces.get_mut().forget(account, &jid),
+            Event::CallsChanged { account } => {
+                if let Some(index) = self.tabs.iter().position(|tab| tab.handle.id() == account)
+                    && self.tabs[index].calls.is_some()
+                {
+                    self.read_calls(index);
+                }
+            }
             Event::MessagesChanged { account, chat } => {
                 // A status that went out, failed or was dropped reads differently among the statuses.
                 self.stories_stale |= chat.is_status();
@@ -4250,6 +4277,45 @@ impl Model {
     }
 
     /// Asks the server what an account is set to on WhatsApp; `settings` of the tab has the answer.
+    /// Shows the history of calls of an account: what is kept here, and what the service
+    /// has to add when it is asked (Telegram keeps it; WhatsApp sends what the phone has).
+    pub fn ask_call_log(&mut self, tab: usize) {
+        if tab < self.tabs.len() {
+            self.read_calls(tab);
+            self.tabs[tab].handle.ask_call_log();
+        }
+    }
+
+    /// Lets go of the history of calls: its window was closed.
+    pub fn forget_call_log(&mut self) {
+        for tab in &mut self.tabs {
+            tab.calls = None;
+        }
+    }
+
+    /// Reads the history of calls of an account again from its archive.
+    fn read_calls(&mut self, tab: usize) {
+        let Some(account) = self.tabs.get(tab) else { return };
+        let (id, kept) = (account.handle.id(), account.handle.archive().calls(CALLS_SHOWN).unwrap_or_default());
+        let mut names: HashMap<Jid, String> = HashMap::new();
+        let now = Timestamp::now();
+        let rows = kept
+            .into_iter()
+            .map(|call| {
+                let name = names.entry(call.chat.clone()).or_insert_with(|| self.caller_name(id, &call.chat)).clone();
+                CallRow {
+                    line: format::call_line(&call, &self.clock, now),
+                    missed: format::call_missed(&call),
+                    initials: format::initials(&name),
+                    tint: format::tint_index(&call.chat, AVATAR_COLORS),
+                    name,
+                    call,
+                }
+            })
+            .collect();
+        self.tabs[tab].calls = Some(rows);
+    }
+
     pub fn ask_settings(&mut self, tab: usize) {
         if let Some(tab) = self.tabs.get_mut(tab) {
             tab.settings_state = SettingsState::Asking;
