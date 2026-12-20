@@ -1189,6 +1189,10 @@ impl Model {
                         // A sticker that was just made is in the library now: an open panel shows it.
                         let made = matches!(done, attach::Done::Dispatched { .. });
                         let text = self.attach.apply(done);
+                        // A picture brought from the viewer to be edited: the editor opens on it.
+                        if self.attach.edit_due() {
+                            self.edit_current_picture();
+                        }
                         if made && self.shelf.open {
                             self.tasks.push(Task::Stickers(self.workspace.clone()));
                         }
@@ -4267,6 +4271,29 @@ impl Model {
     /// Takes a sticker out of the library.
     pub fn remove_sticker(&mut self, id: i64) {
         self.tasks.push(Task::RemoveSticker { workspace: self.workspace.clone(), id });
+    }
+
+    /// Whether the picture on show in the viewer can be edited: a picture, not sent to be seen
+    /// a single time, of a chat that takes attachments (it goes out from there when done).
+    pub fn can_edit_viewed(&self) -> bool {
+        self.opened.viewer.as_ref().is_some_and(|viewer| !viewer.once && !viewer.film && !viewer.failed)
+            && self.attach_target().is_some()
+    }
+
+    /// Takes the picture on show in the viewer to the editor: the viewer closes, the picture
+    /// goes into the sheet of the chat on screen and the editor opens on it. What comes out
+    /// is sent from the sheet, or given up on there; the picture that was received stays as it is.
+    pub fn edit_viewed(&mut self) {
+        if !self.can_edit_viewed() {
+            return;
+        }
+        let (Some(viewer), Some(target)) = (self.opened.viewer.take(), self.attach_target()) else {
+            return;
+        };
+        self.opened.stepped = None;
+        self.attach_files(&target, vec![Source::File(viewer.path)]);
+        // Only when it went in: a sheet open for another chat refuses it, and says so.
+        self.attach.edit_next = self.attach.sheet.as_ref().is_some_and(|sheet| sheet.target == target);
     }
 
     /// Opens the editor on the picture on show in the sheet.

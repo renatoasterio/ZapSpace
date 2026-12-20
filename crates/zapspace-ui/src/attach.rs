@@ -262,6 +262,9 @@ pub struct Attach {
     pub picking: bool,
     /// The pictures chosen next are to become stickers (the user asked to make one).
     pub stickers_next: bool,
+    /// The picture just put in the sheet was put there to be edited: the editor opens on it
+    /// as soon as the worker has looked at it (see [`Attach::edit_due`]).
+    pub edit_next: bool,
 }
 
 /// What [`Attach::stage`] did.
@@ -352,6 +355,21 @@ impl Attach {
                 item.cancel.cancel();
             }
         }
+    }
+
+    /// Whether the picture on show, put in the sheet to be edited, can be edited now. Says so
+    /// once; a file that turned out not to be a picture, or a sheet that is gone, ends the wait.
+    pub fn edit_due(&mut self) -> bool {
+        if !self.edit_next {
+            return false;
+        }
+        let item = self.sheet.as_ref().and_then(|sheet| sheet.items.get(sheet.current));
+        let (due, waiting) = match item {
+            Some(item) => (item.can_edit(), matches!(item.load, Load::Opening)),
+            None => (false, false),
+        };
+        self.edit_next = waiting && !due;
+        due
     }
 
     /// Opens the editor on the file on show. If the picture has to be read first this returns the
@@ -1716,6 +1734,25 @@ mod tests {
         for done in late {
             assert_eq!(attach.apply(done), None);
         }
+    }
+
+    #[test]
+    fn a_picture_put_in_the_sheet_to_be_edited_is_due_once_it_was_looked_at() {
+        let (source, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let photo = png(source.path(), "foto.png", 640, 480);
+        let mut attach = Attach::default();
+        assert!(!attach.edit_due(), "nobody asked");
+        let staged = attach.stage(&target(), vec![file(&photo)], work.path()).unwrap();
+        attach.edit_next = true;
+        assert!(!attach.edit_due() && attach.edit_next, "the worker has not looked at it yet");
+        opened(&mut attach, staged.tasks);
+        assert!(attach.edit_due(), "it is a picture, and ready");
+        assert!(!attach.edit_due(), "said once");
+
+        // A sheet that is closed meanwhile ends the wait.
+        attach.edit_next = true;
+        attach.close();
+        assert!(!attach.edit_due() && !attach.edit_next);
     }
 
     #[test]

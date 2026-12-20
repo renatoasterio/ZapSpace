@@ -2776,7 +2776,7 @@ pub enum Asked {
 
 /// The emojis offered to answer a message with. Any other arrives and is shown; these
 /// are the ones a click gives.
-const QUICK_REACTIONS: [&str; 6] = ["👍", "❤️", "😂", "😮", "😢", "🙏"];
+pub(super) const QUICK_REACTIONS: [&str; 6] = ["👍", "❤️", "😂", "😮", "😢", "🙏"];
 /// The room the reactions of a message take under its bubble.
 const REACTIONS_ROOM: f32 = 18.0;
 
@@ -3558,7 +3558,7 @@ fn draw_rows(
 }
 
 /// What the row of emojis of a message's menu was clicked for.
-enum Reacted {
+pub(super) enum Reacted {
     /// One of the quick ones; `true` when it was the one already given, which takes it back.
     With(&'static str, bool),
     /// The "+" at the end: the whole list.
@@ -3566,7 +3566,7 @@ enum Reacted {
 }
 
 /// The emojis at the top of a message's menu, with a "+" at the end that opens all of them.
-fn emoji_row(ui: &mut Ui, palette: &Palette, account: Color32, mine: Option<&str>) -> Option<Reacted> {
+pub(super) fn emoji_row(ui: &mut Ui, palette: &Palette, account: Color32, mine: Option<&str>) -> Option<Reacted> {
     let mut reacted = None;
     let cells = QUICK_REACTIONS.len() + 1;
     let (row, _) = ui.allocate_exact_size(vec2(menu::WIDE, EMOJI_CELL + 8.0), Sense::hover());

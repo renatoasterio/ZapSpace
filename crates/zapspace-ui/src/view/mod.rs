@@ -616,8 +616,11 @@ impl eframe::App for ZapApp {
         if !self.dialogs.is_open() && self.model.opened.viewer.is_none() {
             status::show(&ctx, &mut self.model, &mut self.status);
         }
-        if let Some(message) = viewer::show(&ctx, &mut self.model, &mut self.viewer) {
-            self.forward.open(vec![message]);
+        match viewer::show(&ctx, &mut self.model, &mut self.viewer) {
+            Some(viewer::Asked::Forward(message)) => self.forward.open(vec![*message]),
+            Some(viewer::Asked::Emojis(message)) => self.emoji.open(message),
+            Some(viewer::Asked::Reply) => self.conversation.focus_composer = true,
+            None => {}
         }
         // A sound that plays moves its bars; a file on its way is waited for.
         if self.model.opened.tick() {
