@@ -458,6 +458,7 @@ impl Inner {
             met_people: false,
             groups_looked_at: Default::default(),
             homes: None,
+            calls: std::collections::HashMap::new(),
         };
         Ok((AccountHandle { shared, commands }, actor))
     }

@@ -95,6 +95,12 @@ pub enum Event {
         phone: String,
         chat: Result<Option<Jid>, ()>,
     },
+    /// What the account sells (see [`crate::AccountHandle::ask_catalog`]), or why it could
+    /// not be read.
+    Catalog {
+        account: AccountId,
+        catalog: Result<Vec<zapspace_wa::CatalogItem>, zapspace_wa::CatalogRefusal>,
+    },
     /// What the account is set to on WhatsApp (see [`crate::AccountHandle::ask_settings`]), or
     /// `None` when the server could not be asked (the account is offline).
     Settings {
@@ -105,12 +111,25 @@ pub enum Event {
     SettingNotChanged {
         account: AccountId,
     },
-    /// What came of [`crate::AccountHandle::ask_group_members`]: who is in the group, or
-    /// `None` when the server could not be asked.
+    /// What came of [`crate::AccountHandle::ask_group_members`], or of a change to the
+    /// group that was taken: who is in the group and what it says about itself, or `None`
+    /// when the server could not be asked.
     GroupMembers {
         account: AccountId,
         chat: Jid,
-        members: Option<Vec<zapspace_wa::GroupMember>>,
+        group: Option<zapspace_wa::GroupInfo>,
+    },
+    /// The communities the account has groups in are not what they were:
+    /// [`crate::AccountHandle::communities`] has them.
+    CommunitiesChanged {
+        account: AccountId,
+    },
+    /// The service did not take a change of [`crate::AccountHandle::change_group`]: the
+    /// group is as it was.
+    GroupNotChanged {
+        account: AccountId,
+        chat: Jid,
+        reason: zapspace_wa::GroupRefusal,
     },
     /// What came of [`crate::AccountHandle::ask_status_reach`]: who would see a status
     /// published now, or `None` when it could not be asked (the account is offline).
@@ -167,6 +186,11 @@ pub enum Event {
         chat: Jid,
     },
     ContactsChanged {
+        account: AccountId,
+    },
+    /// The history of calls kept in the archive changed: calls came from the service, or
+    /// one heard here ended. Read it again with `Archive::calls`.
+    CallsChanged {
         account: AccountId,
     },
     /// The archive has a new answer about the picture of a person or a group: a

@@ -75,6 +75,12 @@ pub async fn turn_down(command: Command, events: &mpsc::Sender<Event>) {
         Command::GroupMembers { reply, .. } => {
             let _ = reply.send(Err(()));
         }
+        Command::ChangeGroup { reply, .. } => {
+            let _ = reply.send(Err(zapspace_wa::GroupRefusal::Failed));
+        }
+        Command::Catalog { reply } => {
+            let _ = reply.send(Err(zapspace_wa::CatalogRefusal::NotAllowed));
+        }
         Command::StatusAudience { reply } => {
             let _ = reply.send(StatusAudience::Unsupported);
         }

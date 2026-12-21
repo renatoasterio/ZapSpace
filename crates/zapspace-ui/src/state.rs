@@ -143,6 +143,8 @@ pub enum Show {
     Everything,
     Unread,
     Groups,
+    /// The groups that belong to a community, each community's together.
+    Communities,
 }
 
 /// One line of the list: a chat of one of the accounts.
@@ -204,6 +206,10 @@ pub struct AccountTab {
     members: HashMap<Jid, Vec<Person>>,
     /// When each of those groups was last asked about.
     members_asked: HashMap<Jid, Instant>,
+    /// What the groups are, for the window that tells of them, as the server told it.
+    groups: HashMap<Jid, GroupSheet>,
+    /// The group a change was asked of, until the service answers.
+    group_busy: Option<Jid>,
     /// The groups where only who runs them may write, and this account does not.
     hushed: std::collections::HashSet<Jid>,
     /// The people chosen from the list while writing, per chat: what is sent is "@" and
@@ -212,8 +218,58 @@ pub struct AccountTab {
     /// What the account is set to on WhatsApp, as the server last told it.
     pub settings: Option<AccountSettings>,
     pub settings_state: SettingsState,
+    /// What the account sells, as the service last told it, when it is a company's.
+    pub catalog: Vec<zapspace_wa::CatalogItem>,
+    pub catalog_state: CatalogState,
     /// The folders the account sorts its chats into, as the service last told them.
     pub folders: Vec<Folder>,
+    /// The communities the account has groups in, as the service last told them.
+    pub communities: Vec<zapspace_model::Community>,
+    /// The history of calls, newest first, while the window that shows it is open.
+    pub calls: Option<Vec<CallRow>>,
+}
+
+/// A call of the history, as the window of calls lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CallRow {
+    pub call: zapspace_model::CallRecord,
+    /// Who it was with: the name of their chat, what is known of them, or the number.
+    pub name: String,
+    /// What is said under the name: which way, how it ended, when, how long.
+    pub line: String,
+    /// It came and was not answered.
+    pub missed: bool,
+    pub initials: String,
+    pub tint: usize,
+}
+
+/// Somebody an account blocked, as the list of the blocked shows them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlockedPerson {
+    /// The address the server lists them by; unblocking takes it.
+    pub jid: Jid,
+    /// The address their picture is asked by.
+    pub face: Jid,
+    pub name: String,
+    /// Their number, when the name is not it.
+    pub number: Option<String>,
+    pub initials: String,
+    pub tint: usize,
+}
+
+/// The most calls the window of calls shows: the newest.
+const CALLS_SHOWN: usize = 300;
+
+/// How much is known of what an account sells.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CatalogState {
+    /// Nobody asked yet.
+    #[default]
+    Unasked,
+    Asking,
+    Known,
+    /// It could not be read, and why.
+    Refused(zapspace_wa::CatalogRefusal),
 }
 
 /// How much is known of what an account is set to on WhatsApp.
@@ -227,6 +283,49 @@ pub enum SettingsState {
     Known,
     /// The server could not be asked: the account is not connected.
     Unreachable,
+}
+
+/// A group, as the window that tells of it shows it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GroupSheet {
+    /// What the group says about itself.
+    pub description: Option<String>,
+    /// Everybody in it: this account first, then who runs it, then the others by name.
+    pub people: Vec<GroupPerson>,
+    /// This account runs the group: it may take people out.
+    pub admin: bool,
+    /// This account may change the name and what the group says about itself.
+    pub may_edit: bool,
+    /// This account may put people in.
+    pub may_add: bool,
+}
+
+/// Somebody of a group, as the window that tells of it lists them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupPerson {
+    /// The address the group knows them by.
+    pub jid: Jid,
+    /// The best name known: from the address book, the one they gave themselves, the number.
+    pub name: String,
+    /// The number, written to be read, when the name is not it.
+    pub number: Option<String>,
+    /// The digits of the number, when the group tells it.
+    pub phone: Option<String>,
+    pub admin: bool,
+    /// It is this account.
+    pub own: bool,
+    pub initials: String,
+    pub tint: usize,
+}
+
+/// Somebody who can be put in a group: a person the account has a chat with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Invitable {
+    pub jid: Jid,
+    pub name: String,
+    pub number: Option<String>,
+    pub initials: String,
+    pub tint: usize,
 }
 
 /// Somebody of a group who can be pointed at with "@".
@@ -266,6 +365,16 @@ const MEMBERS_AGAIN: Duration = Duration::from_secs(30);
 const MEMBERS_STALE: Duration = Duration::from_secs(600);
 
 impl AccountTab {
+    /// The community a group belongs to, and the group as the community lists it.
+    pub fn community_of(&self, jid: &Jid) -> Option<(&zapspace_model::Community, &zapspace_model::CommunityGroup)> {
+        if !jid.is_group() {
+            return None;
+        }
+        self.communities
+            .iter()
+            .find_map(|community| Some((community, community.groups.iter().find(|group| group.jid == *jid)?)))
+    }
+
     /// Takes the state the engine tells, and notes when it changed.
     fn set_link(&mut self, state: LinkState) {
         if self.link != state {
@@ -276,7 +385,9 @@ impl AccountTab {
 
     fn new(handle: AccountHandle) -> Self {
         let folders = handle.folders();
+        let communities = handle.communities();
         Self {
+            communities,
             profile: handle.profile(),
             link: handle.link_state(),
             link_since: Instant::now(),
@@ -292,11 +403,16 @@ impl AccountTab {
             links: draft_link::Links::default(),
             members: HashMap::new(),
             members_asked: HashMap::new(),
+            groups: HashMap::new(),
+            group_busy: None,
             hushed: std::collections::HashSet::new(),
             pointing: HashMap::new(),
             settings: None,
             settings_state: SettingsState::Unasked,
+            catalog: Vec::new(),
+            catalog_state: CatalogState::Unasked,
             folders,
+            calls: None,
         }
     }
 
@@ -679,6 +795,8 @@ pub struct Model {
     resync_wanted: bool,
     /// A line for the user, shown until they dismiss it.
     pub notice: Option<String>,
+    /// Why the last change asked of a group did not hold, for the window of that group.
+    pub group_note: Option<(Jid, String)>,
     /// The files being attached, and the ones on their way out.
     pub attach: Attach,
     /// The sticker panel.
@@ -824,6 +942,7 @@ impl Model {
             follow_new: false,
             resync_wanted: false,
             notice,
+            group_note: None,
             attach: Attach::default(),
             shelf: Shelf::default(),
             opened: Opened::default(),
@@ -1070,6 +1189,10 @@ impl Model {
                         // A sticker that was just made is in the library now: an open panel shows it.
                         let made = matches!(done, attach::Done::Dispatched { .. });
                         let text = self.attach.apply(done);
+                        // A picture brought from the viewer to be edited: the editor opens on it.
+                        if self.attach.edit_due() {
+                            self.edit_current_picture();
+                        }
                         if made && self.shelf.open {
                             self.tasks.push(Task::Stickers(self.workspace.clone()));
                         }
@@ -1154,13 +1277,39 @@ impl Model {
             Event::LinkPage { serial, page, .. } => {
                 self.draft_page_came(serial, page);
             }
-            Event::GroupMembers { account, chat, members } => {
+            Event::GroupNotChanged { account, chat, reason } => {
                 let Some(tab) = self.tab_mut(account) else {
                     return;
                 };
-                let Some(members) = members else {
+                if tab.group_busy.as_ref() == Some(&chat) {
+                    tab.group_busy = None;
+                }
+                use zapspace_wa::GroupRefusal;
+                let why = match reason {
+                    GroupRefusal::NotAllowed => "Só quem administra o grupo pode fazer isso; nada mudou.",
+                    GroupRefusal::NoSuchNumber => "Esse número não está no WhatsApp; ninguém foi adicionado.",
+                    GroupRefusal::Private => {
+                        "Essa pessoa não permite ser adicionada a grupos por esta conta; ninguém foi adicionado. \
+                         Ela pode entrar por um convite enviado do celular."
+                    }
+                    GroupRefusal::Failed => {
+                        "O WhatsApp não aceitou a mudança; nada mudou. A conta precisa estar conectada."
+                    }
+                };
+                self.group_note = Some((chat, why.to_owned()));
+            }
+            Event::GroupMembers { account, chat, group } => {
+                let Some(tab) = self.tab_mut(account) else {
                     return;
                 };
+                if tab.group_busy.as_ref() == Some(&chat) {
+                    tab.group_busy = None;
+                }
+                let Some(group) = group else {
+                    return;
+                };
+                tab.groups.insert(chat.clone(), group_sheet(tab, &group));
+                let members = group.members;
                 if members.iter().any(|member| member.hushed) {
                     tab.hushed.insert(chat.clone());
                 } else {
@@ -1245,6 +1394,13 @@ impl Model {
                 }
             }
             Event::AvatarChanged { account, jid } => self.faces.get_mut().forget(account, &jid),
+            Event::CallsChanged { account } => {
+                if let Some(index) = self.tabs.iter().position(|tab| tab.handle.id() == account)
+                    && self.tabs[index].calls.is_some()
+                {
+                    self.read_calls(index);
+                }
+            }
             Event::MessagesChanged { account, chat } => {
                 // A status that went out, failed or was dropped reads differently among the statuses.
                 self.stories_stale |= chat.is_status();
@@ -1353,6 +1509,19 @@ impl Model {
                      ainda dá para enviar (não apagada, e com o anexo ainda guardado pelo {service})."
                 ));
             }
+            Event::Catalog { account, catalog } => {
+                let Some(tab) = self.tab_mut(account) else {
+                    return;
+                };
+                match catalog {
+                    Ok(items) => {
+                        tab.catalog = items;
+                        tab.catalog_state = CatalogState::Known;
+                    }
+                    // What was read before stays on screen: it is still what was there.
+                    Err(reason) => tab.catalog_state = CatalogState::Refused(reason),
+                }
+            }
             Event::Settings { account, settings } => {
                 let Some(tab) = self.tab_mut(account) else {
                     return;
@@ -1397,6 +1566,12 @@ impl Model {
                     " A conversa foi apagada neste Mac; nos outros aparelhos ela pode continuar."
                 };
                 self.notice = Some(format!("{what}{rest}"));
+            }
+            Event::CommunitiesChanged { account } => {
+                if let Some(tab) = self.tab_mut(account) {
+                    tab.communities = tab.handle.communities();
+                }
+                self.list_stale = true;
             }
             Event::FoldersChanged { account } => {
                 if let Some(tab) = self.tab_mut(account) {
@@ -1772,8 +1947,14 @@ impl Model {
                     Show::Everything => true,
                     Show::Unread => row.chat.unread > 0 || is_open,
                     Show::Groups => row.chat.is_group,
+                    Show::Communities => self.tabs[index].community_of(&row.chat.jid).is_some(),
                 };
-                if shown && matches_query(&query, row) {
+                // A group is found by the name of its community too.
+                let community =
+                    self.tabs[index].community_of(&row.chat.jid).and_then(|(community, _)| community.name.as_deref());
+                let found = matches_query(&query, row)
+                    || community.is_some_and(|name| format::contains_all_words(&format::fold(name), &query));
+                if shown && found {
                     self.list.push(Entry { tab: index, row: position });
                 }
             }
@@ -1785,6 +1966,18 @@ impl Model {
             self.list.sort_by(|a, b| {
                 let (a, b) = (&tabs[a.tab].chats[a.row].chat, &tabs[b.tab].chats[b.row].chat);
                 b.pinned.cmp(&a.pinned).then(b.last_timestamp.cmp(&a.last_timestamp))
+            });
+        }
+        if self.show == Show::Communities && self.folder.is_none() && forum.is_none() {
+            // The groups of a community stay together, the one for announcements first.
+            let tabs = &self.tabs;
+            self.list.sort_by_cached_key(|entry| {
+                let tab = &tabs[entry.tab];
+                let chat = &tab.chats[entry.row].chat;
+                let place = tab.community_of(&chat.jid).map(|(community, group)| {
+                    (format::fold(community.name.as_deref().unwrap_or("")), community.jid.clone(), !group.announcements)
+                });
+                (entry.tab, place, std::cmp::Reverse(chat.last_timestamp))
             });
         }
     }
@@ -3466,6 +3659,80 @@ impl Model {
         self.tabs[tab].handle.end_group(&jid);
     }
 
+    /// What is known of a group, when the server told it since the program started.
+    pub fn group_sheet(&self, tab: usize, chat: &Jid) -> Option<&GroupSheet> {
+        self.tabs.get(tab)?.groups.get(chat)
+    }
+
+    /// Whether a change asked of a group is still to be answered.
+    pub fn group_busy(&self, tab: usize, chat: &Jid) -> bool {
+        self.tabs.get(tab).is_some_and(|tab| tab.group_busy.as_ref() == Some(chat))
+    }
+
+    /// Asks the server what the group on screen is now, for the window that tells of it.
+    pub fn ask_group(&mut self) {
+        let Some((index, jid)) = self.current_chat().map(|(index, jid)| (index, jid.clone())) else {
+            return;
+        };
+        let tab = &mut self.tabs[index];
+        if jid.is_group() && !jid.is_topic() && tab.link.is_online() {
+            tab.members_asked.insert(jid.clone(), Instant::now());
+            tab.handle.ask_group_members(&jid);
+        }
+    }
+
+    /// Changes the group on screen, for everybody in it. What the window says of the
+    /// group follows when the service takes it; [`Model::group_note`] says when it does not.
+    pub fn change_current_group(&mut self, change: zapspace_wa::GroupChange) {
+        let Some((index, jid)) = self.current_chat().map(|(index, jid)| (index, jid.clone())) else {
+            return;
+        };
+        if !jid.is_group() || self.tabs[index].group_busy.is_some() {
+            return;
+        }
+        self.group_note = None;
+        self.tabs[index].group_busy = Some(jid.clone());
+        self.tabs[index].handle.change_group(&jid, change);
+    }
+
+    /// The people of the account at `tab` who can be put in the group `chat`: the ones it
+    /// has a chat with and who are not in the group, by name. `typed` narrows them down,
+    /// by a piece of the name or of the number.
+    pub fn invitable(&self, tab: usize, chat: &Jid, typed: &str) -> Vec<Invitable> {
+        let Some(account) = self.tabs.get(tab) else {
+            return Vec::new();
+        };
+        let inside = account.groups.get(chat).map(|group| group.people.as_slice()).unwrap_or_default();
+        let wanted = format::fold(typed.trim());
+        let digits: String = typed.chars().filter(char::is_ascii_digit).collect();
+        let mut found: Vec<Invitable> = account
+            .chats
+            .iter()
+            .filter(|row| row.chat.jid.is_person() && row.chat.jid.as_str().ends_with("@s.whatsapp.net"))
+            .filter(|row| {
+                let user = row.chat.jid.user();
+                !inside.iter().any(|person| person.jid == row.chat.jid || person.phone.as_deref() == Some(user))
+            })
+            .filter(|row| {
+                wanted.is_empty()
+                    || format::fold(&row.title).contains(&wanted)
+                    || (digits.len() >= 3 && row.chat.jid.user().contains(&digits))
+            })
+            .map(|row| {
+                let number = format::phone_text(&row.chat.jid).filter(|number| *number != row.title);
+                Invitable {
+                    jid: row.chat.jid.clone(),
+                    name: row.title.clone(),
+                    number,
+                    initials: format::initials(&row.title),
+                    tint: format::tint_index(&row.chat.jid, AVATAR_COLORS),
+                }
+            })
+            .collect();
+        found.sort_by_cached_key(|person| format::fold(&person.name));
+        found
+    }
+
     /// What is known of who the chat on screen is with.
     pub fn contact_card(&self) -> Option<ContactCard> {
         let (tab, jid) = self.current_chat()?;
@@ -4006,6 +4273,29 @@ impl Model {
         self.tasks.push(Task::RemoveSticker { workspace: self.workspace.clone(), id });
     }
 
+    /// Whether the picture on show in the viewer can be edited: a picture, not sent to be seen
+    /// a single time, of a chat that takes attachments (it goes out from there when done).
+    pub fn can_edit_viewed(&self) -> bool {
+        self.opened.viewer.as_ref().is_some_and(|viewer| !viewer.once && !viewer.film && !viewer.failed)
+            && self.attach_target().is_some()
+    }
+
+    /// Takes the picture on show in the viewer to the editor: the viewer closes, the picture
+    /// goes into the sheet of the chat on screen and the editor opens on it. What comes out
+    /// is sent from the sheet, or given up on there; the picture that was received stays as it is.
+    pub fn edit_viewed(&mut self) {
+        if !self.can_edit_viewed() {
+            return;
+        }
+        let (Some(viewer), Some(target)) = (self.opened.viewer.take(), self.attach_target()) else {
+            return;
+        };
+        self.opened.stepped = None;
+        self.attach_files(&target, vec![Source::File(viewer.path)]);
+        // Only when it went in: a sheet open for another chat refuses it, and says so.
+        self.attach.edit_next = self.attach.sheet.as_ref().is_some_and(|sheet| sheet.target == target);
+    }
+
     /// Opens the editor on the picture on show in the sheet.
     pub fn edit_current_picture(&mut self) {
         let Some((_, work)) = self.sheet_outbox() else {
@@ -4019,7 +4309,54 @@ impl Model {
         std::mem::take(&mut self.tasks)
     }
 
+    /// Asks the service for what an account sells; `catalog` of the tab has the answer.
+    pub fn ask_catalog(&mut self, tab: usize) {
+        if let Some(tab) = self.tabs.get_mut(tab) {
+            tab.catalog_state = CatalogState::Asking;
+            tab.handle.ask_catalog();
+        }
+    }
+
     /// Asks the server what an account is set to on WhatsApp; `settings` of the tab has the answer.
+    /// Shows the history of calls of an account: what is kept here, and what the service
+    /// has to add when it is asked (Telegram keeps it; WhatsApp sends what the phone has).
+    pub fn ask_call_log(&mut self, tab: usize) {
+        if tab < self.tabs.len() {
+            self.read_calls(tab);
+            self.tabs[tab].handle.ask_call_log();
+        }
+    }
+
+    /// Lets go of the history of calls: its window was closed.
+    pub fn forget_call_log(&mut self) {
+        for tab in &mut self.tabs {
+            tab.calls = None;
+        }
+    }
+
+    /// Reads the history of calls of an account again from its archive.
+    fn read_calls(&mut self, tab: usize) {
+        let Some(account) = self.tabs.get(tab) else { return };
+        let (id, kept) = (account.handle.id(), account.handle.archive().calls(CALLS_SHOWN).unwrap_or_default());
+        let mut names: HashMap<Jid, String> = HashMap::new();
+        let now = Timestamp::now();
+        let rows = kept
+            .into_iter()
+            .map(|call| {
+                let name = names.entry(call.chat.clone()).or_insert_with(|| self.caller_name(id, &call.chat)).clone();
+                CallRow {
+                    line: format::call_line(&call, &self.clock, now),
+                    missed: format::call_missed(&call),
+                    initials: format::initials(&name),
+                    tint: format::tint_index(&call.chat, AVATAR_COLORS),
+                    name,
+                    call,
+                }
+            })
+            .collect();
+        self.tabs[tab].calls = Some(rows);
+    }
+
     pub fn ask_settings(&mut self, tab: usize) {
         if let Some(tab) = self.tabs.get_mut(tab) {
             tab.settings_state = SettingsState::Asking;
@@ -4035,8 +4372,9 @@ impl Model {
         }
     }
 
-    /// The people an account blocked, by the name they are known by here (or their number).
-    pub fn blocked_people(&self, tab: usize) -> Vec<(Jid, String)> {
+    /// The people an account blocked, by the name they are known by here (or their number),
+    /// with what their line shows of them.
+    pub fn blocked_people(&self, tab: usize) -> Vec<BlockedPerson> {
         let Some(tab) = self.tabs.get(tab) else {
             return Vec::new();
         };
@@ -4045,11 +4383,25 @@ impl Model {
             .iter()
             .flat_map(|settings| &settings.blocked)
             .map(|blocked| {
+                let number = blocked.phone.as_deref().map(format::pretty_digits);
                 let name = mentioned(archive, None, blocked.jid.user())
                     .or_else(|| blocked.phone.as_deref().and_then(|phone| mentioned(archive, own, phone)))
-                    .or_else(|| blocked.phone.as_deref().map(format::pretty_digits))
+                    .or_else(|| number.clone())
                     .unwrap_or_else(|| "Contato sem número conhecido".to_owned());
-                (blocked.jid.clone(), name)
+                // The picture is asked by the number when it is known: that is the address
+                // the profile is kept by, whichever one the server lists them by.
+                let face = blocked
+                    .phone
+                    .as_deref()
+                    .map_or_else(|| blocked.jid.clone(), |phone| Jid::new(format!("{phone}@s.whatsapp.net")));
+                BlockedPerson {
+                    initials: format::initials(&name),
+                    tint: format::tint_index(&face, AVATAR_COLORS),
+                    number: number.filter(|number| *number != name),
+                    jid: blocked.jid.clone(),
+                    face,
+                    name,
+                }
             })
             .collect()
     }
@@ -4195,6 +4547,49 @@ pub(crate) fn point_by_address(mut text: String, mut chosen: Vec<Person>) -> Str
         text = text.replace(&format!("@{}", person.name), &format!("@{}", person.digits));
     }
     text
+}
+
+/// A group as its window shows it: everybody by the best name known, in the order of
+/// [`GroupSheet::people`].
+fn group_sheet(tab: &AccountTab, group: &zapspace_wa::GroupInfo) -> GroupSheet {
+    let (archive, own) = (tab.handle.archive(), tab.profile.phone.as_deref());
+    let mut people: Vec<GroupPerson> = group
+        .members
+        .iter()
+        .map(|member| {
+            let own_entry = member.own || (own.is_some() && member.phone.as_deref() == own);
+            let number = member.phone.as_deref().map(format::pretty_digits);
+            let known = mentioned(archive, own, member.jid.user())
+                .or_else(|| member.phone.as_deref().and_then(|phone| mentioned(archive, own, phone)))
+                .filter(|name| name != "Você");
+            let name = match (own_entry, known) {
+                (true, _) => "Você".to_owned(),
+                (false, Some(name)) => name,
+                (false, None) => number.clone().unwrap_or_else(|| "Participante".to_owned()),
+            };
+            GroupPerson {
+                initials: if own_entry { format::initials(&tab.profile.label) } else { format::initials(&name) },
+                tint: format::tint_index(&member.jid, AVATAR_COLORS),
+                number: number.filter(|number| *number != name),
+                phone: member.phone.clone(),
+                admin: member.admin,
+                own: own_entry,
+                jid: member.jid.clone(),
+                name,
+            }
+        })
+        .collect();
+    people.sort_by_cached_key(|person| {
+        (!person.own, !person.admin, person.name == "Participante", format::fold(&person.name))
+    });
+    let admin = people.iter().any(|person| person.own && person.admin);
+    GroupSheet {
+        description: group.description.clone(),
+        people,
+        admin,
+        may_edit: admin || !group.locked,
+        may_add: admin || !group.admins_add,
+    }
 }
 
 fn mentioned(archive: &zapspace_store::Archive, own_phone: Option<&str>, digits: &str) -> Option<String> {
@@ -5383,7 +5778,13 @@ mod tests {
         let group = jid("120363111111111111@g.us");
         let said = zapspace_wa::mock::fake_incoming(&group, "Ana Souza", Duration::ZERO);
         fixture.servers[EMPRESA].deliver(vec![said]);
-        let member = |address: &str, hushed: bool| zapspace_wa::GroupMember { jid: jid(address), phone: None, hushed };
+        let member = |address: &str, hushed: bool| zapspace_wa::GroupMember {
+            jid: jid(address),
+            phone: None,
+            hushed,
+            admin: false,
+            own: hushed,
+        };
         fixture.servers[EMPRESA]
             .set_group_members(&group, vec![member(ANA, false), member("5511955554444@s.whatsapp.net", true)]);
         fixture.settle();
@@ -5411,6 +5812,119 @@ mod tests {
         assert_eq!((last.kind, last.status), (zapspace_model::MessageKind::Contact, DeliveryStatus::Sent));
         let row = fixture.model.tabs[EMPRESA].chats.iter().find(|row| row.chat.jid == jid(ANA)).unwrap();
         assert_eq!(row.preview, "Você: Contato: Bruno Lima");
+    }
+
+    #[test]
+    fn the_window_of_a_group_lists_its_people_and_changes_it() {
+        use zapspace_wa::GroupChange;
+        let mut fixture = Fixture::new();
+        fixture.settle();
+        let group = jid("120363111111111111@g.us");
+        let said = zapspace_wa::mock::fake_incoming(&group, "Ana Souza", Duration::ZERO);
+        fixture.servers[EMPRESA].deliver(vec![said]);
+        let member = |address: &str, admin: bool, own: bool| zapspace_wa::GroupMember {
+            jid: jid(address),
+            phone: Some(jid(address).user().to_owned()),
+            hushed: false,
+            admin,
+            own,
+        };
+        let me = "5511955554444@s.whatsapp.net";
+        fixture.servers[EMPRESA].set_group_members(&group, vec![member(ANA, false, false), member(me, true, true)]);
+        fixture.servers[EMPRESA].set_group_description(&group, "Pedidos da semana");
+        fixture.servers[EMPRESA].set_admin_of(&group);
+        fixture.settle();
+        fixture.model.open_chat(EMPRESA, &group);
+        fixture.model.ask_group();
+        fixture.settle();
+
+        let sheet = fixture.model.group_sheet(EMPRESA, &group).expect("the server told of the group").clone();
+        assert_eq!(sheet.description.as_deref(), Some("Pedidos da semana"));
+        assert!(sheet.admin && sheet.may_edit && sheet.may_add);
+        // This account comes first, whatever its name; the others follow.
+        let shown: Vec<(&str, bool)> = sheet.people.iter().map(|person| (person.name.as_str(), person.admin)).collect();
+        assert_eq!(shown.len(), 2);
+        assert_eq!(shown[0], ("Você", true));
+        assert!(!shown[1].1);
+
+        // Somebody the account talks to and who is not in the group can be put in it.
+        let bruno = jid(BRUNO);
+        let free = fixture.model.invitable(EMPRESA, &group, "");
+        assert!(free.iter().any(|person| person.jid == bruno) && free.iter().all(|person| person.jid != jid(ANA)));
+        fixture.model.change_current_group(GroupChange::Add(vec![bruno.clone()]));
+        assert!(fixture.model.group_busy(EMPRESA, &group));
+        fixture.settle();
+        assert!(!fixture.model.group_busy(EMPRESA, &group));
+        assert_eq!(fixture.model.group_sheet(EMPRESA, &group).unwrap().people.len(), 3);
+        assert!(fixture.model.invitable(EMPRESA, &group, "").iter().all(|person| person.jid != bruno));
+
+        fixture.model.change_current_group(GroupChange::Remove(vec![bruno]));
+        fixture.model.change_current_group(GroupChange::Description(String::new()));
+        fixture.settle();
+        let sheet = fixture.model.group_sheet(EMPRESA, &group).unwrap();
+        assert_eq!(
+            (sheet.people.len(), sheet.description.as_deref()),
+            (2, Some("Pedidos da semana")),
+            "one change at a time"
+        );
+
+        fixture.model.change_current_group(GroupChange::Name("Time Comercial".into()));
+        fixture.settle();
+        let row = fixture.model.tabs[EMPRESA].chats.iter().find(|row| row.chat.jid == group).expect("the group");
+        assert_eq!(row.title, "Time Comercial");
+
+        // What the server refuses is told in the window of the group, and nothing changes.
+        fixture.servers[EMPRESA].fail_sends(true);
+        fixture.model.change_current_group(GroupChange::Description("Outra".into()));
+        fixture.settle();
+        assert!(fixture.model.group_note.as_ref().is_some_and(|(chat, _)| *chat == group));
+        assert!(!fixture.model.group_busy(EMPRESA, &group));
+    }
+
+    #[test]
+    fn the_groups_of_a_community_are_found_by_it_and_shown_together() {
+        use zapspace_model::{Community, CommunityGroup};
+        let mut fixture = Fixture::new();
+        fixture.settle();
+        let (news, sales, loose) =
+            (jid("120363111111111101@g.us"), jid("120363111111111102@g.us"), jid("120363111111111103@g.us"));
+        for (group, age) in [(&sales, 10), (&loose, 20), (&news, 30)] {
+            let said = zapspace_wa::mock::fake_incoming(group, "Ana Souza", Duration::from_secs(age));
+            fixture.servers[EMPRESA].deliver(vec![said]);
+        }
+        fixture.servers[EMPRESA].set_communities(vec![Community {
+            jid: jid("120363111111111100@g.us"),
+            name: Some("Rede de Lojas".into()),
+            groups: vec![
+                CommunityGroup { jid: news.clone(), name: Some("Avisos".into()), announcements: true },
+                CommunityGroup { jid: sales.clone(), name: Some("Vendas".into()), announcements: false },
+            ],
+        }]);
+        // The communities come with the names of the groups, asked when the account connects.
+        fixture.servers[EMPRESA].drop_connection();
+        fixture.settle();
+        let tab = &fixture.model.tabs[EMPRESA];
+        assert_eq!(
+            tab.community_of(&sales).map(|(community, group)| (community.name.as_deref(), group.announcements)),
+            Some((Some("Rede de Lojas"), false))
+        );
+        assert!(tab.community_of(&loose).is_none());
+
+        let shown = |fixture: &Fixture| -> Vec<Jid> {
+            fixture
+                .model
+                .list
+                .iter()
+                .map(|entry| fixture.model.tabs[entry.tab].chats[entry.row].chat.jid.clone())
+                .collect()
+        };
+        fixture.model.set_show(Show::Communities);
+        assert_eq!(shown(&fixture), [news.clone(), sales.clone()], "the announcements first, whatever came last");
+        fixture.model.set_show(Show::Everything);
+        fixture.model.search = "rede de lojas".into();
+        fixture.model.search_changed();
+        let found = shown(&fixture);
+        assert!(found.len() == 2 && found.contains(&news) && found.contains(&sales));
     }
 
     #[test]
@@ -5587,7 +6101,13 @@ mod tests {
         let group = jid("120363111111111111@g.us");
         let said = zapspace_wa::mock::fake_incoming(&group, "Ana Souza", Duration::ZERO);
         fixture.servers[EMPRESA].deliver(vec![said]);
-        let member = |address: &str| zapspace_wa::GroupMember { jid: jid(address), phone: None, hushed: false };
+        let member = |address: &str| zapspace_wa::GroupMember {
+            jid: jid(address),
+            phone: None,
+            hushed: false,
+            admin: false,
+            own: false,
+        };
         fixture.servers[EMPRESA].set_group_members(&group, vec![member(ANA), member(BRUNO)]);
         fixture.servers[EMPRESA].answer_calls_after(Some(Duration::from_millis(400)));
         fixture.settle();
@@ -6422,6 +6942,40 @@ mod tests {
 
         fixture.model.close_chat();
         assert!(fixture.model.find.is_none(), "a search belongs to its chat");
+    }
+
+    #[test]
+    fn what_an_account_sells_is_read_and_kept_when_it_cannot_be_read_again() {
+        let mut fixture = Fixture::new();
+        assert_eq!(fixture.model.tabs[EMPRESA].catalog_state, CatalogState::Unasked);
+        fixture.model.ask_catalog(EMPRESA);
+        assert_eq!(fixture.model.tabs[EMPRESA].catalog_state, CatalogState::Asking);
+        fixture.settle();
+        let refused = CatalogState::Refused(zapspace_wa::CatalogRefusal::NotAllowed);
+        assert_eq!(fixture.model.tabs[EMPRESA].catalog_state, refused, "not a company's account");
+
+        let cake = zapspace_wa::CatalogItem {
+            id: "1".into(),
+            name: "Bolo de cenoura".into(),
+            description: None,
+            price: Some("R$ 49,90".into()),
+            url: None,
+            picture: None,
+            hidden: false,
+            sold_out: false,
+        };
+        fixture.servers[EMPRESA].set_catalog(vec![cake.clone()]);
+        fixture.model.ask_catalog(EMPRESA);
+        fixture.settle();
+        assert_eq!(fixture.model.tabs[EMPRESA].catalog_state, CatalogState::Known);
+        assert_eq!(fixture.model.tabs[EMPRESA].catalog, vec![cake.clone()]);
+
+        fixture.servers[EMPRESA].fail_sends(true);
+        fixture.model.ask_catalog(EMPRESA);
+        fixture.settle();
+        let failed = CatalogState::Refused(zapspace_wa::CatalogRefusal::Failed);
+        assert_eq!(fixture.model.tabs[EMPRESA].catalog_state, failed);
+        assert_eq!(fixture.model.tabs[EMPRESA].catalog, vec![cake], "what was read stays");
     }
 
     #[test]

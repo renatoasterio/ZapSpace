@@ -211,7 +211,8 @@ fn parse_args() -> Result<Option<Args>, String> {
                     "tudo" | "all" => Show::Everything,
                     "nao-lidas" | "não-lidas" | "unread" => Show::Unread,
                     "grupos" | "groups" => Show::Groups,
-                    other => return Err(format!("--show: \"{other}\" não é tudo, nao-lidas nem grupos")),
+                    "comunidades" | "communities" => Show::Communities,
+                    other => return Err(format!("--show: \"{other}\" não é tudo, nao-lidas, grupos nem comunidades")),
                 };
             }
             "--search" => args.options.search = Some(value("--search")?),

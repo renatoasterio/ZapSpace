@@ -532,6 +532,22 @@ fn shown(texture: &TextureHandle) -> (TextureId, Vec2) {
     (texture.id(), texture.resolution_vec2())
 }
 
+/// Opens a small picture a service sent (what a catalog shows of a product) as a texture
+/// no bigger than `side` pixels; `None` when it is not a picture that can be shown.
+pub fn small_texture(ctx: &Context, name: &str, bytes: &[u8], side: u32) -> Option<TextureHandle> {
+    match zapspace_media::decode_small(bytes, side) {
+        Ok(picture) => {
+            let size = [picture.width() as usize, picture.height() as usize];
+            let image = ColorImage::from_rgba_unmultiplied(size, picture.as_raw());
+            Some(ctx.load_texture(name.to_owned(), image, TextureOptions::LINEAR))
+        }
+        Err(error) => {
+            tracing::debug!(%error, "a small picture was not shown");
+            None
+        }
+    }
+}
+
 /// Opens the bytes of a preview as a texture. They came from whoever wrote the message, so the
 /// decoder refuses what is too big (see `decode_preview`).
 fn open(ctx: &Context, seq: i64, bytes: &[u8]) -> Option<TextureHandle> {

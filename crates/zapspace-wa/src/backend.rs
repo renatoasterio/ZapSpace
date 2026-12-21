@@ -166,6 +166,89 @@ pub struct GroupMember {
     /// Set on this account's own entry when the group lets only who runs it write, and
     /// this account does not run it.
     pub hushed: bool,
+    /// They run the group.
+    pub admin: bool,
+    /// It is this account's own entry.
+    pub own: bool,
+}
+
+/// A group, as the server tells it now.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GroupInfo {
+    pub members: Vec<GroupMember>,
+    /// What the group says about itself.
+    pub description: Option<String>,
+    /// Only who runs the group may change its name and what it says about itself.
+    pub locked: bool,
+    /// Only who runs the group may put people in it.
+    pub admins_add: bool,
+}
+
+/// One change to a group, for everybody in it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GroupChange {
+    /// What the group is called.
+    Name(String),
+    /// What the group says about itself; nothing takes it away.
+    Description(String),
+    /// Put these people in the group.
+    Add(Vec<Jid>),
+    /// Put in the group whoever has this phone number (digits only, with the country code).
+    AddNumber(String),
+    /// Take these people out of the group.
+    Remove(Vec<Jid>),
+}
+
+/// Why a [`GroupChange`] did not hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GroupRefusal {
+    /// The group lets only who runs it do that, and this account does not.
+    NotAllowed,
+    /// The phone number is not on the service.
+    NoSuchNumber,
+    /// The person does not let themselves be put in groups by this account.
+    Private,
+    /// It could not be asked now, or the service did not take it.
+    Failed,
+}
+
+/// Something a company sells, as its catalog on the service shows it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CatalogItem {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    /// What it costs, written to be read ("R$ 49,90"); `None` when no price is set.
+    pub price: Option<String>,
+    /// The address anybody opens to see it.
+    pub url: Option<String>,
+    /// A small picture of it (JPEG, PNG or WebP), when one could be brought.
+    pub picture: Option<Vec<u8>>,
+    /// The company keeps it out of sight of its customers.
+    pub hidden: bool,
+    /// The service says there is none to sell now.
+    pub sold_out: bool,
+}
+
+impl std::fmt::Debug for CatalogItem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CatalogItem")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("picture", &self.picture.as_ref().map(Vec::len))
+            .finish_non_exhaustive()
+    }
+}
+
+/// Why a catalog could not be read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CatalogRefusal {
+    /// The service wants the account confirmed on the phone before it shows its catalog.
+    ConfirmOnPhone,
+    /// The service did not let this account read a catalog (it may not be a company's).
+    NotAllowed,
+    /// It could not be asked now, or the answer could not be read.
+    Failed,
 }
 
 /// The message a text answers, as it goes out with the answer.
@@ -361,11 +444,26 @@ pub enum Command {
         change: SettingChange,
         reply: oneshot::Sender<bool>,
     },
-    /// Ask who is in a group. `Err` when the server could not be asked. A text sent to
+    /// Ask the service for the history of the account's calls, received and placed.
+    /// Answered with [`Event::CallLog`], when the service keeps one to ask for; where
+    /// the history comes by itself (WhatsApp sends what the phone has), nothing is asked.
+    CallLog,
+    /// Ask who is in a group, and what it says about itself. `Err` when the server could not be asked. A text sent to
     /// a group with "@" and the digits of a member's address points at that member.
     GroupMembers {
         chat: Jid,
-        reply: oneshot::Sender<Result<Vec<GroupMember>, ()>>,
+        reply: oneshot::Sender<Result<GroupInfo, ()>>,
+    },
+    /// Change a group: its name, what it says about itself, who is in it. `reply` hears
+    /// whether the service took it. A new name comes as [`Event::GroupNames`] too.
+    ChangeGroup {
+        chat: Jid,
+        change: GroupChange,
+        reply: oneshot::Sender<Result<(), GroupRefusal>>,
+    },
+    /// Ask for what the account itself sells: the catalog of a company's account.
+    Catalog {
+        reply: oneshot::Sender<Result<Vec<CatalogItem>, CatalogRefusal>>,
     },
     /// Ask what the groups the account is in are called. Answered with
     /// [`Event::GroupNames`], when the server could be asked: one answer for all of them.
@@ -797,6 +895,10 @@ pub enum Event {
     /// Who is in a call of several people answered or placed here, whenever that changes.
     /// The account itself is not in the list.
     CallPeople { id: String, people: Vec<CallPerson> },
+    /// Calls of the account's history, received and placed, here or on another device:
+    /// some or all of them, newest or oldest first. A call told again replaces what was
+    /// told of it.
+    CallLog(Vec<zapspace_model::CallRecord>),
     /// Delivery or read receipts for messages we sent.
     /// `by` is whose device or eyes they reached, when that is told, and `at` when.
     Receipt { chat: Jid, ids: Vec<MessageId>, status: DeliveryStatus, by: Option<Jid>, at: Timestamp },
@@ -830,6 +932,9 @@ pub enum Event {
     /// [`Command::GroupNames`], or one that was just given another name. A group that
     /// has no chat yet is not given one by this.
     GroupNames(Vec<(Jid, String)>),
+    /// Every community the account has groups in, after [`Command::GroupNames`]: what was
+    /// kept before is replaced.
+    Communities(Vec<zapspace_model::Community>),
     /// A person's or a group's profile picture is no longer the one that was fetched.
     AvatarChanged(Jid),
     /// History sync progress, 0 to 100.

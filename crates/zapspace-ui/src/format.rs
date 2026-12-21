@@ -449,6 +449,40 @@ pub fn duration_text(millis: u32) -> String {
     if hours > 0 { format!("{hours}:{minutes:02}:{seconds:02}") } else { format!("{minutes}:{seconds:02}") }
 }
 
+/// What the history of calls says of a call, under the name: which way it went and how
+/// it ended, whether it had pictures, when, and how long it lasted. "Recebida · Hoje,
+/// 14:05 · 3:12", "Perdida · vídeo · Ontem, 09:10".
+pub fn call_line(call: &zapspace_model::CallRecord, clock: &Clock, now: Timestamp) -> String {
+    use zapspace_model::CallOutcome as How;
+    let how = match (call.outgoing, call.outcome) {
+        (false, How::Answered) => "Recebida",
+        (false, How::Missed | How::Cancelled) => "Perdida",
+        (true, How::Answered) => "Realizada",
+        (true, How::Missed) => "Não atendida",
+        (true, How::Cancelled) => "Cancelada",
+        (_, How::Declined) => "Recusada",
+        (_, How::Failed) => "Não completada",
+    };
+    let mut parts = vec![how.to_owned()];
+    if call.video {
+        parts.push("vídeo".to_owned());
+    }
+    if call.group {
+        parts.push("em grupo".to_owned());
+    }
+    parts.push(format!("{}, {}", clock.day_label(call.at, now), clock.hour_minute(call.at)));
+    if call.outcome == How::Answered && call.seconds > 0 {
+        parts.push(duration_text(call.seconds.saturating_mul(1000)));
+    }
+    parts.join(" · ")
+}
+
+/// A call that came and was not answered, which the history shows in red.
+pub fn call_missed(call: &zapspace_model::CallRecord) -> bool {
+    use zapspace_model::CallOutcome as How;
+    !call.outgoing && matches!(call.outcome, How::Missed | How::Cancelled)
+}
+
 /// What a document is, in a few letters, from its name or else its type: "PDF", "XLSX".
 pub fn file_type(name: Option<&str>, mime: &str) -> String {
     let extension = name.and_then(|name| name.rsplit_once('.')).map(|(_, extension)| extension).filter(|extension| {
@@ -1082,5 +1116,30 @@ mod tests {
         assert_eq!(named("ana@5511988887777 e @5511988887777abc"), Pointed::default());
         assert_eq!(name_mentions("@123456789012345678901", |_| Some("x".into())), Pointed::default());
         assert_eq!(named("é @5511988887777").text.as_deref(), Some("é @Bruno"));
+    }
+
+    #[test]
+    fn a_call_of_the_history_says_which_way_how_it_ended_when_and_how_long() {
+        use zapspace_model::{CallOutcome, CallRecord};
+        let clock = Clock::utc();
+        let now = Timestamp::from_secs(1_765_000_000);
+        let call = CallRecord {
+            id: "1".into(),
+            chat: Jid::new("5511912345678@s.whatsapp.net"),
+            outgoing: false,
+            video: false,
+            group: false,
+            at: Timestamp::from_secs(1_765_000_000 - 3600),
+            seconds: 192,
+            outcome: CallOutcome::Answered,
+        };
+        let hour = clock.hour_minute(call.at);
+        assert_eq!(call_line(&call, &clock, now), format!("Recebida · Hoje, {hour} · 3:12"));
+        let missed = CallRecord { outcome: CallOutcome::Missed, seconds: 0, video: true, ..call.clone() };
+        assert_eq!(call_line(&missed, &clock, now), format!("Perdida · vídeo · Hoje, {hour}"));
+        assert!(call_missed(&missed) && !call_missed(&call));
+        let unanswered = CallRecord { outgoing: true, ..missed };
+        assert!(call_line(&unanswered, &clock, now).starts_with("Não atendida"));
+        assert!(!call_missed(&unanswered), "a call placed that was not answered is not one missed");
     }
 }

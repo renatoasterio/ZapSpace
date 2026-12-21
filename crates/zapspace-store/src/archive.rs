@@ -6,9 +6,9 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, Row, TransactionBehavior, named_params, params};
 use zapspace_model::{
-    Change, Chat, ChatFilter, ChatFlags, ChatMeta, ContactInfo, Cursor, DeliveryStatus, Extra, Folder, FolderRules,
-    Jid, LinkPreview, MediaInfo, Message, MessageChange, MessageId, MessageKind, MessagePage, Once, Origin,
-    OutgoingMedia, Quote, Reaction, ReadTarget, SearchHit, SecretKey, StoredMessage, Timestamp, Unread,
+    CallOutcome, CallRecord, Change, Chat, ChatFilter, ChatFlags, ChatMeta, ContactInfo, Cursor, DeliveryStatus, Extra,
+    Folder, FolderRules, Jid, LinkPreview, MediaInfo, Message, MessageChange, MessageId, MessageKind, MessagePage,
+    Once, Origin, OutgoingMedia, Quote, Reaction, ReadTarget, SearchHit, SecretKey, StoredMessage, Timestamp, Unread,
 };
 use zeroize::Zeroizing;
 
@@ -1600,6 +1600,66 @@ impl Archive {
     pub fn stale_avatar(&self, jid: &Jid) -> Result<(), StoreError> {
         self.write().prepare_cached("UPDATE avatar SET checked = 0 WHERE jid = ?1")?.execute([jid.as_str()])?;
         Ok(())
+    }
+
+    /// Keeps these calls in the history. A call kept already, by its id, takes what is said
+    /// now, except that a call that was answered stays answered, with the longer of the two
+    /// durations: the phone's history and what was heard here may tell it differently.
+    pub fn put_calls(&self, calls: &[CallRecord]) -> Result<(), StoreError> {
+        if calls.is_empty() {
+            return Ok(());
+        }
+        let conn = self.write();
+        let tx = conn.unchecked_transaction()?;
+        {
+            let mut statement = tx.prepare_cached(
+                "INSERT INTO call (id, chat, outgoing, video, grp, at, seconds, outcome)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT (id) DO UPDATE SET
+                     chat = excluded.chat,
+                     outgoing = excluded.outgoing,
+                     video = call.video OR excluded.video,
+                     grp = call.grp OR excluded.grp,
+                     at = MIN(call.at, excluded.at),
+                     seconds = MAX(call.seconds, excluded.seconds),
+                     outcome = CASE WHEN call.outcome = 0 THEN 0 ELSE excluded.outcome END",
+            )?;
+            for call in calls.iter().filter(|call| !call.id.is_empty()) {
+                statement.execute(rusqlite::params![
+                    call.id,
+                    call.chat.as_str(),
+                    call.outgoing,
+                    call.video,
+                    call.group,
+                    call.at.as_millis(),
+                    call.seconds,
+                    call.outcome.code(),
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The calls of the history, newest first, at most `limit` of them.
+    pub fn calls(&self, limit: usize) -> Result<Vec<CallRecord>, StoreError> {
+        let conn = self.read();
+        let mut statement = conn.prepare_cached(
+            "SELECT id, chat, outgoing, video, grp, at, seconds, outcome FROM call ORDER BY at DESC LIMIT ?1",
+        )?;
+        let rows = statement.query_map([limit as i64], |row| {
+            Ok(CallRecord {
+                id: row.get(0)?,
+                chat: Jid::new(row.get::<_, String>(1)?),
+                outgoing: row.get(2)?,
+                video: row.get(3)?,
+                group: row.get(4)?,
+                at: Timestamp::from_millis(row.get(5)?),
+                seconds: row.get(6)?,
+                outcome: CallOutcome::from_code(row.get(7)?),
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     /// What people posted since `since`, oldest first (see [`Jid::is_status`]).
@@ -4312,5 +4372,38 @@ mod tests {
         // The planner starts from the partial index of pending messages and looks
         // each attachment up by its key: the same few rows as the text outbox.
         assert!(plan.contains("message_pending"), "scans the whole table: {plan}");
+    }
+
+    fn call(id: &str, at: i64, outcome: CallOutcome, seconds: u32) -> CallRecord {
+        CallRecord {
+            id: id.to_owned(),
+            chat: Jid::new(ALICE),
+            outgoing: false,
+            video: false,
+            group: false,
+            at: Timestamp::from_secs(at),
+            seconds,
+            outcome,
+        }
+    }
+
+    #[test]
+    fn calls_are_kept_once_by_id_and_read_newest_first() {
+        let (_dir, archive) = open_temp();
+        archive
+            .put_calls(&[call("A", 100, CallOutcome::Missed, 0), call("B", 200, CallOutcome::Answered, 30)])
+            .unwrap();
+        // The phone's history tells of A again, and of B with less time.
+        archive.put_calls(&[call("A", 100, CallOutcome::Missed, 0), call("B", 201, CallOutcome::Failed, 12)]).unwrap();
+        let kept = archive.calls(10).unwrap();
+        assert_eq!(kept.iter().map(|call| call.id.as_str()).collect::<Vec<_>>(), ["B", "A"]);
+        assert_eq!(
+            (kept[0].outcome, kept[0].seconds, kept[0].at),
+            (CallOutcome::Answered, 30, Timestamp::from_secs(200))
+        );
+        assert_eq!(archive.calls(1).unwrap().len(), 1);
+        // A call without an id cannot be told from the others: it is not kept.
+        archive.put_calls(&[call("", 300, CallOutcome::Missed, 0)]).unwrap();
+        assert_eq!(archive.calls(10).unwrap().len(), 2);
     }
 }

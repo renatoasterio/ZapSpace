@@ -271,6 +271,10 @@ const KINDS: &[EventKind] = &[
     EventKind::IncomingCall,
     EventKind::MissedCall,
     EventKind::CallEndedElsewhere,
+    // The phone's history of calls: what it had when this device was linked, and each
+    // call after that, placed or received anywhere.
+    EventKind::CallLogSync,
+    EventKind::CallLogHistory,
     EventKind::LabelEditUpdate,
     EventKind::LabelAssociationUpdate,
     EventKind::OfflineSyncCompleted,
@@ -852,6 +856,26 @@ impl Bridge {
                 lock(&self.ringing).remove(&call.call_id);
                 self.call(&call.call_id, &call.from, false, false, CallState::Over).await;
             }
+            WaEvent::CallLogSync(sync) => {
+                let me = client.pn().map(|jid| convert::jid(&jid));
+                let record =
+                    convert::call_record(&sync.record, Some(&sync.call_creator_jid), Some(sync.from_me), me.as_ref());
+                if let Some(record) = record {
+                    self.emit(Event::CallLog(vec![record])).await;
+                }
+            }
+            WaEvent::CallLogHistory(history) => {
+                let me = client.pn().map(|jid| convert::jid(&jid));
+                let record = convert::call_record(
+                    &history.record,
+                    history.call_creator_jid.as_ref(),
+                    history.from_me,
+                    me.as_ref(),
+                );
+                if let Some(record) = record {
+                    self.emit(Event::CallLog(vec![record])).await;
+                }
+            }
             _ => {}
         }
     }
@@ -1310,12 +1334,21 @@ async fn session(context: AccountContext, mut commands: mpsc::Receiver<Command>,
                         let _ = reply.send(account_settings(&client).await);
                     });
                 }
+                Some(Command::Catalog { reply }) => {
+                    let client = client.clone();
+                    tokio::spawn(async move {
+                        let _ = reply.send(own_catalog(&client).await);
+                    });
+                }
                 Some(Command::ChangeSetting { change, reply }) => {
                     let client = client.clone();
                     tokio::spawn(async move {
                         let _ = reply.send(change_setting(&client, change).await);
                     });
                 }
+                // WhatsApp sends the phone's history of calls by itself (see `CallLogSync`):
+                // there is nothing to ask for.
+                Some(Command::CallLog) => {}
                 Some(Command::GroupNames) => {
                     let (client, bridge) = (client.clone(), bridge.clone());
                     tokio::spawn(async move { group_names(&client, &bridge).await });
@@ -1323,7 +1356,22 @@ async fn session(context: AccountContext, mut commands: mpsc::Receiver<Command>,
                 Some(Command::GroupMembers { chat, reply }) => {
                     let client = client.clone();
                     tokio::spawn(async move {
-                        let _ = reply.send(group_members(&client, &chat).await);
+                        let _ = reply.send(group_info(&client, &chat).await);
+                    });
+                }
+                Some(Command::ChangeGroup { chat, change, reply }) => {
+                    let (client, bridge) = (client.clone(), bridge.clone());
+                    tokio::spawn(async move {
+                        let renamed = match &change {
+                            crate::GroupChange::Name(name) => Some(name.trim().to_owned()),
+                            _ => None,
+                        };
+                        let done = change_group(&client, &chat, change).await;
+                        // The server tells the other devices of the new name, not the one that gave it.
+                        if let (Ok(()), Some(name)) = (&done, renamed) {
+                            bridge.emit(Event::GroupNames(vec![(chat, name)])).await;
+                        }
+                        let _ = reply.send(done);
                     });
                 }
                 Some(Command::RejectCall { id }) => {
@@ -1679,7 +1727,7 @@ async fn deliver(client: &Client, bridge: &Bridge, chat: &Jid, message_id: &Mess
                 sleep(Duration::from_secs(u64::from(attempt) * 2)).await;
             }
             Ok(Err(error)) => {
-                warn!(%error, detail = ?error, "the text could not be sent");
+                warn!(%error, chain = %chain_of(&error), fresh, "the text could not be sent");
                 if refused_by_server(&error) {
                     why_refused(client, &to).await;
                 }
@@ -1865,7 +1913,10 @@ async fn deliver_media(
                 sleep(Duration::from_secs(u64::from(attempt) * 2)).await;
             }
             Ok(Err(error)) => {
-                warn!(%error, detail = ?error, "the attachment could not be sent");
+                warn!(%error, chain = %chain_of(&error), fresh, "the attachment could not be sent");
+                if audience.is_none() && refused_by_server(&error) {
+                    why_refused(client, &to).await;
+                }
                 return None;
             }
             Err(_) if attempt < SEND_ATTEMPTS => debug!(attempt, "sending took too long, trying again"),
@@ -2031,6 +2082,15 @@ enum Again {
 }
 
 fn again(error: &SendError) -> Again {
+    use whatsapp_rust::error::ErrorChainExt as _;
+    again_knowing(error, error.server_rejection().is_some())
+}
+
+/// [`again`], told whether a refusal of the server is somewhere behind the error. A send to
+/// a group asks its questions (who is in it, their devices, their keys) deep inside the
+/// library, and a refusal of one of them comes back wrapped as a failure of its own, with
+/// nothing on the outside that says the server was the one to refuse.
+fn again_knowing(error: &SendError, refused: bool) -> Again {
     use whatsapp_rust::request::IqError;
     match error {
         SendError::NotLoggedIn | SendError::Client(_) => Again::Wait,
@@ -2049,8 +2109,31 @@ fn again(error: &SendError) -> Again {
         SendError::Iq(IqError::ServerError { .. })
         | SendError::NoRecipientDevice(_)
         | SendError::PrimaryDeviceRejected(_) => Again::Fresh,
+        _ if refused => Again::Fresh,
         _ => Again::No,
     }
+}
+
+/// Every error behind a failed send, nearest first, for the log: the outermost one alone
+/// does not say which question the server refused.
+fn chain_of(error: &SendError) -> String {
+    use whatsapp_rust::error::ErrorChainExt as _;
+    let kind = match error {
+        SendError::Iq(_) => "iq",
+        SendError::Client(_) => "client",
+        SendError::Internal(_) => "internal",
+        SendError::NoRecipientDevice(_) => "no-device",
+        SendError::PrimaryDeviceRejected(_) => "primary-rejected",
+        _ => "other",
+    };
+    let mut told: Vec<String> = Vec::new();
+    for source in error.sources() {
+        let line = source.to_string();
+        if told.last() != Some(&line) {
+            told.push(line);
+        }
+    }
+    format!("{kind}: {}", told.join(" <- "))
 }
 
 /// Whether a send that failed with `error` is worth another attempt. Asking for the
@@ -2080,7 +2163,8 @@ fn send_options(id: &whatsapp_rust::MessageId, fresh: bool) -> SendOptions {
 /// The server answered one of the questions that come before a message goes out with an
 /// error of its own, which says a number and not which question it was.
 fn refused_by_server(error: &SendError) -> bool {
-    matches!(error, SendError::Iq(whatsapp_rust::request::IqError::ServerError { .. }))
+    use whatsapp_rust::error::ErrorChainExt as _;
+    error.server_rejection().is_some()
 }
 
 /// A message to a group was refused by the server before it went out. Sending to a group
@@ -2200,6 +2284,105 @@ async fn avatar(client: &Client, jid: &Jid) -> Result<Option<Vec<u8>>, ()> {
         return Err(());
     }
     Ok(Some(response.body).filter(|body| !body.is_empty() && body.len() <= AVATAR_MAX_BYTES))
+}
+
+// -- the catalog of a company ------------------------------------------------------------
+
+/// How long one page of a catalog is waited for, and a picture of it.
+const CATALOG_WAIT: Duration = Duration::from_secs(40);
+const CATALOG_PICTURE_WAIT: Duration = Duration::from_secs(15);
+/// How much of a catalog is read: the products of a page, the pages, and the side of the
+/// pictures asked for, in pixels.
+const CATALOG_PAGE: u32 = 50;
+const CATALOG_PAGES: usize = 6;
+const CATALOG_PICTURE_SIDE: u32 = 200;
+/// The pictures brought at the same time, and the biggest one kept, in bytes.
+const CATALOG_PICTURES_AT_ONCE: usize = 6;
+const CATALOG_PICTURE_BYTES: usize = 256 * 1024;
+
+/// What the account itself sells, with a small picture of each thing.
+async fn own_catalog(client: &Arc<Client>) -> Result<Vec<crate::CatalogItem>, crate::CatalogRefusal> {
+    use crate::CatalogRefusal as Refusal;
+    use whatsapp_rust::features::{BusinessError, CatalogOptions};
+    let Some(own) = client.pn() else {
+        return Err(Refusal::Failed);
+    };
+    let mut products = Vec::new();
+    let mut after: Option<String> = None;
+    for page in 0..CATALOG_PAGES {
+        let mut options = CatalogOptions::default()
+            .with_limit(CATALOG_PAGE)
+            .with_image_dimensions(CATALOG_PICTURE_SIDE, CATALOG_PICTURE_SIDE);
+        if let Some(after) = after.take() {
+            options = options.with_after(after);
+        }
+        let found = match timeout(CATALOG_WAIT, client.business().get_catalog(&own, &options)).await {
+            Ok(Ok(found)) => found,
+            Ok(Err(error)) => {
+                // Said aloud: this is how a catalog that does not open is understood later.
+                warn!(%error, page, "the catalog of the account could not be read");
+                if page > 0 {
+                    break;
+                }
+                return Err(match error {
+                    BusinessError::CatalogOwnerRecoveryRequired => Refusal::ConfirmOnPhone,
+                    BusinessError::OwnCatalogUnsupported
+                    | BusinessError::CatalogOwnerAuthentication { .. }
+                    | BusinessError::CatalogGraphQl { .. } => Refusal::NotAllowed,
+                    _ => Refusal::Failed,
+                });
+            }
+            Err(_) => {
+                warn!(page, "reading the catalog of the account took too long");
+                if page > 0 {
+                    break;
+                }
+                return Err(Refusal::Failed);
+            }
+        };
+        let read = found.products.len();
+        products.extend(found.products);
+        after = found.after_cursor.filter(|cursor| !cursor.is_empty() && read > 0);
+        if after.is_none() {
+            break;
+        }
+    }
+    info!(products = products.len(), "read the catalog of the account");
+
+    let addresses: Vec<Option<String>> = products
+        .iter()
+        .map(|product| {
+            let image = product.images.first()?;
+            image.request_image_url.clone().or_else(|| image.original_image_url.clone())
+        })
+        .collect();
+    let mut pictures: Vec<Option<Vec<u8>>> = vec![None; products.len()];
+    let wanted: Vec<(usize, String)> =
+        addresses.into_iter().enumerate().filter_map(|(index, url)| Some((index, url?))).collect();
+    for batch in wanted.chunks(CATALOG_PICTURES_AT_ONCE) {
+        let mut tasks = tokio::task::JoinSet::new();
+        for (index, url) in batch.iter().cloned() {
+            let client = client.clone();
+            tasks.spawn(async move { (index, catalog_picture(&client, url).await) });
+        }
+        while let Some(done) = tasks.join_next().await {
+            if let Ok((index, picture)) = done {
+                pictures[index] = picture;
+            }
+        }
+    }
+    Ok(products.iter().zip(pictures).map(|(product, picture)| convert::catalog_item(product, picture)).collect())
+}
+
+/// The picture of something in a catalog, from the address the service gave for it.
+async fn catalog_picture(client: &Client, url: String) -> Option<Vec<u8>> {
+    if !url.starts_with("https://") {
+        return None;
+    }
+    let response =
+        timeout(CATALOG_PICTURE_WAIT, client.http_client().execute(HttpRequest::get(url))).await.ok()?.ok()?;
+    (response.status_code == 200 && !response.body.is_empty() && response.body.len() <= CATALOG_PICTURE_BYTES)
+        .then_some(response.body)
 }
 
 // -- presence and read receipts ---------------------------------------------------------
@@ -2510,6 +2693,7 @@ async fn group_names(client: &Client, bridge: &Bridge) {
                     if !names.is_empty() {
                         bridge.emit(Event::GroupNames(names)).await;
                     }
+                    bridge.emit(Event::Communities(communities(&groups))).await;
                 }
                 Ok(Err(error)) => debug!(%error, "what the groups are called could not be asked"),
                 Err(_) => debug!("asking what the groups are called took too long"),
@@ -2524,8 +2708,41 @@ async fn group_names(client: &Client, bridge: &Bridge) {
     }
 }
 
-/// Who is in a group, as the server tells it now.
-async fn group_members(client: &Client, chat: &Jid) -> Result<Vec<crate::GroupMember>, ()> {
+/// The communities among the groups the account is in, each with its groups: the one for
+/// announcements first, then the others by name.
+fn communities(groups: &[whatsapp_rust::GroupOverview]) -> Vec<zapspace_model::Community> {
+    use zapspace_model::{Community, CommunityGroup};
+    let named = |group: &whatsapp_rust::GroupOverview| {
+        group.subject.as_deref().map(str::trim).filter(|name| !name.is_empty()).map(str::to_owned)
+    };
+    let mut found: Vec<Community> = Vec::new();
+    for group in groups {
+        let Some(parent) = group.parent_group_jid() else {
+            continue;
+        };
+        let parent = convert::jid(parent);
+        let at = found.iter().position(|community| community.jid == parent).unwrap_or_else(|| {
+            let name = groups.iter().find(|other| convert::jid(&other.id) == parent).and_then(named);
+            found.push(Community { jid: parent.clone(), name, groups: Vec::new() });
+            found.len() - 1
+        });
+        found[at].groups.push(CommunityGroup {
+            jid: convert::jid(&group.id),
+            name: named(group),
+            announcements: group.is_default_sub_group(),
+        });
+    }
+    for community in &mut found {
+        community
+            .groups
+            .sort_by_cached_key(|group| (!group.announcements, group.name.clone().unwrap_or_default().to_lowercase()));
+    }
+    found.sort_by_cached_key(|community| community.name.clone().unwrap_or_default().to_lowercase());
+    found
+}
+
+/// Who is in a group and what it says about itself, as the server tells it now.
+async fn group_info(client: &Client, chat: &Jid) -> Result<crate::GroupInfo, ()> {
     let group = convert::wa_jid(chat).filter(|_| chat.is_group()).ok_or(())?;
     let known = timeout(NUMBER_WAIT, client.groups().fetch_metadata(&group))
         .await
@@ -2533,7 +2750,7 @@ async fn group_members(client: &Client, chat: &Jid) -> Result<Vec<crate::GroupMe
         .map_err(|error| debug!(%error, "who is in a group could not be asked"))?;
     let own = own_addresses(client);
     let is_own = |address: &whatsapp_rust::Jid| own.iter().any(|mine| mine.user == address.user);
-    Ok(known
+    let members = known
         .participants
         .iter()
         .map(|member| {
@@ -2547,9 +2764,107 @@ async fn group_members(client: &Client, chat: &Jid) -> Result<Vec<crate::GroupMe
                 .as_ref()
                 .map(|number| number.user.to_string())
                 .or_else(|| jid.as_str().ends_with("@s.whatsapp.net").then(|| jid.user().to_owned()));
-            crate::GroupMember { jid, phone, hushed }
+            crate::GroupMember { jid, phone, hushed, admin: member.is_admin(), own: me }
         })
-        .collect())
+        .collect();
+    Ok(crate::GroupInfo {
+        members,
+        description: known.description.as_deref().map(str::trim).filter(|text| !text.is_empty()).map(str::to_owned),
+        locked: known.is_locked,
+        admins_add: known.member_add_mode != Some(whatsapp_rust::MemberAddMode::AllMemberAdd),
+    })
+}
+
+/// Who is in a group, as the server tells it now.
+async fn group_members(client: &Client, chat: &Jid) -> Result<Vec<crate::GroupMember>, ()> {
+    group_info(client, chat).await.map(|group| group.members)
+}
+
+/// What the server says when a person does not let this account put them in groups.
+const ADD_PRIVATE: &str = "403";
+/// What it says when the account may not do what it asked of a group.
+const NOT_ADMIN: u16 = 403;
+
+/// Changes a group on WhatsApp, for everybody in it.
+async fn change_group(client: &Client, chat: &Jid, change: crate::GroupChange) -> Result<(), crate::GroupRefusal> {
+    use crate::{GroupChange, GroupRefusal};
+    use whatsapp_rust::{GroupDescription, GroupError, GroupSubject, PreviousDescription};
+    let group = convert::wa_jid(chat).filter(|_| chat.is_group()).ok_or(GroupRefusal::Failed)?;
+    let refused = |error: GroupError| {
+        debug!(%error, "a group could not be changed");
+        match error {
+            GroupError::Iq(whatsapp_rust::IqError::ServerError { code: NOT_ADMIN, .. }) => GroupRefusal::NotAllowed,
+            _ => GroupRefusal::Failed,
+        }
+    };
+    let slow = |_| {
+        debug!("changing a group took too long");
+        GroupRefusal::Failed
+    };
+    let people = |jids: &[Jid]| -> Vec<whatsapp_rust::Jid> { jids.iter().filter_map(convert::wa_jid).collect() };
+    // Each person is answered for apart: one refusal is the refusal of the whole, as only
+    // one person is put in or taken out at a time from the window.
+    let each = |answers: Vec<whatsapp_rust::ParticipantChangeResponse>| match answers
+        .iter()
+        .find(|answer| !answer.is_ok())
+    {
+        None => Ok(()),
+        Some(answer) => {
+            debug!(error = ?answer.error, "the server refused somebody of a group");
+            Err(if answer.error.as_deref() == Some(ADD_PRIVATE) { GroupRefusal::Private } else { GroupRefusal::Failed })
+        }
+    };
+    match change {
+        GroupChange::Name(name) => {
+            let subject = GroupSubject::new(name.trim()).map_err(|_| GroupRefusal::Failed)?;
+            timeout(NUMBER_WAIT, client.groups().set_subject(group, subject)).await.map_err(slow)?.map_err(refused)
+        }
+        GroupChange::Description(text) => {
+            let text = text.trim();
+            let description = match text.is_empty() {
+                true => None,
+                false => Some(GroupDescription::new(text).map_err(|_| GroupRefusal::Failed)?),
+            };
+            timeout(NUMBER_WAIT, client.groups().set_description(group, description, PreviousDescription::Resolve))
+                .await
+                .map_err(slow)?
+                .map_err(refused)
+        }
+        GroupChange::Add(jids) => {
+            let people = people(&jids);
+            if people.is_empty() {
+                return Err(GroupRefusal::Failed);
+            }
+            each(
+                timeout(NUMBER_WAIT, client.groups().add_participants(group, &people))
+                    .await
+                    .map_err(slow)?
+                    .map_err(refused)?,
+            )
+        }
+        GroupChange::AddNumber(phone) => {
+            let found = find_number(client, &phone).await.map_err(|()| GroupRefusal::Failed)?;
+            let person = found.as_ref().and_then(convert::wa_jid).ok_or(GroupRefusal::NoSuchNumber)?;
+            each(
+                timeout(NUMBER_WAIT, client.groups().add_participants(group, &[person]))
+                    .await
+                    .map_err(slow)?
+                    .map_err(refused)?,
+            )
+        }
+        GroupChange::Remove(jids) => {
+            let people = people(&jids);
+            if people.is_empty() {
+                return Err(GroupRefusal::Failed);
+            }
+            each(
+                timeout(NUMBER_WAIT, client.groups().remove_participants(group, &people))
+                    .await
+                    .map_err(slow)?
+                    .map_err(refused)?,
+            )
+        }
+    }
 }
 
 /// The runs of digits a text points at people with: "@" and 5 to 20 digits, as a word.
@@ -2857,7 +3172,7 @@ async fn mark_opened(client: &Client, chat: &Jid, message: &ReadTarget) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Again, again, answered, pointed_digits, send_options, tries_again, upright_turns};
+    use super::{Again, again, again_knowing, answered, pointed_digits, send_options, tries_again, upright_turns};
 
     /// The library hands over only the kinds it was asked for: what is seen once and
     /// stayed on the phone comes as one of them, and unasked it would never be shown.
@@ -2897,6 +3212,13 @@ mod tests {
 
         let refused = SendError::PrimaryDeviceRejected(PrimaryDeviceRejected::new(400));
         assert_eq!(again(&refused), Again::Fresh);
+
+        // A refusal of the server that comes wrapped, as the ones of a send to a group do:
+        // tried once more with everything asked for again, and not given up on at once.
+        let wrapped = || SendError::Internal("received a server error response: code=400".into());
+        assert_eq!(again(&wrapped()), Again::No, "nothing behind it says the server refused");
+        assert_eq!(again_knowing(&wrapped(), true), Again::Fresh);
+        assert_eq!(again_knowing(&SendError::NotLoggedIn, true), Again::Wait, "the connection comes first");
         let mut fresh = false;
         assert!(tries_again(&refused, &mut fresh), "once, with the devices asked for again");
         assert!(fresh);

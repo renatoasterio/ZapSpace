@@ -85,6 +85,8 @@ const NAMELESS_AT_ONCE: usize = 200;
 
 /// Set in the archive once the address book was asked for, so that it is asked once.
 const ADDRESS_BOOK_ASKED: &str = "contacts.address_book_asked";
+/// Where the communities the account has groups in are kept, as [`zapspace_model::Community::encode`] writes them.
+const COMMUNITIES: &str = "groups.communities";
 
 /// The profile pictures waiting to be asked for, one at a time.
 #[derive(Default)]
@@ -302,8 +304,17 @@ pub(crate) enum Cmd {
     GroupMembers {
         chat: Jid,
     },
+    /// Ask the service for the history of calls.
+    CallLog,
+    /// Change a group: its name, what it says about itself, who is in it.
+    ChangeGroup {
+        chat: Jid,
+        change: zapspace_wa::GroupChange,
+    },
     /// Ask what the account is set to on WhatsApp.
     Settings,
+    /// Ask for what the account itself sells.
+    Catalog,
     /// Change one of those settings.
     ChangeSetting {
         change: zapspace_wa::SettingChange,
@@ -684,6 +695,12 @@ impl AccountHandle {
         let _ = self.commands.send(Cmd::FindNumber { phone: phone.to_owned() });
     }
 
+    /// Asks the service for what the account itself sells, when it is a company's;
+    /// [`Event::Catalog`] brings the answer.
+    pub fn ask_catalog(&self) {
+        let _ = self.commands.send(Cmd::Catalog);
+    }
+
     /// Asks the server what the account is set to on WhatsApp (privacy, who is blocked, the
     /// name and the line about itself); [`Event::Settings`] brings the answer.
     pub fn ask_settings(&self) {
@@ -701,6 +718,21 @@ impl AccountHandle {
     /// sent to the group with "@" and the digits of a member's address points at them.
     pub fn ask_group_members(&self, chat: &Jid) {
         let _ = self.commands.send(Cmd::GroupMembers { chat: chat.clone() });
+    }
+
+    /// Asks the service for the account's history of calls, received and placed, when it
+    /// keeps one to ask for. What comes is kept in the archive (see `Archive::calls`), and
+    /// [`Event::CallsChanged`] says so; calls heard here are kept as they end.
+    pub fn ask_call_log(&self) {
+        let _ = self.commands.send(Cmd::CallLog);
+    }
+
+    /// Changes a group on the service, for everybody in it: what it is called, what it says
+    /// about itself, who is in it. When the service takes it, [`Event::GroupMembers`] brings
+    /// the group as it is now; otherwise nothing changes and [`Event::GroupNotChanged`]
+    /// says why.
+    pub fn change_group(&self, chat: &Jid, change: zapspace_wa::GroupChange) {
+        let _ = self.commands.send(Cmd::ChangeGroup { chat: chat.clone(), change });
     }
 
     /// Pins a chat to the top of the list, or lets it go. A pin is kept in this app only,
@@ -770,6 +802,12 @@ impl AccountHandle {
     /// [`Event::FoldersChanged`]; [`Event::FolderRefused`] says when it did not.
     pub fn change_folder(&self, change: FolderChange) {
         let _ = self.commands.send(Cmd::Folder(change));
+    }
+
+    /// The communities the account has groups in, as they were last told.
+    pub fn communities(&self) -> Vec<zapspace_model::Community> {
+        let kept = self.archive().meta(COMMUNITIES).ok().flatten().unwrap_or_default();
+        zapspace_model::Community::decode(&kept)
     }
 
     /// The account's folders as they were last told, in order.
@@ -912,6 +950,9 @@ pub(crate) struct Actor {
     /// number: one person has one chat, kept under the number. Read from the archive
     /// when the first event arrives.
     pub(crate) homes: Option<HashMap<Jid, Jid>>,
+    /// The calls heard of while they ring or go on, until they end and are kept in the
+    /// history: what is known of each, and when its two sides got connected.
+    pub(crate) calls: HashMap<String, (zapspace_model::CallRecord, Option<Instant>)>,
 }
 
 /// State of the session that is running right now.
@@ -1053,7 +1094,11 @@ impl Actor {
                 Some(Cmd::StatusReach) => self.status_reach(None),
                 Some(Cmd::FindNumber { phone }) => self.number_found(phone, Err(())),
                 Some(Cmd::GroupMembers { chat }) => self.group_members(None, chat),
+                // Without the account online there is nobody to ask: the history kept here is what there is.
+                Some(Cmd::CallLog) => {}
+                Some(Cmd::ChangeGroup { chat, change }) => self.change_group(None, chat, change),
                 Some(Cmd::Settings) => self.settings(None),
+                Some(Cmd::Catalog) => self.catalog(None),
                 Some(Cmd::ChangeSetting { change }) => self.change_setting(None, change),
                 Some(Cmd::SetChat { meta }) => self.refuse_chat(meta.jid),
                 Some(Cmd::Folder(_)) => self.refuse_folder(),
@@ -1117,7 +1162,11 @@ impl Actor {
                     Some(Cmd::Avatar { jid }) => self.want_avatar(None, jid),
                     Some(Cmd::StatusReach) => self.status_reach(None), Some(Cmd::FindNumber { phone }) => self.number_found(phone, Err(())),
                 Some(Cmd::GroupMembers { chat }) => self.group_members(None, chat),
+                // Without the account online there is nobody to ask: the history kept here is what there is.
+                Some(Cmd::CallLog) => {}
+                Some(Cmd::ChangeGroup { chat, change }) => self.change_group(None, chat, change),
                 Some(Cmd::Settings) => self.settings(None),
+                Some(Cmd::Catalog) => self.catalog(None),
                 Some(Cmd::ChangeSetting { change }) => self.change_setting(None, change),
                     Some(Cmd::SetChat { meta }) => self.refuse_chat(meta.jid),
                     Some(Cmd::Folder(_)) => self.refuse_folder(),
@@ -1300,8 +1349,22 @@ impl Actor {
                 self.group_members(Some(live), chat);
                 None
             }
+            Cmd::ChangeGroup { chat, change } => {
+                self.change_group(Some(live), chat, change);
+                None
+            }
+            Cmd::CallLog => {
+                if live.online {
+                    let _ = live.commands.try_send(Command::CallLog);
+                }
+                None
+            }
             Cmd::Settings => {
                 self.settings(Some(live));
+                None
+            }
+            Cmd::Catalog => {
+                self.catalog(Some(live));
                 None
             }
             Cmd::ChangeSetting { change } => {
@@ -1865,6 +1928,7 @@ impl Actor {
                 }
             }
             WaEvent::Call(call) => self.at_home(&mut call.from),
+            WaEvent::CallLog(calls) => calls.iter_mut().for_each(|call| self.at_home(&mut call.chat)),
             WaEvent::CallPeople { people, .. } => people.iter_mut().for_each(|person| self.at_home(&mut person.who)),
             WaEvent::Changes { changes, .. } => changes.iter_mut().for_each(|change| self.at_home(&mut change.chat)),
             WaEvent::Receipt { chat, .. } => self.at_home(chat),
@@ -1891,12 +1955,17 @@ impl Actor {
             }
             WaEvent::Chats(metas) => self.on_chats(metas).await,
             WaEvent::Folders(folders) => self.on_folders(folders).await,
-            WaEvent::Call(call) => self.shared.emit(Event::Call { account: self.shared.id, call }),
+            WaEvent::Call(call) => {
+                self.hear_call(&call).await;
+                self.shared.emit(Event::Call { account: self.shared.id, call });
+            }
+            WaEvent::CallLog(calls) => self.keep_calls(calls).await,
             WaEvent::CallPeople { id, people } => {
                 self.shared.emit(Event::CallPeople { account: self.shared.id, id, people });
             }
             WaEvent::Contacts(contacts) => self.on_contacts(contacts).await,
             WaEvent::GroupNames(names) => self.on_group_names(names).await,
+            WaEvent::Communities(communities) => self.on_communities(communities).await,
             WaEvent::AvatarChanged(jid) => self.on_avatar_changed(jid).await,
             WaEvent::Receipt { chat, ids, status, by, at } => {
                 if let Some(by) = by {
@@ -2094,6 +2163,23 @@ impl Actor {
     }
 
     /// Stores what groups are called and tells the UI about the ones it was news for.
+    /// Keeps which communities the account has groups in, and tells the UI when it was news.
+    async fn on_communities(&mut self, communities: Vec<zapspace_model::Community>) {
+        let told = zapspace_model::Community::encode(&communities);
+        let result = self
+            .blocking(move |archive| {
+                let news = archive.meta(COMMUNITIES)?.unwrap_or_default() != told;
+                if news {
+                    archive.set_meta(COMMUNITIES, &told)?;
+                }
+                Ok(news)
+            })
+            .await;
+        if self.checked(result) == Some(true) {
+            self.shared.emit(Event::CommunitiesChanged { account: self.shared.id });
+        }
+    }
+
     async fn on_group_names(&mut self, names: Vec<(Jid, String)>) {
         let result = self.blocking(move |archive| archive.name_groups(&names)).await;
         if let Some(chats) = self.checked(result).filter(|chats| !chats.is_empty()) {
@@ -2238,6 +2324,65 @@ impl Actor {
 
     /// The picture of a person or a group changed: the one kept is due for another
     /// look, which happens when the UI wants it again.
+    /// Follows a call as it rings, goes on and ends; once it ends, it is kept in the history.
+    async fn hear_call(&mut self, notice: &zapspace_wa::CallNotice) {
+        use zapspace_model::{CallOutcome, CallRecord};
+        use zapspace_wa::CallState;
+        if notice.id.is_empty() {
+            return;
+        }
+        let fresh = |outgoing: bool, outcome: CallOutcome| CallRecord {
+            id: notice.id.clone(),
+            chat: notice.from.clone(),
+            outgoing,
+            video: notice.video,
+            group: notice.group,
+            at: Timestamp::now(),
+            seconds: 0,
+            outcome,
+        };
+        let entry = match notice.state {
+            CallState::Ringing => fresh(false, CallOutcome::Missed),
+            CallState::Calling => fresh(true, CallOutcome::Cancelled),
+            // A call that ended without having been heard ringing here: the phone's
+            // history tells of it.
+            _ => match self.calls.get(&notice.id) {
+                Some((call, _)) => call.clone(),
+                None => return,
+            },
+        };
+        let (call, connected) = self.calls.entry(notice.id.clone()).or_insert((entry, None));
+        call.video |= notice.video;
+        call.group |= notice.group;
+        match notice.state {
+            CallState::Ringing | CallState::Calling => return,
+            CallState::Live => {
+                call.outcome = CallOutcome::Answered;
+                connected.get_or_insert_with(Instant::now);
+                return;
+            }
+            CallState::Missed => call.outcome = CallOutcome::Missed,
+            CallState::Failed if connected.is_none() => call.outcome = CallOutcome::Failed,
+            CallState::Over | CallState::Failed => {}
+        }
+        if let Some(since) = connected {
+            call.seconds = u32::try_from(since.elapsed().as_secs()).unwrap_or(u32::MAX);
+        }
+        let Some((call, _)) = self.calls.remove(&notice.id) else { return };
+        self.keep_calls(vec![call]).await;
+    }
+
+    /// Keeps calls in the history, and says so.
+    async fn keep_calls(&mut self, calls: Vec<zapspace_model::CallRecord>) {
+        if calls.is_empty() {
+            return;
+        }
+        let result = self.blocking(move |archive| archive.put_calls(&calls)).await;
+        if self.checked(result).is_some() {
+            self.shared.emit(Event::CallsChanged { account: self.shared.id });
+        }
+    }
+
     async fn on_avatar_changed(&mut self, jid: Jid) {
         let subject = jid.clone();
         let result = self.blocking(move |archive| archive.stale_avatar(&subject)).await;
@@ -2618,6 +2763,22 @@ impl Actor {
         });
     }
 
+    /// Asks the service for what the account sells, on the side.
+    fn catalog(&self, live: Option<&mut Live>) {
+        use zapspace_wa::CatalogRefusal;
+        let shared = self.shared.clone();
+        let (reply, answer) = oneshot::channel();
+        let asked = live.is_some_and(|live| live.online && live.commands.try_send(Command::Catalog { reply }).is_ok());
+        if !asked {
+            shared.emit(Event::Catalog { account: shared.id, catalog: Err(CatalogRefusal::Failed) });
+            return;
+        }
+        tokio::spawn(async move {
+            let catalog = answer.await.unwrap_or(Err(CatalogRefusal::Failed));
+            shared.emit(Event::Catalog { account: shared.id, catalog });
+        });
+    }
+
     /// Changes one setting on the server, on the side, and reads them all again when it is taken.
     fn change_setting(&self, live: Option<&mut Live>, change: zapspace_wa::SettingChange) {
         let shared = self.shared.clone();
@@ -2643,6 +2804,34 @@ impl Actor {
         });
     }
 
+    /// Changes a group on the server, on the side, and reads it again when the change is taken.
+    fn change_group(&self, live: Option<&mut Live>, chat: Jid, change: zapspace_wa::GroupChange) {
+        use zapspace_wa::GroupRefusal;
+        let shared = self.shared.clone();
+        let Some(commands) = live.filter(|live| live.online).map(|live| live.commands.clone()) else {
+            shared.emit(Event::GroupNotChanged { account: shared.id, chat, reason: GroupRefusal::Failed });
+            return;
+        };
+        tokio::spawn(async move {
+            let (reply, answer) = oneshot::channel();
+            let command = Command::ChangeGroup { chat: chat.clone(), change, reply };
+            let done = match commands.send(command).await {
+                Ok(()) => answer.await.unwrap_or(Err(GroupRefusal::Failed)),
+                Err(_) => Err(GroupRefusal::Failed),
+            };
+            if let Err(reason) = done {
+                shared.emit(Event::GroupNotChanged { account: shared.id, chat, reason });
+                return;
+            }
+            let (reply, answer) = oneshot::channel();
+            let group = match commands.send(Command::GroupMembers { chat: chat.clone(), reply }).await {
+                Ok(()) => answer.await.unwrap_or(Err(())).ok(),
+                Err(_) => None,
+            };
+            shared.emit(Event::GroupMembers { account: shared.id, chat, group });
+        });
+    }
+
     /// Asks the server who is in a group, on the side; nobody can say with the account away.
     fn group_members(&self, live: Option<&mut Live>, chat: Jid) {
         let shared = self.shared.clone();
@@ -2651,12 +2840,12 @@ impl Actor {
             live.online && live.commands.try_send(Command::GroupMembers { chat: chat.clone(), reply }).is_ok()
         });
         if !asked {
-            shared.emit(Event::GroupMembers { account: shared.id, chat, members: None });
+            shared.emit(Event::GroupMembers { account: shared.id, chat, group: None });
             return;
         }
         tokio::spawn(async move {
-            let members = answer.await.unwrap_or(Err(())).ok();
-            shared.emit(Event::GroupMembers { account: shared.id, chat, members });
+            let group = answer.await.unwrap_or(Err(())).ok();
+            shared.emit(Event::GroupMembers { account: shared.id, chat, group });
         });
     }
 

@@ -8,10 +8,13 @@
 //! and after it in the chat, without closing the viewer; the top says which one of how
 //! many is on show.
 //!
-//! A right click on what is on show opens its menu: copy the picture, as a picture, for
-//! other programs (Command-C does the same), send the message it came in on to other
-//! chats, or save the file, in the Downloads folder or where the user says. The top has
-//! the two ways of saving too.
+//! A right click on what is on show opens its menu, which does what the menu of its message
+//! does in the conversation, without going back there: answer it with an emoji or with
+//! words, send it on to other chats, go to where it is in the conversation, see who it
+//! reached, delete it. It also copies the picture, as a picture, for other programs
+//! (Command-C does the same), takes it to the editor to be cropped and drawn on and sent
+//! from there, and saves the file, in the Downloads folder or where the user says. The top
+//! has the two ways of saving too.
 //!
 //! It covers the window until it is closed: with Escape, with its button, or with a click
 //! beside the picture. The picture is one texture, made when the file is opened and dropped
@@ -23,15 +26,16 @@ use eframe::egui::{
     self, Align, Align2, Color32, ColorImage, Context, Key, Layout, Rect, Sense, TextureHandle, TextureOptions, Ui,
     UiBuilder, pos2, vec2,
 };
-use zapspace_model::Message;
+use zapspace_model::{Message, MessageId, Timestamp};
 
+use super::conversation::{QUICK_REACTIONS, Reacted, emoji_row};
 use super::icons::{self, Icon};
 use super::{menu, paint};
 use crate::film::Film;
 use crate::fonts;
 use crate::open::{MediaKey, Want};
 use crate::state::Model;
-use crate::theme::Palette;
+use crate::theme::{Palette, account_color};
 
 const BACKDROP: Color32 = Color32::from_rgb(0x0a, 0x0f, 0x12);
 const INK: Color32 = Color32::from_rgb(0xe9, 0xed, 0xef);
@@ -42,7 +46,7 @@ const MARGIN: f32 = 24.0;
 const CONTROLS: f32 = 44.0;
 /// How far an arrow key moves a film.
 const STEP_MS: u32 = 5_000;
-/// How long the top says the picture was copied.
+/// How long the top says the picture was copied, or its message answered.
 const COPIED_FOR: std::time::Duration = std::time::Duration::from_millis(1_800);
 
 /// What the viewer keeps between frames: the picture, as the graphics card has it.
@@ -51,10 +55,12 @@ pub struct State {
     shown: Option<(MediaKey, TextureHandle)>,
     /// The pixels of the texture, for the clipboard.
     pixels: Option<(MediaKey, Arc<ColorImage>)>,
-    /// The message of what is on show, when it can be sent on to other chats.
-    forwardable: Option<(MediaKey, Option<Message>)>,
-    /// When the picture was last copied: the top says so for a moment.
+    /// The message of what is on show, when its menu can act on it.
+    forwardable: Option<(MediaKey, Option<About>)>,
+    /// When the picture was last copied, or its message answered with an emoji: the top
+    /// says so for a moment, in the words of `told`.
     copied_at: Option<std::time::Instant>,
+    told: &'static str,
     film: Option<(MediaKey, Film)>,
     /// Where the next helper starts the film: one that ended is moved by starting it anew.
     resume_at: u32,
@@ -66,26 +72,74 @@ pub struct State {
     place: Option<(MediaKey, (u64, u64))>,
 }
 
+/// What the menu needs to know of the message on show.
+#[derive(Clone)]
+struct About {
+    message: Message,
+    /// It is among the messages the conversation has read: it can be answered from here.
+    loaded: bool,
+    /// The emoji this account answered it with.
+    mine: Option<String>,
+    /// The colour of the account it is in.
+    accent: Color32,
+}
+
+/// The message on show, when it is one of the chat on screen that reached the server.
+fn about(model: &Model) -> Option<About> {
+    let message = model.viewed_forwardable()?;
+    let account = model.opened.viewer.as_ref()?.key.account;
+    let row = model.thread.as_ref().and_then(|thread| thread.rows().iter().find(|row| row.message.id == message.id));
+    let mine = row.and_then(|row| row.reactions.iter().find(|given| given.mine)).map(|given| given.emoji.clone());
+    let color = model.tabs.iter().find(|tab| tab.handle.id() == account)?.profile.color;
+    Some(About { loaded: row.is_some(), mine, accent: account_color(color), message })
+}
+
 enum Outcome {
     Stay,
     Close,
     Save,
     SaveAs,
     Forward(Box<Message>),
+    /// Answer the message with an emoji, or take the answer back.
+    React(MessageId, Option<&'static str>),
+    /// The whole list of emojis, to answer it with one.
+    Emojis(MessageId),
+    Reply(MessageId),
+    /// Show it where it is in the conversation.
+    Goto(MessageId),
+    /// Who it reached.
+    Reached(MessageId),
+    Revoke(MessageId),
+    Remove(MessageId),
+    /// Take the picture to the editor.
+    Edit,
 }
 
-/// Shows what is open, if anything. Returns the message to send on to other chats, when
-/// its menu asked for that: the viewer is closed then, for the sheet that does it.
-pub fn show(ctx: &Context, model: &mut Model, state: &mut State) -> Option<Message> {
+/// What the window does next, when the menu of what was on show asked for something the
+/// viewer does not do itself. The viewer is closed by then.
+pub enum Asked {
+    /// The list of chats, to send the message on to some of them.
+    Forward(Box<Message>),
+    /// The whole list of emojis, to answer the message with one.
+    Emojis(MessageId),
+    /// The next text answers the message: the box where it is written takes the keys.
+    Reply,
+}
+
+/// Shows what is open, if anything. Returns what its menu asked of the window, if anything:
+/// the viewer is closed then, for the sheet or the box that does it.
+pub fn show(ctx: &Context, model: &mut Model, state: &mut State) -> Option<Asked> {
     let quiet = model.opened.quiet;
     let on_show = model.opened.viewer.as_ref().map(|viewer| viewer.key.clone());
     if state.place.as_ref().map(|(key, _)| key) != on_show.as_ref() {
         state.place = on_show.clone().zip(model.viewed_place());
     }
     if state.forwardable.as_ref().map(|(key, _)| key) != on_show.as_ref() {
-        state.forwardable = on_show.map(|key| (key, model.viewed_forwardable()));
+        state.forwardable = on_show.map(|key| (key, about(model)));
     }
-    let forwardable = state.forwardable.as_ref().and_then(|(_, message)| message.clone());
+    let about = state.forwardable.as_ref().and_then(|(_, about)| about.clone());
+    let can_edit = model.can_edit_viewed();
+    let now = Timestamp::now();
     let (place, total) = state.place.as_ref().map_or((0, 0), |(_, place)| *place);
     let (has_older, has_newer) = (place > 1, place < total);
     let mut step: Option<bool> = None;
@@ -148,6 +202,7 @@ pub fn show(ctx: &Context, model: &mut Model, state: &mut State) -> Option<Messa
     let palette = Palette::of(ctx.global_style().visuals.dark_mode);
     let mut copy = false;
     let copied = state.copied_at.filter(|at| at.elapsed() < COPIED_FOR);
+    let told = state.told;
     if let Some(at) = copied {
         ctx.request_repaint_after(COPIED_FOR.saturating_sub(at.elapsed()));
     }
@@ -183,23 +238,54 @@ pub fn show(ctx: &Context, model: &mut Model, state: &mut State) -> Option<Messa
                         Color32::WHITE,
                     );
                     let click = ui.interact(rect, ui.scope_id().with("picture"), Sense::click());
-                    menu::context(&click, &palette, if once { menu::WIDE } else { menu::NARROW }, |ui| {
+                    menu::context(&click, &palette, menu::WIDE, |ui| {
                         if once {
                             menu::note(ui, &palette, "Visualização única: não pode ser salva");
                             return;
+                        }
+                        // What the menu of the message does in the conversation, first.
+                        if let Some(about) = &about {
+                            let id = &about.message.id;
+                            match emoji_row(ui, &palette, about.accent, about.mine.as_deref()) {
+                                Some(Reacted::With(emoji, chosen)) => {
+                                    outcome = Outcome::React(id.clone(), (!chosen).then_some(emoji));
+                                    ui.close();
+                                }
+                                Some(Reacted::More) => {
+                                    outcome = Outcome::Emojis(id.clone());
+                                    ui.close();
+                                }
+                                None => {}
+                            }
+                            // One given from the phone with another emoji can still be taken back.
+                            if about.mine.as_deref().is_some_and(|mine| !QUICK_REACTIONS.contains(&mine))
+                                && menu::item(ui, &palette, Icon::Close, "Tirar a reação")
+                            {
+                                outcome = Outcome::React(id.clone(), None);
+                                ui.close();
+                            }
+                            menu::rule(ui, &palette);
+                            if about.loaded && menu::item(ui, &palette, Icon::Undo, "Responder") {
+                                outcome = Outcome::Reply(id.clone());
+                                ui.close();
+                            }
+                            if menu::item(ui, &palette, Icon::Redo, "Encaminhar…") {
+                                outcome = Outcome::Forward(Box::new(about.message.clone()));
+                                ui.close();
+                            }
+                            if menu::item(ui, &palette, Icon::Search, "Ir para a mensagem") {
+                                outcome = Outcome::Goto(id.clone());
+                                ui.close();
+                            }
+                            menu::rule(ui, &palette);
                         }
                         if pixels.is_some() && menu::item(ui, &palette, Icon::Copy, "Copiar imagem") {
                             copy = true;
                             ui.close();
                         }
-                        if let Some(message) = &forwardable
-                            && menu::item(ui, &palette, Icon::Redo, "Encaminhar…")
-                        {
-                            outcome = Outcome::Forward(Box::new(message.clone()));
+                        if can_edit && pixels.is_some() && menu::item(ui, &palette, Icon::Pencil, "Editar…") {
+                            outcome = Outcome::Edit;
                             ui.close();
-                        }
-                        if pixels.is_some() || forwardable.is_some() {
-                            menu::rule(ui, &palette);
                         }
                         if menu::item(ui, &palette, Icon::Download, Want::Save.verb()) {
                             outcome = Outcome::Save;
@@ -207,6 +293,31 @@ pub fn show(ctx: &Context, model: &mut Model, state: &mut State) -> Option<Messa
                         }
                         if menu::item(ui, &palette, Icon::Folder, Want::SaveAs.verb()) {
                             outcome = Outcome::SaveAs;
+                            ui.close();
+                        }
+                        let Some(about) = &about else {
+                            return;
+                        };
+                        let (message, id) = (&about.message, &about.message.id);
+                        if message.from_me {
+                            menu::rule(ui, &palette);
+                            if menu::item(ui, &palette, Icon::Check, "Dados da mensagem") {
+                                outcome = Outcome::Reached(id.clone());
+                                ui.close();
+                            }
+                        }
+                        // What cannot be undone comes last.
+                        let revocable = crate::state::can_revoke(message, now);
+                        let removable = crate::state::can_remove(message);
+                        if revocable || removable {
+                            menu::rule(ui, &palette);
+                        }
+                        if revocable && menu::danger(ui, &palette, Icon::Trash, "Apagar para todos…") {
+                            outcome = Outcome::Revoke(id.clone());
+                            ui.close();
+                        }
+                        if removable && menu::danger(ui, &palette, Icon::Trash, "Apagar para mim…") {
+                            outcome = Outcome::Remove(id.clone());
                             ui.close();
                         }
                     });
@@ -363,7 +474,7 @@ pub fn show(ctx: &Context, model: &mut Model, state: &mut State) -> Option<Messa
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     if copied.is_some() {
                         icons::draw_at(ui, 16.0, Icon::Check, INK);
-                        ui.label(egui::RichText::new("Imagem copiada").font(fonts::regular(13.0)).color(INK));
+                        ui.label(egui::RichText::new(told).font(fonts::regular(13.0)).color(INK));
                         ui.add_space(10.0);
                     }
                     if total > 1 && place > 0 {
@@ -440,6 +551,7 @@ pub fn show(ctx: &Context, model: &mut Model, state: &mut State) -> Option<Messa
         && let Some(pixels) = &pixels
     {
         ctx.copy_image(ColorImage::clone(pixels));
+        state.told = "Imagem copiada";
         state.copied_at = Some(std::time::Instant::now());
         ctx.request_repaint();
     }
@@ -449,22 +561,38 @@ pub fn show(ctx: &Context, model: &mut Model, state: &mut State) -> Option<Messa
                 model.step_viewer(newer);
             }
         }
-        Outcome::Close => {
-            model.opened.viewer = None;
-            model.opened.stepped = None;
-            state.place = None;
-            state.shown = None;
-            state.film = None;
-        }
         Outcome::Save => model.save_viewed(),
         Outcome::SaveAs => model.save_viewed_as(),
-        Outcome::Forward(message) => {
+        // The answer shows on the message, in the conversation: here the menu marks it next time.
+        Outcome::React(id, emoji) => {
+            model.react(&id, emoji);
+            state.forwardable = None;
+            state.told = if emoji.is_some() { "Reação enviada" } else { "Reação retirada" };
+            state.copied_at = Some(std::time::Instant::now());
+            ctx.request_repaint();
+        }
+        Outcome::Edit => {
+            model.edit_viewed();
+            (state.place, state.shown, state.film) = (None, None, None);
+        }
+        // The rest is done by the window behind: the viewer gets out of its way.
+        asked => {
             model.opened.viewer = None;
             model.opened.stepped = None;
-            state.place = None;
-            state.shown = None;
-            state.film = None;
-            return Some(*message);
+            (state.place, state.shown, state.film) = (None, None, None);
+            match asked {
+                Outcome::Forward(message) => return Some(Asked::Forward(message)),
+                Outcome::Emojis(id) => return Some(Asked::Emojis(id)),
+                Outcome::Reply(id) => {
+                    model.begin_reply(&id);
+                    return Some(Asked::Reply);
+                }
+                Outcome::Goto(id) => model.show_message(&id),
+                Outcome::Reached(id) => model.ask_reached(&id),
+                Outcome::Revoke(id) => model.ask_revoke(vec![id]),
+                Outcome::Remove(id) => model.ask_remove(vec![id]),
+                _ => {}
+            }
         }
     }
     None

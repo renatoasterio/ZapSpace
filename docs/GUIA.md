@@ -52,15 +52,25 @@ A janela tem três partes, da esquerda para a direita:
 
 **Passar de uma mídia para outra.** Com uma foto ou um vídeo aberto, as setas **←** e **→** do teclado (ou os botões redondos nas laterais) vão para a foto ou o vídeo anterior e seguinte da mesma conversa, sem fechar o visualizador. No alto aparece a posição, como "3 de 27". Áudios, documentos e figurinhas ficam de fora dessa sequência.
 
+**O menu da foto aberta.** O botão direito sobre a foto aberta faz o mesmo que o menu da mensagem dela, sem voltar à conversa: no alto, os emojis para **reagir** (o **+** abre a lista completa; a reação aparece por um instante no alto da janela, e a foto continua aberta); depois **Responder**, que fecha a foto e deixa a caixa de texto pronta para responder a ela, **Encaminhar…** e **Ir para a mensagem**, que fecha a foto e mostra, destacada na conversa, a mensagem de onde ela veio. Em seguida vêm **Copiar imagem**, **Editar…**, **Salvar em Downloads** e **Salvar como…**. **Editar…** leva a foto para o editor (cortar, girar, desenhar, texto, borrar); ao concluir, ela fica pronta no painel de envio da conversa aberta, com legenda, e a foto recebida não muda. Numa foto que você enviou há também **Dados da mensagem**. Por último, em vermelho, **Apagar para todos…** (numa mensagem sua, enquanto o WhatsApp permite) e **Apagar para mim…**, com confirmação. Uma foto de visualização única não tem menu: ela não pode ser salva nem copiada.
+
 **Vídeos.** Um vídeo aberto de uma conversa toca dentro da janela, com uma barra embaixo: o botão **pausa e continua** (a barra de espaço também, e um clique no vídeo), a **linha do tempo** mostra onde a reprodução está e aceita clique ou arrasto para ir a qualquer ponto, e ao lado ficam o tempo atual e o total. Com **Shift**, as setas **←** e **→** voltam e avançam 5 segundos. Depois do fim, um clique na linha do tempo toca a partir dali.
 
 **Configurações da conta no WhatsApp.** O botão direito num bloco da barra de contas traz **Configurações do WhatsApp…**, e a lista **Contas** tem o botão **Configurações** em cada número. A janela lê do WhatsApp o que a conta tem hoje e deixa mudar, valendo em todos os aparelhos:
 
 - **Perfil:** o nome que as pessoas veem e o recado.
 - **Privacidade:** quem vê o visto por último, o online, a foto do perfil e o recado; quem pode adicionar você a grupos; as confirmações de leitura; e silenciar ligações de desconhecidos.
-- **Bloqueados:** a lista de quem a conta bloqueou, com **Desbloquear**. Para bloquear alguém, abra os detalhes do contato (um clique no nome, no alto da conversa) e use **Bloquear contato**.
+- **Bloqueados:** a lista de quem a conta bloqueou, com a foto, o nome e o número de cada um, e **Desbloquear**. Para bloquear alguém, abra os detalhes do contato (um clique no nome, no alto da conversa) e use **Bloquear contato**.
 
 A conta precisa estar conectada. Se o WhatsApp recusar uma mudança, um aviso diz isso e nada muda. A opção "Meus contatos, exceto…" aparece quando foi escolhida no celular, mas a lista de exceções só é editada lá. Trocar a foto do perfil, as mensagens temporárias e a verificação em duas etapas continuam no celular.
+
+**Conta comercial: o catálogo.** Numa conta do WhatsApp Business, a janela de configurações tem, em **Conta comercial**, a linha **Catálogo de produtos**: ela mostra os produtos que a empresa vende, com foto, nome, descrição e preço, e marca os ocultos e os esgotados. Um clique num produto abre a página dele no navegador. Se o WhatsApp pedir, a janela avisa para confirmar no celular. Quando alguém manda um produto de catálogo numa conversa, ele aparece como cartão, com foto, nome e preço, e um clique abre o produto.
+
+**Participantes e dados do grupo.** Um clique no nome do grupo, no alto da conversa (ou **Dados do grupo** no botão direito da lista), mostra o nome, a descrição e os participantes, cada um com foto (ou as iniciais) e a etiqueta **Admin** de quem administra. Se a sua conta é administradora, dá para mudar o **nome** e a **descrição**, **Adicionar participante** (a busca mostra os contatos da conta, com foto) e **Remover do grupo**. Tudo vale no WhatsApp, para todos, e precisa da conta conectada. Num grupo que faz parte de uma comunidade, a janela mostra também a seção da comunidade.
+
+**Comunidades.** As comunidades do WhatsApp têm o filtro **Comunidades** na lista, ao lado de **Grupos**, e cada grupo de uma comunidade traz o nome dela.
+
+**Histórico de ligações.** O botão direito no bloco de uma conta traz **Ligações…**: a lista das ligações recebidas e feitas, com foto e nome, se foi de voz ou de vídeo ou em grupo, quando foi, quanto durou e como terminou, com as perdidas em vermelho. O botão ao lado de cada uma liga de novo, do mesmo jeito. No WhatsApp, a lista vem do histórico que o celular manda e das ligações feitas no ZapSpace; no Telegram, o próprio Telegram guarda o histórico.
 
 **Grupos em que só administradores enviam.** Num grupo configurado assim, se a conta não é administradora, a caixa de texto dá lugar ao aviso "Só os administradores podem enviar mensagens neste grupo", e anexos, contatos e notas de voz ficam indisponíveis ali. O ZapSpace pergunta ao WhatsApp ao abrir o grupo, então o aviso aparece um instante depois, com a conta conectada.
 

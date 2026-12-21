@@ -494,6 +494,7 @@ impl eframe::App for ZapApp {
                 Some(rail::Action::Manage) => self.dialogs.manage(),
                 Some(rail::Action::Edit(index)) => self.dialogs.edit(&self.model, index),
                 Some(rail::Action::Settings(index)) => self.dialogs.settings(&mut self.model, index),
+                Some(rail::Action::Calls(index)) => self.dialogs.calls(&mut self.model, index),
                 Some(rail::Action::Remove(index)) => self.dialogs.remove(&self.model, index),
                 Some(rail::Action::Broken(index)) => self.dialogs.broken(&self.model, index),
                 Some(rail::Action::Quiet(index, quiet)) => self.model.set_quiet(index, quiet),
@@ -615,8 +616,11 @@ impl eframe::App for ZapApp {
         if !self.dialogs.is_open() && self.model.opened.viewer.is_none() {
             status::show(&ctx, &mut self.model, &mut self.status);
         }
-        if let Some(message) = viewer::show(&ctx, &mut self.model, &mut self.viewer) {
-            self.forward.open(vec![message]);
+        match viewer::show(&ctx, &mut self.model, &mut self.viewer) {
+            Some(viewer::Asked::Forward(message)) => self.forward.open(vec![*message]),
+            Some(viewer::Asked::Emojis(message)) => self.emoji.open(message),
+            Some(viewer::Asked::Reply) => self.conversation.focus_composer = true,
+            None => {}
         }
         // A sound that plays moves its bars; a file on its way is waited for.
         if self.model.opened.tick() {

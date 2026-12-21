@@ -22,8 +22,8 @@ use whatsapp_rust::types::presence::ReceiptType;
 use whatsapp_rust::waproto::whatsapp as wa;
 use whatsapp_rust::waproto::whatsapp::web_message_info::Status as WaStatus;
 use zapspace_model::{
-    BlockReason, Change, ChatMeta, ContactInfo, DeliveryStatus, Extra, Jid, LinkPreview, LinkState, MediaInfo, Message,
-    MessageChange, MessageId, MessageKind, Once, Quote, Timestamp,
+    BlockReason, CallOutcome, CallRecord, Change, ChatMeta, ContactInfo, DeliveryStatus, Extra, Jid, LinkPreview,
+    LinkState, MediaInfo, Message, MessageChange, MessageId, MessageKind, Once, Quote, Timestamp,
 };
 
 /// Year 9999: what "muted forever" is stored as.
@@ -161,6 +161,34 @@ pub fn describe(message: &wa::Message) -> Option<(MessageKind, Option<String>)> 
     ];
     if let Some(text) = replies.into_iter().flatten().next() {
         return Some((MessageKind::Text, Some(text)));
+    }
+
+    // Something a company sells, sent from its catalog: its words, and the address of the
+    // product, whose page goes with them as a card (see `link_of`).
+    if let Some(product) = base.product_message.as_option() {
+        let snapshot = product.product.as_option();
+        let named = snapshot.and_then(product_line);
+        let lines = [
+            non_empty(product.body.as_deref()),
+            product_address(product).or(named),
+            non_empty(product.footer.as_deref()),
+        ];
+        let text = lines.into_iter().flatten().collect::<Vec<_>>().join("\n");
+        return Some((MessageKind::Text, Some(if text.is_empty() { "Produto".to_owned() } else { text })));
+    }
+    // What somebody picked from a catalog and sent to the company: an order.
+    if let Some(order) = base.order_message.as_option() {
+        let mut about = vec![non_empty(order.order_title.as_deref()).unwrap_or_else(|| "Pedido".to_owned())];
+        match order.item_count {
+            Some(1) => about.push("1 item".to_owned()),
+            Some(count) if count > 1 => about.push(format!("{count} itens")),
+            _ => {}
+        }
+        if let Some(total) = order.total_amount1000.filter(|total| *total > 0) {
+            about.push(zapspace_model::price_text(total, order.total_currency_code.as_deref()));
+        }
+        let lines = [Some(format!("Pedido: {}", about.join(" · "))), non_empty(order.message.as_deref())];
+        return Some((MessageKind::Text, Some(lines.into_iter().flatten().collect::<Vec<_>>().join("\n"))));
     }
 
     // Traffic that rides on the message channel but is not a chat message.
@@ -435,11 +463,70 @@ fn raw_to_keep(message: &wa::Message, kind: MessageKind) -> Option<Vec<u8>> {
     (!bare_text).then(|| whatsapp_rust::waproto::codec::message_to_vec(message))
 }
 
+/// Something of a catalog as the app shows it, with the picture brought for it.
+pub fn catalog_item(product: &whatsapp_rust::features::Product, picture: Option<Vec<u8>>) -> crate::CatalogItem {
+    use whatsapp_rust::features::ProductAvailability;
+    let price = product.price.as_ref().filter(|price| price.amount_1000 > 0);
+    crate::CatalogItem {
+        id: product.id.clone(),
+        name: non_empty(product.name.as_deref()).unwrap_or_else(|| "Produto sem nome".to_owned()),
+        description: non_empty(product.description.as_deref()),
+        price: price.map(|price| zapspace_model::price_text(price.amount_1000, price.currency.as_deref())),
+        url: non_empty(product.url.as_deref()).filter(|url| url.starts_with("https://")),
+        picture,
+        hidden: product.is_hidden == Some(true),
+        sold_out: product.availability == Some(ProductAvailability::OutOfStock),
+    }
+}
+
+/// Where a product of a catalog is seen: the address WhatsApp itself gives a product.
+fn product_address(product: &wa::message::ProductMessage) -> Option<String> {
+    let id = non_empty(product.product.as_option()?.product_id.as_deref())?;
+    let owner: String =
+        product.business_owner_jid.as_deref()?.split(['@', ':']).next()?.chars().filter(char::is_ascii_digit).collect();
+    (!owner.is_empty() && id.chars().all(|letter| letter.is_ascii_alphanumeric()))
+        .then(|| format!("https://wa.me/p/{id}/{owner}"))
+}
+
+/// What a product costs, as it is read; what it cost before a sale is left out.
+fn product_price(snapshot: &wa::message::product_message::ProductSnapshot) -> Option<String> {
+    let price = snapshot.sale_price_amount1000.filter(|price| *price > 0).or(snapshot.price_amount1000)?;
+    (price > 0).then(|| zapspace_model::price_text(price, snapshot.currency_code.as_deref()))
+}
+
+/// A product in one line, for where it cannot be a card: its name and what it costs.
+fn product_line(snapshot: &wa::message::product_message::ProductSnapshot) -> Option<String> {
+    let parts = [non_empty(snapshot.title.as_deref()), product_price(snapshot)];
+    let line = parts.into_iter().flatten().collect::<Vec<_>>().join(" · ");
+    (!line.is_empty()).then(|| format!("Produto: {line}"))
+}
+
+/// The card of a product sent from a catalog: its name, what it costs and what is said
+/// of it, with its picture. `None` when it has no name or no address to open.
+fn product_card(message: &wa::Message) -> Option<LinkPreview> {
+    let product = message.get_base_message().product_message.as_option()?;
+    let snapshot = product.product.as_option()?;
+    let about = [product_price(snapshot), non_empty(snapshot.description.as_deref())];
+    let about = about.into_iter().flatten().collect::<Vec<_>>().join(" · ");
+    let picture = snapshot.product_image.as_option().and_then(|image| image.jpeg_thumbnail.clone());
+    let card = LinkPreview {
+        url: product_address(product)?,
+        title: non_empty(snapshot.title.as_deref())?,
+        description: Some(about).filter(|about| !about.is_empty()),
+        thumbnail: picture.filter(|picture| !picture.is_empty()),
+        size: None,
+    };
+    card.kept()
+}
+
 /// The page of the web address in a text, as whoever sent it made it: the card that
 /// comes with the words. Nothing is asked of the site here, now or later: what is shown
 /// is what came. `None` when there is none, when it has no title, or when the address it
 /// is of is not in the words (a card for somewhere the words do not say).
 pub fn link_of(message: &wa::Message) -> Option<LinkPreview> {
+    if message.get_base_message().product_message.is_set() {
+        return product_card(message);
+    }
     let extended = message.get_base_message().extended_text_message.as_option()?;
     let url = non_empty(extended.matched_text.as_deref())?;
     if !extended.text.as_deref().is_some_and(|text| text.contains(url.as_str())) {
@@ -958,6 +1045,68 @@ pub fn refusal(reason: ConnectFailureReason) -> Option<LinkState> {
     }
 }
 
+// -- calls ------------------------------------------------------------------
+
+/// The longest a call is taken to have lasted, in seconds: a day. What is beyond is a
+/// record that cannot be right.
+const LONGEST_CALL: i64 = 24 * 3600;
+
+/// A call of the phone's history, as the history of this app keeps it. `from_me` is
+/// whether the account placed it, as the library worked it out (the record's own
+/// `is_incoming` cannot be trusted, see `CallLogSync`); `creator` who placed it; `me`
+/// the account, to be told from the others of the call. `None` when the record does
+/// not say enough: no id, no time, nobody on the other side.
+pub fn call_record(
+    record: &wa::CallLogRecord,
+    creator: Option<&whatsapp_rust::Jid>,
+    from_me: Option<bool>,
+    me: Option<&Jid>,
+) -> Option<CallRecord> {
+    use wa::call_log_record::CallResult;
+    let id = non_empty(record.call_id.as_deref())?;
+    let start = record.start_time.filter(|secs| *secs > 0 && *secs < FOREVER_SECS)?;
+    let parse = |text: &str| text.parse::<whatsapp_rust::Jid>().ok().map(|parsed| jid(&parsed));
+    let creator =
+        creator.map(jid).or_else(|| non_empty(record.call_creator_jid.as_deref()).and_then(|text| parse(&text)));
+    let outgoing = match (from_me, &creator, me) {
+        (Some(from_me), _, _) => from_me,
+        (None, Some(creator), Some(me)) => creator == me,
+        _ => !record.is_incoming.unwrap_or(true),
+    };
+    let group = non_empty(record.group_jid.as_deref()).and_then(|text| parse(&text)).filter(Jid::is_group);
+    let chat = match (&group, outgoing) {
+        (Some(group), _) => group.clone(),
+        (None, false) => creator.filter(|creator| Some(creator) != me)?,
+        (None, true) => record
+            .participants
+            .iter()
+            .filter_map(|person| non_empty(person.user_jid.as_deref()).and_then(|text| parse(&text)))
+            .find(|person| Some(person) != me && Some(person) != creator.as_ref())?,
+    };
+    let seconds = record.duration.unwrap_or(0).clamp(0, LONGEST_CALL) as u32;
+    let outcome = match record.call_result {
+        _ if seconds > 0 => CallOutcome::Answered,
+        Some(CallResult::CONNECTED | CallResult::ACCEPTEDELSEWHERE | CallResult::ONGOING) => CallOutcome::Answered,
+        Some(CallResult::REJECTED) => CallOutcome::Declined,
+        Some(CallResult::MISSED) => CallOutcome::Missed,
+        Some(CallResult::CANCELLED | CallResult::ABANDONED) if outgoing => CallOutcome::Cancelled,
+        Some(CallResult::CANCELLED | CallResult::ABANDONED) => CallOutcome::Missed,
+        // A call set for later has not happened.
+        Some(CallResult::UPCOMING) => return None,
+        _ => CallOutcome::Failed,
+    };
+    Some(CallRecord {
+        id,
+        chat,
+        outgoing,
+        video: record.is_video.unwrap_or(false),
+        group: group.is_some() || record.participants.len() > 2,
+        at: Timestamp::from_secs(start),
+        seconds,
+        outcome,
+    })
+}
+
 #[cfg(test)]
 // The library's protocol types are `#[non_exhaustive]`, so a test cannot build
 // them with a struct literal (not even with `..Default::default()`): it makes a
@@ -1360,6 +1509,49 @@ mod tests {
         let mut message = wa::Message::default();
         message.extended_text_message = MessageField::some(extended);
         message
+    }
+
+    #[test]
+    fn a_product_of_a_catalog_is_a_card_and_an_order_is_read_by_its_words() {
+        use wa::message::product_message::ProductSnapshot;
+        let mut image = wa::message::ImageMessage::default();
+        image.jpeg_thumbnail = Some(vec![0xff, 0xd8, 0xff, 7]);
+        let mut snapshot = ProductSnapshot::default();
+        snapshot.product_image = MessageField::some(image);
+        snapshot.product_id = Some("7654321098765432".into());
+        snapshot.title = Some("Bolo de cenoura".into());
+        snapshot.description = Some("Com cobertura de chocolate.".into());
+        snapshot.currency_code = Some("BRL".into());
+        snapshot.price_amount1000 = Some(49_900);
+        let mut product = wa::message::ProductMessage::default();
+        product.product = MessageField::some(snapshot.clone());
+        product.business_owner_jid = Some("5511940000001@s.whatsapp.net".into());
+        let mut message = wa::Message::default();
+        message.product_message = MessageField::some(product.clone());
+
+        let address = "https://wa.me/p/7654321098765432/5511940000001";
+        assert_eq!(describe(&message), Some((MessageKind::Text, Some(address.to_owned()))));
+        let card = link_of(&message).expect("the card of the product");
+        assert_eq!((card.url.as_str(), card.title.as_str()), (address, "Bolo de cenoura"));
+        assert_eq!(card.description.as_deref(), Some("R$ 49,90 · Com cobertura de chocolate."));
+        assert_eq!(card.thumbnail.as_deref(), Some(&[0xff, 0xd8, 0xff, 7][..]));
+
+        // Without the address of whose it is there is nothing to open: it is told in words.
+        product.business_owner_jid = None;
+        let mut message = wa::Message::default();
+        message.product_message = MessageField::some(product);
+        assert_eq!(describe(&message).unwrap().1.as_deref(), Some("Produto: Bolo de cenoura · R$ 49,90"));
+        assert_eq!(link_of(&message), None);
+
+        let mut order = wa::message::OrderMessage::default();
+        order.item_count = Some(3);
+        order.total_amount1000 = Some(120_000);
+        order.total_currency_code = Some("BRL".into());
+        order.message = Some("Entrega amanhã cedo, por favor.".into());
+        let mut message = wa::Message::default();
+        message.order_message = MessageField::some(order);
+        let expected = "Pedido: Pedido · 3 itens · R$ 120,00\nEntrega amanhã cedo, por favor.";
+        assert_eq!(describe(&message).unwrap().1.as_deref(), Some(expected));
     }
 
     #[test]
@@ -1768,5 +1960,57 @@ mod tests {
         conversation.mute_end_time = Some(u64::MAX);
         let meta = conversation_meta(&conversation);
         assert_eq!(meta.muted_until, Some(Some(Timestamp::from_secs(FOREVER_SECS))));
+    }
+
+    #[test]
+    fn a_call_of_the_phone_s_history_is_kept_with_the_other_side() {
+        use wa::call_log_record::{CallResult, ParticipantInfo};
+        let me = Jid::new("5511900000000@s.whatsapp.net");
+        let ana: whatsapp_rust::Jid = "5511911112222@s.whatsapp.net".parse().unwrap();
+        let mut record = wa::CallLogRecord::default();
+        record.call_id = Some("C1".into());
+        record.start_time = Some(1_700_000_000);
+        record.duration = Some(95);
+        record.is_video = Some(true);
+        record.call_result = Some(CallResult::CONNECTED);
+        // Received: the other side is who placed it.
+        let got = call_record(&record, Some(&ana), Some(false), Some(&me)).unwrap();
+        assert_eq!(got.chat, Jid::new("5511911112222@s.whatsapp.net"));
+        assert!(!got.outgoing && got.video && !got.group);
+        assert_eq!(
+            (got.seconds, got.outcome, got.at),
+            (95, CallOutcome::Answered, Timestamp::from_secs(1_700_000_000))
+        );
+
+        // Placed: the other side is among who was in it.
+        let mut other = ParticipantInfo::default();
+        other.user_jid = Some("5511933334444@s.whatsapp.net".into());
+        record.participants = vec![other];
+        record.duration = None;
+        record.call_result = Some(CallResult::CANCELLED);
+        let me_wa: whatsapp_rust::Jid = me.as_str().parse().unwrap();
+        let placed = call_record(&record, Some(&me_wa), Some(true), Some(&me)).unwrap();
+        assert_eq!(placed.chat, Jid::new("5511933334444@s.whatsapp.net"));
+        assert_eq!((placed.outgoing, placed.outcome), (true, CallOutcome::Cancelled));
+
+        // Of a group: kept under the group.
+        record.group_jid = Some("120363000@g.us".into());
+        record.call_result = Some(CallResult::MISSED);
+        let grouped = call_record(&record, Some(&ana), Some(false), Some(&me)).unwrap();
+        assert_eq!(
+            (grouped.chat.as_str(), grouped.group, grouped.outcome),
+            ("120363000@g.us", true, CallOutcome::Missed)
+        );
+
+        // Without an id, a time or someone on the other side, there is nothing to keep.
+        let mut nameless = record.clone();
+        nameless.call_id = None;
+        assert!(call_record(&nameless, Some(&ana), None, None).is_none());
+        let mut timeless = record.clone();
+        timeless.start_time = None;
+        assert!(call_record(&timeless, Some(&ana), None, None).is_none());
+        record.group_jid = None;
+        record.participants.clear();
+        assert!(call_record(&record, Some(&me_wa), Some(true), Some(&me)).is_none());
     }
 }

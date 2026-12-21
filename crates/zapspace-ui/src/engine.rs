@@ -383,6 +383,37 @@ fn pretend_face(seed: u32) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+/// The group for announcements of the pretend community.
+const DEMO_NEWS: &str = "120363020000000101@g.us";
+
+/// A history of calls, as the phone of a pretend account would send it: some received,
+/// some placed, one missed, one of the group, over the last days.
+fn pretend_calls(account: &DemoAccount, group: &Jid) -> Vec<zapspace_model::CallRecord> {
+    use zapspace_model::{CallOutcome, CallRecord};
+    let now = zapspace_model::Timestamp::now().as_secs();
+    let person = |index: usize| person_jid(account.people[index % account.people.len()].1);
+    let call = |n: usize, chat: Jid, outgoing: bool, video: bool, ago: i64, seconds: u32, outcome| CallRecord {
+        id: format!("DEMO-CALL-{}-{n}", account.phone),
+        group: chat.is_group(),
+        chat,
+        outgoing,
+        video,
+        at: zapspace_model::Timestamp::from_secs(now - ago),
+        seconds,
+        outcome,
+    };
+    vec![
+        call(1, person(0), false, false, 40 * 60, 0, CallOutcome::Missed),
+        call(2, person(1), true, false, 3 * 3600, 412, CallOutcome::Answered),
+        call(3, person(0), false, true, 26 * 3600, 1_385, CallOutcome::Answered),
+        call(4, group.clone(), false, false, 30 * 3600, 0, CallOutcome::Missed),
+        call(5, person(2), true, false, 2 * 86_400, 0, CallOutcome::Missed),
+        call(6, person(3), false, false, 3 * 86_400, 95, CallOutcome::Answered),
+        call(7, person(1), true, true, 5 * 86_400, 0, CallOutcome::Cancelled),
+        call(8, person(2), false, false, 9 * 86_400, 0, CallOutcome::Declined),
+    ]
+}
+
 fn person_jid(number: &str) -> Jid {
     Jid::new(format!("{number}@s.whatsapp.net"))
 }
@@ -775,9 +806,43 @@ fn pretend_cards(talk: &mut [Message], account: &DemoAccount) {
 /// Web addresses at the newest end of a conversation, each with the page it went or came
 /// with: a wide picture over the words, an address alone, an emblem beside them, and a
 /// page with no picture. They are made up here: nothing is asked of any site.
+/// What the first account of the demonstration sells.
+fn pretend_catalog() -> Vec<zapspace_wa::CatalogItem> {
+    let things = [
+        ("Bolo de cenoura", "R$ 49,90", "Com cobertura de chocolate, para 12 fatias.", (false, false)),
+        (
+            "Pão de fermentação natural",
+            "R$ 22,00",
+            "Casca crocante e miolo macio. Sai do forno às 7h e às 16h.",
+            (false, false),
+        ),
+        ("Torta de limão", "R$ 64,00", "Massa amanteigada, creme de limão e merengue maçaricado.", (false, true)),
+        ("Caixa de brigadeiros", "R$ 38,50", "Doze brigadeiros de chocolate belga.", (false, false)),
+        ("Cesta de café da manhã", "R$ 189,00", "Pães, frios, geleia, suco e bolo, para duas pessoas.", (true, false)),
+        ("Encomenda para festas", "", "Bolos e doces sob medida. Fale com a gente para um orçamento.", (false, false)),
+    ];
+    let made = things.into_iter().enumerate().map(|(index, (name, price, about, (hidden, sold_out)))| {
+        let id = format!("76543210987654{index:02}");
+        zapspace_wa::CatalogItem {
+            url: Some(format!("https://wa.me/p/{id}/5511983330002")),
+            id,
+            name: name.to_owned(),
+            description: Some(about.to_owned()),
+            price: Some(price.to_owned()).filter(|price| !price.is_empty()),
+            // The last one has no picture, as a product may not.
+            picture: (index < 5)
+                .then(|| zapspace_media::card_picture(&DynamicImage::ImageRgb8(pretend_scene(200, 200, index))).ok())
+                .flatten(),
+            hidden,
+            sold_out,
+        }
+    });
+    made.collect()
+}
+
 fn pretend_pages(talk: &mut [Message]) {
     let count = talk.len();
-    if count < 4 {
+    if count < 5 {
         return;
     }
     let picture = |wide: u32, tall: u32, scene: usize| {
@@ -820,6 +885,17 @@ fn pretend_pages(talk: &mut [Message]) {
             true,
             "Achei o horário: https://exemplo.com.br/horarios",
             page("https://exemplo.com.br/horarios", "Horários de funcionamento", "", None),
+        ),
+        // A product sent from the catalog of a company, as it is kept: the card of its address.
+        (
+            false,
+            "https://wa.me/p/7654321098765432/5511983330002",
+            page(
+                "https://wa.me/p/7654321098765432/5511983330002",
+                "Bolo de cenoura",
+                "R$ 49,90 · Com cobertura de chocolate, para 12 fatias.",
+                picture(240, 240, 2),
+            ),
         ),
     ];
     let theirs = talk.iter().find(|message| !message.from_me).cloned();
@@ -959,20 +1035,59 @@ async fn open_demo(
             server.queue_history(talk);
         }
         server.queue_history(group_history(&group, &members, history, 3));
-        let in_group = members
-            .iter()
-            .map(|(jid, _)| zapspace_wa::GroupMember {
+        server.set_call_log(pretend_calls(account, &group));
+        // The account runs its group, as whoever made it does.
+        let me = zapspace_wa::GroupMember {
+            phone: Some(account.phone.to_owned()),
+            jid: person_jid(account.phone),
+            hushed: false,
+            admin: true,
+            own: true,
+        };
+        let in_group = std::iter::once(me)
+            .chain(members.iter().enumerate().map(|(index, (jid, _))| zapspace_wa::GroupMember {
                 phone: Some(jid.user().to_owned()),
                 jid: jid.clone(),
                 hushed: false,
-            })
+                admin: index == 0,
+                own: false,
+            }))
             .collect();
         server.set_group_members(&group, in_group);
+        server.set_admin_of(&group);
+        server.set_group_description(&group, "Pedidos, prazos e recados do time. Assuntos pessoais, no particular.");
         // Some have a picture and some do not, as in life.
         for (index, (_, number, _)) in account.people.iter().enumerate().filter(|(index, _)| index % 3 != 2) {
             server.set_avatar(&person_jid(number), pretend_face(index as u32 + account.phone.len() as u32));
         }
         server.set_avatar(&group, pretend_face(7));
+        // Two people blocked: a number that wrote out of nowhere, with a picture, and somebody
+        // of the account without one.
+        let pest = person_jid(&format!("5521977{}", &account.phone[account.phone.len() - 6..]));
+        server.set_avatar(&pest, pretend_face(11));
+        let mut settings = server.settings();
+        for blocked in [pest, person_jid(account.people[2 % account.people.len()].1)] {
+            settings.blocked.push(zapspace_wa::Blocked { phone: Some(blocked.user().to_owned()), jid: blocked });
+        }
+        server.set_settings(settings);
+        // The first account's group is of a community, which has a group for announcements too.
+        if linked.is_empty() {
+            let news = Jid::new(DEMO_NEWS);
+            server.queue_history(group_history(&news, &members[..1], 3, 2));
+            server.set_catalog(pretend_catalog());
+            server.set_communities(vec![zapspace_model::Community {
+                jid: Jid::new("120363020000000100@g.us"),
+                name: Some("Rede de Lojas".to_owned()),
+                groups: vec![
+                    zapspace_model::CommunityGroup { jid: news, name: Some("Avisos".to_owned()), announcements: true },
+                    zapspace_model::CommunityGroup {
+                        jid: group.clone(),
+                        name: Some(account.group.0.to_owned()),
+                        announcements: false,
+                    },
+                ],
+            }]);
+        }
         linked.push((handle, server, account));
     }
 
@@ -997,8 +1112,13 @@ async fn open_demo(
     }
 
     // What the phone says about its chats: names of groups, a pin, a mute, unread counts.
-    for (_, server, account) in &linked {
+    for (index, (_, server, account)) in linked.iter().enumerate() {
         let mut metas = Vec::new();
+        if index == 0 {
+            let mut news = ChatMeta::new(Jid::new(DEMO_NEWS));
+            news.name = Some("Avisos".to_owned());
+            metas.push(news);
+        }
         let mut group = ChatMeta::new(Jid::new(account.group.1));
         group.name = Some(account.group.0.to_owned());
         group.muted_until = Some(Some(Timestamp::MAX));

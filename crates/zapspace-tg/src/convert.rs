@@ -6,8 +6,8 @@
 
 use grammers_client::tl;
 use zapspace_model::{
-    Button, ButtonAction, DeliveryStatus, Extra, Jid, Keyboard, LinkPreview, MediaInfo, Message, MessageId,
-    MessageKind, Reaction, Span, SpanStyle, Timestamp, card_text, markup,
+    Button, ButtonAction, CallOutcome, CallRecord, DeliveryStatus, Extra, Jid, Keyboard, LinkPreview, MediaInfo,
+    Message, MessageId, MessageKind, Reaction, Span, SpanStyle, Timestamp, card_text, markup,
 };
 use zapspace_wa::Sponsored;
 
@@ -460,6 +460,36 @@ pub fn reactions(reactions: &tl::enums::MessageReactions) -> Vec<Reaction> {
             Some(Reaction { emoji, count: count_of, mine: count.chosen_order.is_some() })
         })
         .collect()
+}
+
+/// A call of the account's history, from the line Telegram leaves of it in the chat.
+/// `None` for any other message.
+pub fn call_record(raw: &tl::enums::Message, book: &Book<'_>) -> Option<CallRecord> {
+    use tl::enums::PhoneCallDiscardReason as Reason;
+    let tl::enums::Message::Service(service) = raw else { return None };
+    let tl::enums::MessageAction::PhoneCall(call) = &service.action else { return None };
+    let chat = book.jid(&service.peer_id)?;
+    let seconds = u32::try_from(call.duration.unwrap_or(0)).unwrap_or(0);
+    let outgoing = service.out;
+    let outcome = match &call.reason {
+        _ if seconds > 0 => CallOutcome::Answered,
+        Some(Reason::Missed) => CallOutcome::Missed,
+        Some(Reason::Busy) => CallOutcome::Declined,
+        // Hung up before it was answered: by who called, or by who was called.
+        Some(Reason::Hangup) if outgoing => CallOutcome::Cancelled,
+        Some(Reason::Hangup) => CallOutcome::Declined,
+        _ => CallOutcome::Failed,
+    };
+    Some(CallRecord {
+        id: call.call_id.to_string(),
+        chat,
+        outgoing,
+        video: call.video,
+        group: false,
+        at: Timestamp::from_secs(i64::from(service.date)),
+        seconds,
+        outcome,
+    })
 }
 
 /// What happened in a chat, told as a line of it.
@@ -1189,5 +1219,31 @@ mod tests {
         );
         assert_eq!(shown.spans, [Span { start: 0, len: 4, style: SpanStyle::Bold }]);
         assert_eq!(shown.sponsor, None);
+    }
+
+    #[test]
+    fn the_line_of_a_call_is_a_call_of_the_history() {
+        use tl::enums::PhoneCallDiscardReason as Reason;
+        let memory = Memory::default();
+        let users = people();
+        let book = Book::new(&users, &[], &memory, ME);
+        let call = |out: bool, reason: Option<Reason>, duration: Option<i32>| {
+            let action = tl::types::MessageActionPhoneCall { video: false, call_id: 77, reason, duration };
+            let raw =
+                tl::types::MessageService { out, ..fixtures::service(9, fixtures::peer_user(ANA), action.into()) };
+            call_record(&raw.into(), &book).unwrap()
+        };
+        let talked = call(true, Some(Reason::Hangup), Some(61));
+        assert_eq!((talked.id.as_str(), talked.outgoing, talked.seconds), ("77", true, 61));
+        assert_eq!((talked.outcome, talked.at), (CallOutcome::Answered, Timestamp::from_secs(1_700_000_009)));
+        assert_eq!(talked.chat, book.jid(&fixtures::peer_user(ANA)).unwrap());
+        assert_eq!(call(false, Some(Reason::Missed), None).outcome, CallOutcome::Missed);
+        assert_eq!(call(false, Some(Reason::Hangup), None).outcome, CallOutcome::Declined);
+        assert_eq!(call(true, Some(Reason::Hangup), None).outcome, CallOutcome::Cancelled);
+        assert_eq!(call(true, Some(Reason::Busy), None).outcome, CallOutcome::Declined);
+        assert_eq!(call(true, Some(Reason::Disconnect), None).outcome, CallOutcome::Failed);
+        // Any other line is not a call.
+        let other = fixtures::service(10, fixtures::peer_user(ANA), tl::enums::MessageAction::ScreenshotTaken);
+        assert!(call_record(&other.into(), &book).is_none());
     }
 }
