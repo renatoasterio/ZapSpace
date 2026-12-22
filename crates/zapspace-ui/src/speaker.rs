@@ -10,6 +10,11 @@
 //! A sound the user may move about in (the audio of a message) is played through `cpal`
 //! on the Mac too, whenever it is one this program decodes: `afplay` starts at the
 //! beginning and nowhere else. So is the tone heard while a call rings on the other side.
+//!
+//! The device is opened, held and let go by a thread of the sound's own, never by the
+//! window's: opening it asks the system's sound service, and letting it go waits for the
+//! device's thread to end. On Windows either may take seconds (a Bluetooth headset that
+//! wakes up, a driver that does not answer), and the window would stop answering with it.
 
 use std::path::Path;
 #[cfg(target_os = "macos")]
@@ -27,7 +32,7 @@ enum Inner {
     #[cfg(target_os = "macos")]
     Process(Child),
     Device {
-        _stream: cpal::Stream,
+        _held: device::Held,
         place: Arc<Place>,
     },
     /// Played without a sound and without a device (the window on show for tests): only
@@ -66,8 +71,8 @@ impl Playing {
         if quiet {
             return Some(Self { inner: Inner::Elsewhere });
         }
-        let (stream, place) = device::play(rate, samples, 0.0, false, 1.0)?;
-        Some(Self { inner: Inner::Device { _stream: stream, place } })
+        let (held, place) = device::play(rate, samples, 0.0, false, 1.0)?;
+        Some(Self { inner: Inner::Device { _held: held, place } })
     }
 
     /// Starts playing the file at `path` so that it can be moved about in
@@ -85,14 +90,14 @@ impl Playing {
             let (since, at) = (Instant::now(), length.mul_f32(from));
             return Some(Self { inner: Inner::Silent { since, at, length, speed } });
         }
-        let (stream, place) = device::play(rate, samples, from, false, speed)?;
-        Some(Self { inner: Inner::Device { _stream: stream, place } })
+        let (held, place) = device::play(rate, samples, from, false, speed)?;
+        Some(Self { inner: Inner::Device { _held: held, place } })
     }
 
     /// Plays `samples` (one channel, `rate` a second) over and over, until dropped.
     pub fn tone(rate: u32, samples: Vec<i16>) -> Option<Self> {
-        let (stream, place) = device::play(rate, samples, 0.0, true, 1.0)?;
-        Some(Self { inner: Inner::Device { _stream: stream, place } })
+        let (held, place) = device::play(rate, samples, 0.0, true, 1.0)?;
+        Some(Self { inner: Inner::Device { _held: held, place } })
     }
 
     /// How far through the sound it is, from 0 to 1; `None` for one played by another
@@ -148,12 +153,17 @@ impl Playing {
         }
     }
 
+    /// Whether nothing was heard of a sound that is over: the speakers could not be opened.
+    pub fn was_mute(&self) -> bool {
+        matches!(&self.inner, Inner::Device { place, .. } if place.mute.load(Ordering::Relaxed))
+    }
+
     /// Whether the sound has come to its end.
     pub fn is_over(&mut self) -> bool {
         match &mut self.inner {
             #[cfg(target_os = "macos")]
             Inner::Process(child) => !matches!(child.try_wait(), Ok(None)),
-            Inner::Device { place, .. } => place.over.load(Ordering::Relaxed),
+            Inner::Device { place, .. } => place.over.load(Ordering::Acquire),
             Inner::Silent { since, at, length, speed } => *at + since.elapsed().mul_f32(*speed) >= *length,
             Inner::Elsewhere => true,
         }
@@ -167,7 +177,7 @@ impl Drop for Playing {
             let _ = child.kill();
             let _ = child.wait();
         }
-        // A stream stops when it is dropped.
+        // The thread that holds the device lets it go once nobody holds the other end.
     }
 }
 
@@ -191,6 +201,8 @@ struct Place {
     jump: AtomicU64,
     /// The last sample has been handed to the device.
     over: AtomicBool,
+    /// The device could not be opened: nothing was heard.
+    mute: AtomicBool,
     /// How many times as fast as it was recorded it plays: the bits of an `f32`.
     speed: AtomicU32,
 }
@@ -296,40 +308,94 @@ mod device {
     use std::path::Path;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+    use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+    use std::time::Duration;
 
     use cpal::traits::{DeviceTrait as _, HostTrait as _, StreamTrait as _};
 
     use super::{NO_JUMP, Pacer, Place};
 
+    /// How often the thread that holds a device looks whether its sound is over.
+    const LOOK: Duration = Duration::from_millis(250);
+
+    /// Keeps a sound playing. Dropping it stops the sound, and waits for nothing.
+    pub struct Held {
+        _end: Sender<()>,
+    }
+
     /// Plays `samples` (one channel, `rate` a second) on the default speakers, from `from`
     /// of the way through them and `speed` times as fast; `looped` starts again at the
-    /// end, for ever. What is returned with the stream tells how far it is and takes
-    /// where to go on from, and how fast.
-    pub fn play(
-        rate: u32,
-        samples: Vec<i16>,
-        from: f32,
-        looped: bool,
-        speed: f32,
-    ) -> Option<(cpal::Stream, Arc<Place>)> {
-        let device = cpal::default_host().default_output_device()?;
-        let config = device.default_output_config().ok()?;
-        let channels = usize::from(config.channels()).max(1);
-        let step = f64::from(rate) / f64::from(config.sample_rate().0.max(1));
+    /// end, for ever. What is returned with it tells how far it is and takes where to go
+    /// on from, and how fast. It returns at once: speakers that cannot be opened are known
+    /// later, as a sound that is over.
+    pub fn play(rate: u32, samples: Vec<i16>, from: f32, looped: bool, speed: f32) -> Option<(Held, Arc<Place>)> {
         let start = (f64::from(from) * samples.len() as f64).floor();
         let place = Arc::new(Place {
             length: samples.len() as u64,
             at: AtomicU64::new(start as u64),
             jump: AtomicU64::new(NO_JUMP),
             over: AtomicBool::new(false),
+            mute: AtomicBool::new(false),
             speed: AtomicU32::new(speed.to_bits()),
         });
+        let (end, ended) = mpsc::channel();
+        let shared = place.clone();
+        std::thread::Builder::new()
+            .name("zapspace-sound".into())
+            .spawn(move || {
+                hold(|| open(rate, samples, start, looped, speed, shared.clone()), &ended, &shared);
+            })
+            .ok()?;
+        Some((Held { _end: end }, place))
+    }
+
+    /// Opens a device with `open` and holds it until its sound is over, or nobody wants it
+    /// any more.
+    pub fn hold<S>(open: impl FnOnce() -> Option<S>, ended: &Receiver<()>, place: &Place) {
+        let nobody = |wait| !matches!(ended.recv_timeout(wait), Err(RecvTimeoutError::Timeout));
+        // Stopped before its turn came: the device is not even asked for.
+        if nobody(Duration::ZERO) {
+            return;
+        }
+        let Some(_stream) = open() else {
+            tracing::warn!("the speakers could not be opened: a sound was not played");
+            place.mute.store(true, Ordering::Relaxed);
+            place.over.store(true, Ordering::Release);
+            return;
+        };
+        // Over is when the last sample was handed to the device, not when it was heard: the
+        // device is let go a look later.
+        let mut last_look = false;
+        while !nobody(LOOK) && !last_look {
+            last_look = place.over.load(Ordering::Relaxed);
+        }
+    }
+
+    /// Opens the default speakers and starts the sound on them.
+    fn open(
+        rate: u32,
+        samples: Vec<i16>,
+        start: f64,
+        looped: bool,
+        speed: f32,
+        place: Arc<Place>,
+    ) -> Option<cpal::Stream> {
+        let device = cpal::default_host().default_output_device()?;
+        let config = device.default_output_config().ok()?;
+        let channels = usize::from(config.channels()).max(1);
+        let step = f64::from(rate) / f64::from(config.sample_rate().0.max(1));
+        // The device went away while it played (a headset taken off): the sound is over.
+        let lost = place.clone();
+        let failed = move |error| {
+            tracing::warn!(%error, "the speakers stopped a sound");
+            lost.over.store(true, Ordering::Relaxed);
+        };
         let mut source = Source {
             samples,
             step,
             at: start,
             looped,
-            place: place.clone(),
+            place,
             pacer: Pacer::new(rate),
             speed,
             before: 0.0,
@@ -338,7 +404,6 @@ mod device {
             between: 2.0,
         };
         let stream_config = config.config();
-        let failed = |_| {};
         let stream = match config.sample_format() {
             cpal::SampleFormat::F32 => device.build_output_stream(
                 &stream_config,
@@ -366,7 +431,7 @@ mod device {
         }
         .ok()?;
         stream.play().ok()?;
-        Some((stream, place))
+        Some(stream)
     }
 
     /// The samples, at the speed asked for, stretched to the device's rate by drawing a
@@ -512,6 +577,61 @@ mod tests {
         assert!((0.19..0.35).contains(&at), "{at}");
         assert!(fast.set_speed(1.0));
         assert!(fast.progress().unwrap() >= at);
+    }
+
+    #[test]
+    fn a_sound_is_let_go_without_waiting_for_its_device() {
+        use std::sync::mpsc;
+
+        /// Stands for a device; tells when it is let go.
+        struct Device(mpsc::Sender<()>);
+        impl Drop for Device {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+            }
+        }
+        let place = |over| {
+            Arc::new(Place {
+                length: 1,
+                at: AtomicU64::new(0),
+                jump: AtomicU64::new(NO_JUMP),
+                over: AtomicBool::new(over),
+                mute: AtomicBool::new(false),
+                speed: AtomicU32::new(1.0_f32.to_bits()),
+            })
+        };
+        let soon = Duration::from_secs(5);
+
+        // A device that takes its time to open: whoever stops the sound does not wait for it.
+        let (end, ended) = mpsc::channel::<()>();
+        let (opening, opened) = mpsc::channel();
+        let (answer, answered) = mpsc::channel::<()>();
+        let (gone, went) = mpsc::channel();
+        let slow = place(false);
+        std::thread::spawn(move || {
+            let open = || {
+                opening.send(()).unwrap();
+                answered.recv().unwrap();
+                Some(Device(gone))
+            };
+            device::hold(open, &ended, &slow);
+        });
+        opened.recv_timeout(soon).unwrap();
+        drop(end);
+        answer.send(()).unwrap();
+        went.recv_timeout(soon).expect("the device is let go once it answers");
+
+        // A sound that came to its end lets go of the device by itself.
+        let (_end, ended) = mpsc::channel::<()>();
+        let (gone, went) = mpsc::channel();
+        device::hold(|| Some(Device(gone)), &ended, &place(true));
+        went.try_recv().unwrap();
+
+        // Speakers that cannot be opened: the sound is over, so that nobody waits for it.
+        let (_end, ended) = mpsc::channel::<()>();
+        let none = place(false);
+        device::hold(|| None::<Device>, &ended, &none);
+        assert!(none.over.load(Ordering::Relaxed) && none.mute.load(Ordering::Relaxed));
     }
 
     /// How many times a sound crosses from below to above nothing.

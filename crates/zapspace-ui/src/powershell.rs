@@ -5,12 +5,26 @@
 //! script travels as `-EncodedCommand` (UTF-16 in Base64), so nothing in it has to be
 //! quoted for the command line.
 
+/// `CREATE_NO_WINDOW`: PowerShell is a console program, and the window has no console.
+#[cfg(windows)]
+const NO_WINDOW: u32 = 0x0800_0000;
+
+/// Like [`command`], for a script that gives way to the window and to every other program.
+/// Not for one that starts a program the user goes on using, which would be left behind too.
+#[cfg(windows)]
+pub fn command_behind(script: &str) -> std::process::Command {
+    use std::os::windows::process::CommandExt as _;
+    /// `BELOW_NORMAL_PRIORITY_CLASS`.
+    const BEHIND: u32 = 0x0000_4000;
+    let mut command = command(script, false);
+    command.creation_flags(NO_WINDOW | BEHIND);
+    command
+}
+
 /// A PowerShell that runs `script` with no profile, no window and no console.
 #[cfg(windows)]
 pub fn command(script: &str, dialog: bool) -> std::process::Command {
     use std::os::windows::process::CommandExt as _;
-    /// `CREATE_NO_WINDOW`: PowerShell is a console program, and the window has no console.
-    const NO_WINDOW: u32 = 0x0800_0000;
     let mut command = std::process::Command::new("powershell.exe");
     command.args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden"]);
     if dialog {

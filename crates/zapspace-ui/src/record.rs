@@ -72,6 +72,8 @@ pub struct Review {
     levels: Vec<u8>,
     file: Option<PathBuf>,
     playing: Option<(Playing, Instant)>,
+    /// It was played and not heard: the speakers could not be opened.
+    mute: bool,
     /// Play without sound (a script is at the controls).
     quiet: bool,
 }
@@ -79,7 +81,7 @@ pub struct Review {
 impl Review {
     pub fn new(recording: Recording, quiet: bool) -> Self {
         let levels = zapspace_media::voice::levels(&recording.samples, zapspace_media::voice::LEVELS);
-        Self { recording, levels, file: None, playing: None, quiet }
+        Self { recording, levels, file: None, playing: None, mute: false, quiet }
     }
 
     pub fn duration(&self) -> Duration {
@@ -95,11 +97,17 @@ impl Review {
     pub fn progress(&mut self) -> Option<f32> {
         let (sound, started) = self.playing.as_mut()?;
         if sound.is_over() {
+            self.mute = sound.was_mute();
             self.playing = None;
             return None;
         }
         let whole = self.recording.duration().as_secs_f32().max(0.001);
         Some((started.elapsed().as_secs_f32() / whole).min(1.0))
+    }
+
+    /// Whether the speakers could not be opened for it, said once.
+    pub fn take_mute(&mut self) -> bool {
+        std::mem::take(&mut self.mute)
     }
 
     /// Plays the recording, or stops it if it is playing. `folder` is where its file may be

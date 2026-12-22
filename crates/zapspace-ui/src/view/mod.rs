@@ -391,16 +391,19 @@ impl eframe::App for ZapApp {
     /// running, alone, while the window is covered or minimized and nothing is drawn: the
     /// accounts keep being followed and the title keeps its count, without a single frame.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        crate::watch::enter("mensagens");
         for msg in self.inbox.try_iter() {
             self.model.apply(msg);
         }
         self.worker.submit(self.model.take_tasks());
         let (in_front, shown) = ctx.input(|input| (input.raw.focused, input.viewport().visible() != Some(false)));
         self.model.sync_focus(in_front && shown);
+        crate::watch::enter("listas");
         // The lists are read from the disk when there is somebody to look at them.
         if shown && let Some(wait) = self.model.refresh() {
             ctx.request_repaint_after(wait);
         }
+        crate::watch::enter("avisos");
         self.desk.show(&self.model.unread_counts());
         let alerts = self.model.take_alerts();
         if !alerts.is_empty() {
@@ -448,6 +451,7 @@ impl eframe::App for ZapApp {
             self.title = title;
         }
         self.script(ctx);
+        crate::watch::rest();
     }
 
     /// The script's turn (`--play`): its pointer, keys and files go into the frame's input.
@@ -459,6 +463,7 @@ impl eframe::App for ZapApp {
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        crate::watch::enter("desenho");
         let ctx = ui.ctx().clone();
         if let Some(play) = self.options.play.as_mut() {
             play.drawn();
@@ -626,6 +631,9 @@ impl eframe::App for ZapApp {
         if self.model.opened.tick() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
+        if self.model.opened.take_mute() {
+            self.model.notice = Some(crate::open::CANNOT_PLAY.to_owned());
+        }
         // What was seen a single time leaves nothing behind once it is closed.
         self.model.sweep_once();
         if self.drop_hover {
@@ -642,6 +650,7 @@ impl eframe::App for ZapApp {
         for order in self.model.take_speech_orders() {
             self.worker.bring_speech(order);
         }
+        crate::watch::rest();
     }
 }
 

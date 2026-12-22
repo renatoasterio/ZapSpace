@@ -1750,6 +1750,9 @@ fn review_row(
         None => pill,
     };
     let progress = review.progress();
+    if review.take_mute() && matches!(take, Take::Going) {
+        take = Take::CannotPlay;
+    }
     let (icon, label) = if progress.is_some() { (Icon::Stop, "Parar") } else { (Icon::Play, "Ouvir a gravação") };
     if pill_button(ui, who, pos2(pill.left() + 23.0, pill.center().y), "composer-hear", icon, label)
         && !review.toggle(scratch)
