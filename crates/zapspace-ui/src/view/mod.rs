@@ -1,6 +1,7 @@
 //! The window: the rail of accounts on the left, the chat list beside it, the
 //! conversation on the right. This module owns the frame loop; the parts live next to it.
 
+mod album;
 mod attach;
 mod brand;
 mod chats;
@@ -343,7 +344,10 @@ impl ZapApp {
             || self.model.status_draft.is_some()
             || self.emoji.is_open()
             || self.forward.is_open()
+            || self.conversation.album.is_some()
             || self.share.is_open()
+            // An open menu is what the key closes.
+            || egui::Popup::is_any_open(ctx)
             // The key first leaves what is being done in the conversation.
             || self.model.picked.is_some()
             || self.model.revoke_asked.is_some()
@@ -551,6 +555,15 @@ impl eframe::App for ZapApp {
                 None => {}
             }
         }
+        // What is open over the sheet of an album now, before this frame's Escape closes it.
+        let over_album = self.dialogs.is_open()
+            || self.model.opened.viewer.is_some()
+            || self.emoji.is_open()
+            || self.forward.is_open()
+            || self.model.revoke_asked.is_some()
+            || self.model.remove_asked.is_some()
+            || self.model.reached.is_some()
+            || egui::Popup::is_any_open(&ctx);
         let mut action = None;
         egui::CentralPanel::default().frame(egui::Frame::new().fill(palette.canvas)).show(ui, |ui| {
             if !has_accounts {
@@ -607,6 +620,7 @@ impl eframe::App for ZapApp {
         }
         editor::show(&ctx, &mut self.model, &mut self.editor);
         post::show(&ctx, &mut self.model, &mut self.post);
+        album::show(&ctx, &mut self.model, &mut self.conversation, over_album);
         match self.conversation.asked.take() {
             Some(conversation::Asked::Emojis(message)) => self.emoji.open(message),
             Some(conversation::Asked::Forward(message)) => self.forward.open(message),

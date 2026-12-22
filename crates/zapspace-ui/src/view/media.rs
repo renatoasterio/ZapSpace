@@ -153,6 +153,42 @@ pub fn radius(bubble_radius: u8, from_me: bool, tail: bool) -> CornerRadius {
     round
 }
 
+/// The room between two photos drawn together.
+pub const TILE_GAP: f32 = 3.0;
+
+/// How big the block of several photos drawn together is: a square of two by two.
+pub fn album_size(max_width: f32) -> Vec2 {
+    Vec2::splat(PICTURE_ROOM.x.min(max_width - 2.0 * FRAME_PAD).round())
+}
+
+/// Where the first four of several photos go in their block, and the corners of each: the
+/// block's own on the outside, almost none between them.
+pub fn album_tiles(block: Rect, round: CornerRadius) -> [(Rect, CornerRadius); 4] {
+    let size = (block.size() - Vec2::splat(TILE_GAP)) / 2.0;
+    let at = |column: f32, row: f32| {
+        Rect::from_min_size(block.min + vec2(column * (size.x + TILE_GAP), row * (size.y + TILE_GAP)), size)
+    };
+    let inner = CornerRadius::same(2);
+    [
+        (at(0.0, 0.0), CornerRadius { nw: round.nw, ..inner }),
+        (at(1.0, 0.0), CornerRadius { ne: round.ne, ..inner }),
+        (at(0.0, 1.0), CornerRadius { sw: round.sw, ..inner }),
+        (at(1.0, 1.0), CornerRadius { se: round.se, ..inner }),
+    ]
+}
+
+/// The veil over the last photo shown of several, with how many more there are, that one included.
+pub fn paint_more(painter: &Painter, tile: Rect, corners: CornerRadius, left: usize) {
+    painter.rect_filled(tile, corners, Color32::from_black_alpha(140));
+    painter.text(
+        tile.center(),
+        eframe::egui::Align2::CENTER_CENTER,
+        format!("+{left}"),
+        fonts::semibold(30.0),
+        Color32::WHITE,
+    );
+}
+
 impl Plan<'_> {
     /// A photo, a video or a sticker: what is drawn is a picture, which sets the width of its bubble.
     pub fn is_picture(&self) -> bool {
@@ -451,8 +487,10 @@ pub fn stamp(painter: &Painter, picture: Rect, time: &Arc<Galley>, mark: Option<
 /// Most previews opened in one frame: a conversation full of photos appears at once, and the
 /// rest follow on the next frames instead of stalling this one.
 const OPENED_PER_FRAME: usize = 3;
-/// Most previews that stay in memory as pictures. Each is 192 pixels on its side at most.
-const KEPT: usize = 32;
+/// Most previews that stay in memory as pictures. Each is 192 pixels on its side at most, so
+/// all of them are under 10 MB. The sheet with all the photos of an album shows two dozen at a
+/// time over a conversation with its own: fewer kept than on screen would be opened in circles.
+const KEPT: usize = 64;
 
 /// The previews of the pictures on screen, as textures.
 #[derive(Default)]

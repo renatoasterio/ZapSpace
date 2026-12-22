@@ -439,6 +439,13 @@ impl Inner {
         {
             tracing::warn!(%error, "could not read again the messages that were not shown");
         }
+        // And some of them were never a message: they stood in the chat as one all the same.
+        if record.channel.is_whatsapp()
+            && let Some(is_nothing) = zapspace_wa::nothing_reader()
+            && let Err(error) = archive.drop_unsupported(is_nothing)
+        {
+            tracing::warn!(%error, "could not take out what was kept as a message and is not one");
+        }
         let profile = load_profile(record, &archive);
         let shared = Arc::new(Shared::new(dirs, archive, self.events.clone(), profile));
         let (commands, receiver) = mpsc::unbounded_channel();

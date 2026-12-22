@@ -779,6 +779,30 @@ fn pretend_attachment(place: usize, message: &mut Message) {
     }
 }
 
+/// 22 photos sent one after the other at the end of a conversation, as whoever shows a car
+/// for sale sends them: the conversation draws them together.
+fn pretend_album(talk: &mut Vec<Message>) {
+    let Some(last) = talk.iter().rfind(|message| !message.from_me).cloned() else {
+        return;
+    };
+    let from = talk.last().map_or(last.timestamp, |message| message.timestamp).as_millis();
+    for index in 0..22 {
+        // Photos the pretend server has at full size (see `pretend_files`).
+        let (place, width, height, scene) = [(8, 1600, 1067, 0), (11, 1080, 1350, 2), (17, 1350, 1080, 1)][index % 3];
+        talk.push(Message {
+            id: zapspace_model::MessageId::generate(),
+            timestamp: Timestamp::from_millis(from + 60_000 + 2_000 * index as i64),
+            kind: MessageKind::Image,
+            text: None,
+            quote: None,
+            extra: None,
+            media: Some(pretend_picture("image/jpeg", width, height, scene)),
+            raw: Some(pretend_raw(place)),
+            ..last.clone()
+        });
+    }
+}
+
 /// Contact cards near the newest end of a conversation: one somebody shared of a person
 /// who has a picture, and one the account owner shared of a number nobody here knows.
 fn pretend_cards(talk: &mut [Message], account: &DemoAccount) {
@@ -1031,6 +1055,7 @@ async fn open_demo(
             }
             if index == 2 {
                 pretend_signs(&mut talk);
+                pretend_album(&mut talk);
             }
             server.queue_history(talk);
         }

@@ -246,101 +246,135 @@ impl Player {
 /// The ends of a call's sound that the devices would hold.
 type FarEnds = (Sender<Vec<i16>>, Receiver<Vec<i16>>);
 
+/// The microphone and the speakers, running, and whether one of them went away since.
+type Devices = ((cpal::Stream, cpal::Stream), Arc<AtomicBool>, CallAudio);
+
+/// Opens the default microphone and the default speakers. It can take long.
+fn open_devices() -> Result<Devices, TalkError> {
+    let host = cpal::default_host();
+    let microphone = host.default_input_device().ok_or(TalkError::NoMicrophone)?;
+    let speakers = host.default_output_device().ok_or(TalkError::NoSpeaker)?;
+    let (mic_in, mic) = async_channel::bounded(MIC_WAITING);
+    let (speaker, speaker_out) = async_channel::bounded(SPEAKER_WAITING * 2);
+    let (played, cleaner) = crate::clean::pair(crate::clean::raw_from_env());
+    let broken = Arc::new(AtomicBool::new(false));
+    let on_error = |broken: &Arc<AtomicBool>| {
+        let broken = broken.clone();
+        move |_error: cpal::StreamError| broken.store(true, Ordering::Relaxed)
+    };
+
+    let supported = microphone.default_input_config().map_err(|_| TalkError::Failed)?;
+    let format = supported.sample_format();
+    let config: cpal::StreamConfig = supported.into();
+    let mut framer = Framer::new(config.channels, config.sample_rate.0, cleaner, mic_in);
+    let input = match format {
+        cpal::SampleFormat::F32 => microphone.build_input_stream(
+            &config,
+            move |data: &[f32], _: &cpal::InputCallbackInfo| framer.feed(data.iter().copied()),
+            on_error(&broken),
+            None,
+        ),
+        cpal::SampleFormat::I16 => microphone.build_input_stream(
+            &config,
+            move |data: &[i16], _: &cpal::InputCallbackInfo| {
+                framer.feed(data.iter().map(|&sample| f32::from(sample) / 32_768.0));
+            },
+            on_error(&broken),
+            None,
+        ),
+        cpal::SampleFormat::U16 => microphone.build_input_stream(
+            &config,
+            move |data: &[u16], _: &cpal::InputCallbackInfo| {
+                framer.feed(data.iter().map(|&sample| (f32::from(sample) - 32_768.0) / 32_768.0));
+            },
+            on_error(&broken),
+            None,
+        ),
+        _ => return Err(TalkError::Unsupported),
+    }
+    .map_err(|_| TalkError::Failed)?;
+
+    let supported = speakers.default_output_config().map_err(|_| TalkError::NoSpeaker)?;
+    let format = supported.sample_format();
+    let config: cpal::StreamConfig = supported.into();
+    let channels = usize::from(config.channels);
+    let mut player = Player::new(config.sample_rate.0, speaker_out, played);
+    let output = match format {
+        cpal::SampleFormat::F32 => speakers.build_output_stream(
+            &config,
+            move |data: &mut [f32], _: &cpal::OutputCallbackInfo| player.fill(data, channels, crate::clean::soft_limit),
+            on_error(&broken),
+            None,
+        ),
+        cpal::SampleFormat::I16 => speakers.build_output_stream(
+            &config,
+            move |data: &mut [i16], _: &cpal::OutputCallbackInfo| {
+                player.fill(data, channels, crate::clean::to_i16);
+            },
+            on_error(&broken),
+            None,
+        ),
+        cpal::SampleFormat::U16 => speakers.build_output_stream(
+            &config,
+            move |data: &mut [u16], _: &cpal::OutputCallbackInfo| {
+                player.fill(data, channels, |value| ((crate::clean::soft_limit(value) + 1.0) * 32_767.5) as u16);
+            },
+            on_error(&broken),
+            None,
+        ),
+        _ => return Err(TalkError::Unsupported),
+    }
+    .map_err(|_| TalkError::NoSpeaker)?;
+
+    input.play().map_err(|_| TalkError::Failed)?;
+    output.play().map_err(|_| TalkError::NoSpeaker)?;
+    Ok(((input, output), broken, CallAudio { mic, speaker }))
+}
+
 /// The devices of a call, open. Dropping it closes the microphone and the speakers.
+///
+/// They belong to a thread of their own, which opens them and holds them: a system can take
+/// long to hand a device over (Windows, with some drivers, for as long as it likes), and the
+/// window must not wait for that.
 pub struct Rig {
-    /// `None` for the make-believe rig of the scripted demo.
-    _input: Option<cpal::Stream>,
-    _output: Option<cpal::Stream>,
+    /// Gone, it tells the thread that holds the devices to let go of them. `None` for the
+    /// make-believe rig of the scripted demo.
+    _end: Option<std::sync::mpsc::Sender<()>>,
     /// The far ends of a make-believe rig, kept so that the call does not see them closed.
     _held: Option<FarEnds>,
     broken: Arc<AtomicBool>,
 }
 
+/// What came of opening the devices: them, and where the sound of the call comes from and
+/// goes to.
+pub type Opened = Result<(Rig, CallAudio), TalkError>;
+
 impl Rig {
-    /// Opens the default microphone and the default speakers. The second value is what the
-    /// call takes: where its sound comes from and goes to.
-    pub fn open() -> Result<(Self, CallAudio), TalkError> {
-        let host = cpal::default_host();
-        let microphone = host.default_input_device().ok_or(TalkError::NoMicrophone)?;
-        let speakers = host.default_output_device().ok_or(TalkError::NoSpeaker)?;
-        let (mic_in, mic) = async_channel::bounded(MIC_WAITING);
-        let (speaker, speaker_out) = async_channel::bounded(SPEAKER_WAITING * 2);
-        let (played, cleaner) = crate::clean::pair(crate::clean::raw_from_env());
-        let broken = Arc::new(AtomicBool::new(false));
-        let on_error = |broken: &Arc<AtomicBool>| {
-            let broken = broken.clone();
-            move |_error: cpal::StreamError| broken.store(true, Ordering::Relaxed)
-        };
-
-        let supported = microphone.default_input_config().map_err(|_| TalkError::Failed)?;
-        let format = supported.sample_format();
-        let config: cpal::StreamConfig = supported.into();
-        let mut framer = Framer::new(config.channels, config.sample_rate.0, cleaner, mic_in);
-        let input = match format {
-            cpal::SampleFormat::F32 => microphone.build_input_stream(
-                &config,
-                move |data: &[f32], _: &cpal::InputCallbackInfo| framer.feed(data.iter().copied()),
-                on_error(&broken),
-                None,
-            ),
-            cpal::SampleFormat::I16 => microphone.build_input_stream(
-                &config,
-                move |data: &[i16], _: &cpal::InputCallbackInfo| {
-                    framer.feed(data.iter().map(|&sample| f32::from(sample) / 32_768.0));
-                },
-                on_error(&broken),
-                None,
-            ),
-            cpal::SampleFormat::U16 => microphone.build_input_stream(
-                &config,
-                move |data: &[u16], _: &cpal::InputCallbackInfo| {
-                    framer.feed(data.iter().map(|&sample| (f32::from(sample) - 32_768.0) / 32_768.0));
-                },
-                on_error(&broken),
-                None,
-            ),
-            _ => return Err(TalkError::Unsupported),
+    /// Opens the default microphone and the default speakers, away from here: what comes of
+    /// it is told on the channel. Dropping the channel gives up on them.
+    pub fn open() -> std::sync::mpsc::Receiver<Opened> {
+        let (tell, told) = std::sync::mpsc::channel();
+        let failed = tell.clone();
+        let started = std::thread::Builder::new().name("zapspace-call-sound".into()).spawn(move || {
+            let (end, ended) = std::sync::mpsc::channel::<()>();
+            match open_devices() {
+                Ok((streams, broken, audio)) => {
+                    let rig = Self { _end: Some(end), _held: None, broken };
+                    // With nobody to take it the rig is gone at once, and the devices with it.
+                    let _ = tell.send(Ok((rig, audio)));
+                    // Nothing is ever sent: this ends when the rig is dropped.
+                    let _ = ended.recv();
+                    drop(streams);
+                }
+                Err(error) => {
+                    let _ = tell.send(Err(error));
+                }
+            }
+        });
+        if started.is_err() {
+            let _ = failed.send(Err(TalkError::Failed));
         }
-        .map_err(|_| TalkError::Failed)?;
-
-        let supported = speakers.default_output_config().map_err(|_| TalkError::NoSpeaker)?;
-        let format = supported.sample_format();
-        let config: cpal::StreamConfig = supported.into();
-        let channels = usize::from(config.channels);
-        let mut player = Player::new(config.sample_rate.0, speaker_out, played);
-        let output = match format {
-            cpal::SampleFormat::F32 => speakers.build_output_stream(
-                &config,
-                move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
-                    player.fill(data, channels, crate::clean::soft_limit)
-                },
-                on_error(&broken),
-                None,
-            ),
-            cpal::SampleFormat::I16 => speakers.build_output_stream(
-                &config,
-                move |data: &mut [i16], _: &cpal::OutputCallbackInfo| {
-                    player.fill(data, channels, crate::clean::to_i16);
-                },
-                on_error(&broken),
-                None,
-            ),
-            cpal::SampleFormat::U16 => speakers.build_output_stream(
-                &config,
-                move |data: &mut [u16], _: &cpal::OutputCallbackInfo| {
-                    player.fill(data, channels, |value| ((crate::clean::soft_limit(value) + 1.0) * 32_767.5) as u16);
-                },
-                on_error(&broken),
-                None,
-            ),
-            _ => return Err(TalkError::Unsupported),
-        }
-        .map_err(|_| TalkError::NoSpeaker)?;
-
-        input.play().map_err(|_| TalkError::Failed)?;
-        output.play().map_err(|_| TalkError::NoSpeaker)?;
-        let rig = Self { _input: Some(input), _output: Some(output), _held: None, broken };
-        Ok((rig, CallAudio { mic, speaker }))
+        told
     }
 
     /// A rig with no device behind it: nothing is heard and nothing is said. For the
@@ -348,12 +382,7 @@ impl Rig {
     pub fn pretend() -> (Self, CallAudio) {
         let (mic_in, mic) = async_channel::bounded(MIC_WAITING);
         let (speaker, speaker_out) = async_channel::bounded(SPEAKER_WAITING * 2);
-        let rig = Self {
-            _input: None,
-            _output: None,
-            _held: Some((mic_in, speaker_out)),
-            broken: Arc::new(AtomicBool::new(false)),
-        };
+        let rig = Self { _end: None, _held: Some((mic_in, speaker_out)), broken: Arc::new(AtomicBool::new(false)) };
         (rig, CallAudio { mic, speaker })
     }
 
@@ -459,6 +488,16 @@ mod tests {
         let heard = (1..FADE_IN).map(|_| player.pull()).last().unwrap();
         assert!((heard - 4000.0 / 32_768.0).abs() < 1e-6, "{heard}");
         assert_eq!(speaker.len(), 2);
+    }
+
+    #[test]
+    fn the_thread_that_holds_the_devices_ends_with_the_rig() {
+        // What the thread of `Rig::open` waits on, without asking this machine for a device.
+        let (end, ended) = std::sync::mpsc::channel::<()>();
+        let rig = Rig { _end: Some(end), _held: None, broken: Arc::new(AtomicBool::new(false)) };
+        assert!(matches!(ended.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+        drop(rig);
+        assert!(matches!(ended.recv(), Err(std::sync::mpsc::RecvError)));
     }
 
     #[test]

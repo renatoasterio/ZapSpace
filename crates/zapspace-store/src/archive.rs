@@ -1432,6 +1432,41 @@ impl Archive {
         Ok(changed)
     }
 
+    /// Takes out what was kept as a message this app could not show and is no message at all:
+    /// `is_nothing` tells it from the backend's own record. Anything else stays as it is.
+    /// Returns how many went.
+    pub fn drop_unsupported(&self, is_nothing: impl Fn(&[u8]) -> bool) -> Result<usize, StoreError> {
+        let mut conn = self.write();
+        let tx = conn.transaction()?;
+        let mut gone: Vec<(i64, i64, String)> = Vec::new();
+        {
+            let mut unread = tx.prepare(
+                "SELECT r.seq, m.ts, m.chat, r.data FROM message_raw AS r JOIN message AS m ON m.seq = r.seq
+                 WHERE m.kind = ?1",
+            )?;
+            let mut rows = unread.query([MessageKind::Unsupported.code()])?;
+            while let Some(row) = rows.next()? {
+                if is_nothing(row.get_ref(3)?.as_blob().unwrap_or_default()) {
+                    gone.push((row.get(0)?, row.get(1)?, row.get(2)?));
+                }
+            }
+        }
+        for (seq, ts, chat) in &gone {
+            tx.prepare_cached("DELETE FROM message WHERE seq = ?1")?.execute([seq])?;
+            // The chat's entry, when it was what it showed.
+            let shown: bool = tx
+                .prepare_cached(
+                    "SELECT EXISTS (SELECT 1 FROM chat WHERE jid = ?1 AND last_ts = ?2 AND last_kind = ?3)",
+                )?
+                .query_row(rusqlite::params![chat, ts, MessageKind::Unsupported.code()], |row| row.get(0))?;
+            if shown {
+                summarize_chat(&tx, &Jid::new(chat))?;
+            }
+        }
+        tx.commit()?;
+        Ok(gone.len())
+    }
+
     /// Keeps the backend's own record of a message we sent (for an attachment,
     /// the keys to download it again), as [`Message::raw`] does for one that
     /// arrived. Returns whether the message was there.
@@ -3622,6 +3657,25 @@ mod tests {
         let chat = archive.chat(&alice).unwrap().unwrap();
         assert_eq!((chat.last_kind, chat.last_text.as_deref()), (MessageKind::Text, Some("Seu pedido foi enviado")));
         assert_eq!(archive.search("enviado", None, 10).unwrap().len(), 1, "and search finds it");
+    }
+
+    #[test]
+    fn what_was_kept_as_a_message_and_is_not_one_is_taken_out() {
+        let (_dir, archive) = open_temp();
+        let words = text(ALICE, "A", 10, false, "oi");
+        let mut unknown = text(ALICE, "B", 20, false, "x");
+        (unknown.kind, unknown.text, unknown.raw) = (MessageKind::Unsupported, None, Some(vec![1]));
+        let mut nothing = unknown.clone();
+        (nothing.id, nothing.timestamp, nothing.raw) = (MessageId::new("C"), Timestamp::from_secs(30), Some(vec![2]));
+        archive.ingest(Origin::Live, &[words, unknown, nothing]).unwrap();
+
+        assert_eq!(archive.drop_unsupported(|raw| raw == [2]).unwrap(), 1);
+        assert_eq!(archive.drop_unsupported(|raw| raw == [2]).unwrap(), 0);
+        let alice = Jid::new(ALICE);
+        let page = archive.page(&alice, None, 10).unwrap();
+        let left: Vec<_> = page.messages.iter().map(|stored| stored.message.id.as_str()).collect();
+        assert_eq!(left, ["B", "A"], "what cannot be shown yet stays");
+        assert_eq!(archive.chat(&alice).unwrap().unwrap().last_timestamp, Timestamp::from_secs(20));
     }
 
     #[test]
