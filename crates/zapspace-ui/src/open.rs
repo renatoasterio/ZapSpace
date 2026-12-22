@@ -354,7 +354,7 @@ impl Opened {
         let waiting = self.waiting.remove(&key)?;
         let (from, speed) = (waiting.from, self.speed.times());
         let played = path.is_some_and(|path| self.player.play(&path, key, waiting.duration, from, speed, self.quiet));
-        (!played).then(|| "Não foi possível tocar este áudio.".to_owned())
+        (!played).then(|| CANNOT_PLAY.to_owned())
     }
 
     /// The viewer's picture was opened (or could not be).
@@ -390,6 +390,11 @@ impl Opened {
             self.look = None;
         }
         self.player.tick() || !self.waiting.is_empty()
+    }
+
+    /// Whether the speakers could not be opened for the last sound, said once.
+    pub fn take_mute(&mut self) -> bool {
+        std::mem::take(&mut self.player.mute)
     }
 
     /// Stops the sound and closes what the system is showing: the chat is gone, or the window closes.
@@ -484,6 +489,8 @@ impl Drop for Opened {
 #[derive(Default)]
 struct Player {
     playing: Option<Sound>,
+    /// The last sound ended without being heard: the speakers could not be opened.
+    mute: bool,
 }
 
 struct Sound {
@@ -537,6 +544,7 @@ impl Player {
         if let Some(playing) = &mut self.playing
             && playing.sound.is_over()
         {
+            self.mute = playing.sound.was_mute();
             self.playing = None;
         }
         self.playing.is_some()
@@ -548,6 +556,9 @@ impl Drop for Player {
         self.stop();
     }
 }
+
+/// What is said of a sound that could not be played.
+pub const CANNOT_PLAY: &str = "Não foi possível tocar este áudio.";
 
 pub fn fetch_error_text(reason: FetchError) -> &'static str {
     match reason {
@@ -561,7 +572,7 @@ pub fn fetch_error_text(reason: FetchError) -> &'static str {
 }
 
 /// The name a saved file gets: a document keeps its own, anything else is named after what it is.
-fn save_name(message: &Message) -> String {
+pub fn save_name(message: &Message) -> String {
     let own = message.media.as_ref().and_then(|info| info.file_name.as_deref()).map(clean_name).unwrap_or_default();
     if !own.is_empty() {
         return own;

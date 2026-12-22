@@ -55,7 +55,7 @@ pub(crate) fn capture(
     limit: Duration,
     cancel: &Cancel,
 ) -> Result<String, MediaError> {
-    capture_at(tool.as_ref(), tool, args, limit, cancel)
+    capture_at(tool.as_ref(), tool, args, limit, cancel, Pace::Usual)
 }
 
 /// Like [`run`], of a helper of ZapSpace's own: the file at `program`, spoken of as `tool`.
@@ -67,10 +67,11 @@ pub(crate) fn run_at(
     limit: Duration,
     cancel: &Cancel,
 ) -> Result<(), MediaError> {
-    capture_at(program.as_os_str(), tool, args, limit, cancel).map(drop)
+    capture_at(program.as_os_str(), tool, args, limit, cancel, Pace::Usual).map(drop)
 }
 
 /// Like [`capture`], of a helper of ZapSpace's own: the file at `program`, spoken of as `tool`.
+/// It works behind the window (see [`Pace::Behind`]).
 pub(crate) fn capture_from(
     program: &std::path::Path,
     tool: &'static str,
@@ -78,7 +79,19 @@ pub(crate) fn capture_from(
     limit: Duration,
     cancel: &Cancel,
 ) -> Result<String, MediaError> {
-    capture_at(program.as_os_str(), tool, args, limit, cancel)
+    capture_at(program.as_os_str(), tool, args, limit, cancel, Pace::Behind)
+}
+
+/// How a tool shares the processor with the rest.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code, reason = "the other systems share the processor well by themselves"))]
+enum Pace {
+    Usual,
+    /// Gives way to the window and to every other program: minutes of heavy work (a sound
+    /// being written down) that nobody waits for with the hand on the mouse. Windows hands
+    /// the processor out by priority, and at the usual one this work competes with the
+    /// window for it.
+    Behind,
 }
 
 fn capture_at(
@@ -87,6 +100,7 @@ fn capture_at(
     args: &[&OsStr],
     limit: Duration,
     cancel: &Cancel,
+    #[cfg_attr(not(windows), allow(unused_variables, reason = "see `Pace`"))] pace: Pace,
 ) -> Result<String, MediaError> {
     if cancel.is_cancelled() {
         return Err(MediaError::Cancelled);
@@ -97,7 +111,9 @@ fn capture_at(
         use std::os::windows::process::CommandExt as _;
         /// `CREATE_NO_WINDOW`: the tools are console programs, and the window has no console.
         const NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(NO_WINDOW);
+        /// `BELOW_NORMAL_PRIORITY_CLASS`.
+        const BEHIND: u32 = 0x0000_4000;
+        command.creation_flags(if pace == Pace::Behind { NO_WINDOW | BEHIND } else { NO_WINDOW });
     }
     let mut child =
         command.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(

@@ -52,6 +52,19 @@ pub fn words_reader() -> Option<WordsReader> {
     }
 }
 
+/// Tells whether the record kept with a message this app could not show is of no message at
+/// all, when this build speaks WhatsApp; `None` when it does not.
+pub fn nothing_reader() -> Option<fn(&[u8]) -> bool> {
+    #[cfg(feature = "whatsapp")]
+    {
+        Some(whatsapp::raw_is_nothing)
+    }
+    #[cfg(not(feature = "whatsapp"))]
+    {
+        None
+    }
+}
+
 pub use backend::{
     AccountContext, AccountSettings, Backend, Blocked, BotCommand, ButtonAnswer, CALL_FRAME, CALL_RATE, CallAudio,
     CallNotice, CallPerson, CallState, CallVideo, CameraUnit, CatalogItem, CatalogRefusal, Command, Committed, Event,

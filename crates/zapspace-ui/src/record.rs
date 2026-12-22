@@ -10,7 +10,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -72,6 +72,8 @@ pub struct Review {
     levels: Vec<u8>,
     file: Option<PathBuf>,
     playing: Option<(Playing, Instant)>,
+    /// It was played and not heard: the speakers could not be opened.
+    mute: bool,
     /// Play without sound (a script is at the controls).
     quiet: bool,
 }
@@ -79,7 +81,7 @@ pub struct Review {
 impl Review {
     pub fn new(recording: Recording, quiet: bool) -> Self {
         let levels = zapspace_media::voice::levels(&recording.samples, zapspace_media::voice::LEVELS);
-        Self { recording, levels, file: None, playing: None, quiet }
+        Self { recording, levels, file: None, playing: None, mute: false, quiet }
     }
 
     pub fn duration(&self) -> Duration {
@@ -95,11 +97,17 @@ impl Review {
     pub fn progress(&mut self) -> Option<f32> {
         let (sound, started) = self.playing.as_mut()?;
         if sound.is_over() {
+            self.mute = sound.was_mute();
             self.playing = None;
             return None;
         }
         let whole = self.recording.duration().as_secs_f32().max(0.001);
         Some((started.elapsed().as_secs_f32() / whole).min(1.0))
+    }
+
+    /// Whether the speakers could not be opened for it, said once.
+    pub fn take_mute(&mut self) -> bool {
+        std::mem::take(&mut self.mute)
     }
 
     /// Plays the recording, or stops it if it is playing. `folder` is where its file may be
@@ -255,86 +263,121 @@ fn lock(take: &Mutex<Take>) -> MutexGuard<'_, Take> {
     take.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Opens the default microphone, and has what it hears put in `take`. It can take long.
+fn listen(take: &Arc<Mutex<Take>>, broken: &Arc<AtomicBool>, longest: Duration) -> Result<cpal::Stream, RecordError> {
+    let device = cpal::default_host().default_input_device().ok_or(RecordError::NoMicrophone)?;
+    let supported = device.default_input_config().map_err(|_| RecordError::Failed)?;
+    let format = supported.sample_format();
+    let config: cpal::StreamConfig = supported.into();
+    let (mixer, rate) = Mixer::new(config.channels, config.sample_rate.0);
+    // Now it is known how many samples a second there are.
+    *lock(take) = Take::new(rate, longest);
+
+    let on_error = {
+        let broken = broken.clone();
+        move |_error: cpal::StreamError| broken.store(true, Ordering::Relaxed)
+    };
+    let stream = match format {
+        cpal::SampleFormat::F32 => {
+            let (take, mut mixer) = (take.clone(), mixer);
+            device.build_input_stream(
+                &config,
+                move |data: &[f32], _: &cpal::InputCallbackInfo| mixer.feed(data.iter().copied(), &mut lock(&take)),
+                on_error,
+                None,
+            )
+        }
+        cpal::SampleFormat::I16 => {
+            let (take, mut mixer) = (take.clone(), mixer);
+            device.build_input_stream(
+                &config,
+                move |data: &[i16], _: &cpal::InputCallbackInfo| {
+                    mixer.feed(data.iter().map(|&sample| f32::from(sample) / 32_768.0), &mut lock(&take));
+                },
+                on_error,
+                None,
+            )
+        }
+        cpal::SampleFormat::U16 => {
+            let (take, mut mixer) = (take.clone(), mixer);
+            device.build_input_stream(
+                &config,
+                move |data: &[u16], _: &cpal::InputCallbackInfo| {
+                    mixer.feed(data.iter().map(|&sample| (f32::from(sample) - 32_768.0) / 32_768.0), &mut lock(&take));
+                },
+                on_error,
+                None,
+            )
+        }
+        _ => return Err(RecordError::Unsupported),
+    }
+    .map_err(|_| RecordError::Failed)?;
+    stream.play().map_err(|_| RecordError::Failed)?;
+    Ok(stream)
+}
+
 /// A recording in progress. Dropping it stops the microphone and forgets the sound.
+///
+/// The microphone belongs to a thread of its own, which opens and holds it: a system can
+/// take long to hand it over, and the window must not wait for that.
 pub struct Recorder {
-    /// `None` for the make-believe recorder of the scripted demo.
-    stream: Option<cpal::Stream>,
+    /// Gone, it tells the thread that holds the microphone to let go of it. `None` for the
+    /// make-believe recorder of the scripted demo.
+    end: Option<mpsc::Sender<()>>,
     take: Arc<Mutex<Take>>,
     broken: Arc<AtomicBool>,
+    /// Why the microphone could not be opened, once that is known.
+    refused: Arc<OnceLock<RecordError>>,
     started: Instant,
 }
 
 impl Recorder {
-    /// Opens the default microphone and starts listening. At most `longest` is kept.
-    pub fn start(longest: Duration) -> Result<Self, RecordError> {
-        let device = cpal::default_host().default_input_device().ok_or(RecordError::NoMicrophone)?;
-        let supported = device.default_input_config().map_err(|_| RecordError::Failed)?;
-        let format = supported.sample_format();
-        let config: cpal::StreamConfig = supported.into();
-        let (mixer, rate) = Mixer::new(config.channels, config.sample_rate.0);
-        let take = Arc::new(Mutex::new(Take::new(rate, longest)));
-        let broken = Arc::new(AtomicBool::new(false));
-
-        let on_error = {
-            let broken = broken.clone();
-            move |_error: cpal::StreamError| broken.store(true, Ordering::Relaxed)
+    /// Starts listening on the default microphone, which is opened away from here: until it
+    /// is, nothing is heard, and if it cannot be, [`Recorder::refused`] tells why. At most
+    /// `longest` is kept.
+    pub fn start(longest: Duration) -> Self {
+        let recorder = Self {
+            end: None,
+            take: Arc::new(Mutex::new(Take::new(TARGET_RATE, longest))),
+            broken: Arc::new(AtomicBool::new(false)),
+            refused: Arc::new(OnceLock::new()),
+            started: Instant::now(),
         };
-        let stream = match format {
-            cpal::SampleFormat::F32 => {
-                let (take, mut mixer) = (take.clone(), mixer);
-                device.build_input_stream(
-                    &config,
-                    move |data: &[f32], _: &cpal::InputCallbackInfo| mixer.feed(data.iter().copied(), &mut lock(&take)),
-                    on_error,
-                    None,
-                )
+        let (end, ended) = mpsc::channel::<()>();
+        let (take, broken, refused) = (recorder.take.clone(), recorder.broken.clone(), recorder.refused.clone());
+        let opened = std::thread::Builder::new().name("zapspace-microphone".into()).spawn(move || {
+            match listen(&take, &broken, longest) {
+                // Nothing is ever sent: this ends when the recording does.
+                Ok(_stream) => drop(ended.recv()),
+                Err(error) => drop(refused.set(error)),
             }
-            cpal::SampleFormat::I16 => {
-                let (take, mut mixer) = (take.clone(), mixer);
-                device.build_input_stream(
-                    &config,
-                    move |data: &[i16], _: &cpal::InputCallbackInfo| {
-                        mixer.feed(data.iter().map(|&sample| f32::from(sample) / 32_768.0), &mut lock(&take));
-                    },
-                    on_error,
-                    None,
-                )
-            }
-            cpal::SampleFormat::U16 => {
-                let (take, mut mixer) = (take.clone(), mixer);
-                device.build_input_stream(
-                    &config,
-                    move |data: &[u16], _: &cpal::InputCallbackInfo| {
-                        mixer.feed(
-                            data.iter().map(|&sample| (f32::from(sample) - 32_768.0) / 32_768.0),
-                            &mut lock(&take),
-                        );
-                    },
-                    on_error,
-                    None,
-                )
-            }
-            _ => return Err(RecordError::Unsupported),
+        });
+        if opened.is_err() {
+            let _ = recorder.refused.set(RecordError::Failed);
         }
-        .map_err(|_| RecordError::Failed)?;
-        stream.play().map_err(|_| RecordError::Failed)?;
-        Ok(Self { stream: Some(stream), take, broken, started: Instant::now() })
+        Self { end: Some(end), ..recorder }
+    }
+
+    /// Why the microphone could not be opened, if it could not.
+    pub fn refused(&self) -> Option<&RecordError> {
+        self.refused.get()
     }
 
     /// A recorder with no microphone behind it: it makes up a voice as time passes. For the
     /// scripted demo, which must not ask anyone for their microphone.
     pub fn pretend(longest: Duration) -> Self {
         Self {
-            stream: None,
+            end: None,
             take: Arc::new(Mutex::new(Take::new(TARGET_RATE, longest))),
             broken: Arc::new(AtomicBool::new(false)),
+            refused: Arc::new(OnceLock::new()),
             started: Instant::now(),
         }
     }
 
     /// Call it every frame: the make-believe recorder catches up with the clock here.
     pub fn tick(&self) {
-        if self.stream.is_some() {
+        if self.end.is_some() {
             return;
         }
         let mut take = lock(&self.take);
@@ -367,9 +410,9 @@ impl Recorder {
 
     /// Stops and hands the sound over.
     pub fn finish(mut self) -> Recording {
-        // Dropping the stream stops the calls before the samples are taken.
-        drop(self.stream.take());
         self.tick();
+        // The microphone is let go of. What it still gives until then is kept by nobody.
+        self.end = None;
         let mut take = lock(&self.take);
         Recording { rate: take.rate, samples: std::mem::take(&mut take.samples) }
     }

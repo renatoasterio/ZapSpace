@@ -202,7 +202,9 @@ pub fn describe(message: &wa::Message) -> Option<(MessageKind, Option<String>)> 
         || base.pin_in_chat_message.is_set()
         || base.keep_in_chat_message.is_set()
         || base.secret_encrypted_message.is_set()
-        || base.placeholder_message.is_set();
+        || base.placeholder_message.is_set()
+        // Only says how many photos and videos come next, each in a message of its own.
+        || base.album_message.is_set();
     if protocol_only {
         return None;
     }
@@ -682,6 +684,13 @@ pub fn raw_words(raw: &[u8]) -> Option<String> {
         (MessageKind::Text, Some(text)) => Some(text),
         _ => None,
     }
+}
+
+/// Whether what was kept as a message this app could not show was no message at all: the
+/// line that goes before photos sent together and only says how many they are.
+pub fn raw_is_nothing(raw: &[u8]) -> bool {
+    whatsapp_rust::waproto::codec::message_decode(raw)
+        .is_ok_and(|message| message.get_base_message().album_message.is_set() && describe(&message).is_none())
 }
 
 /// A message that arrived over the open connection (or from the offline queue).
@@ -1378,6 +1387,17 @@ mod tests {
         let mut message = wa::Message::default();
         message.message_context_info = MessageField::some(wa::MessageContextInfo::default());
         assert_eq!(describe(&message), None);
+
+        // What goes before several photos sent together: the photos say it themselves.
+        let mut message = wa::Message::default();
+        let mut album = wa::message::AlbumMessage::default();
+        album.expected_image_count = Some(22);
+        message.album_message = MessageField::some(album);
+        assert_eq!(describe(&message), None);
+        // And the ones kept before that was known are told from the rest.
+        let raw = |message: &wa::Message| whatsapp_rust::waproto::codec::message_to_vec(message);
+        assert!(raw_is_nothing(&raw(&message)));
+        assert!(!raw_is_nothing(&raw(&text("oi"))) && !raw_is_nothing(&[]) && !raw_is_nothing(&[0xff, 0x01]));
 
         // A kind we do not render: visible as unsupported, never silently dropped.
         let mut message = wa::Message::default();

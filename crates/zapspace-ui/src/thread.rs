@@ -8,9 +8,58 @@
 //! a group) so that drawing needs no look at the neighbours.
 
 use zapspace_model::markup::{self, Lists, Marked};
-use zapspace_model::{AccountId, Cursor, Jid, Message, MessagePage, Reaction, StoredMessage, Timestamp};
+use zapspace_model::{
+    AccountId, Cursor, DeliveryStatus, Jid, Message, MessageKind, MessagePage, Reaction, StoredMessage, Timestamp,
+};
 
 use crate::format::Clock;
+
+/// This many photos and videos in a row, or more, are drawn together. Fewer stay as they are.
+pub const ALBUM_LEAST: usize = 4;
+/// Two photos sent further apart than this are not of the same album.
+const ALBUM_PAUSE_MS: i64 = 10 * 60 * 1000;
+
+/// Where a message is in a run of photos drawn together.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Album {
+    /// It is drawn by itself.
+    #[default]
+    No,
+    /// The first of the run: the whole of it is drawn in its place.
+    First(Box<AlbumHead>),
+    /// In the run, after the first: its row takes no room.
+    Inside,
+}
+
+/// What the first photo of an album knows of the others.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AlbumHead {
+    /// How many there are, the first included.
+    pub count: usize,
+    /// What they are, in words: "fotos", "vídeos" or "fotos e vídeos".
+    pub what: &'static str,
+    /// "todas" or "todos", as `what` asks for.
+    pub all: &'static str,
+    /// When the last one was sent, `14:05`.
+    pub time: String,
+    /// How far the one that is furthest behind is on its way.
+    pub status: DeliveryStatus,
+    /// The emojis any of them was answered with.
+    pub reactions: Vec<Reaction>,
+}
+
+/// Whether a message can be in an album: a photo or a video with nothing written with it.
+/// One that did not go out stays by itself, with its way to be sent again.
+fn joins_albums(message: &Message) -> bool {
+    matches!(message.kind, MessageKind::Image | MessageKind::Video)
+        && message.media.as_ref().is_some_and(|info| !info.animated)
+        && message.text.as_deref().is_none_or(|text| text.trim().is_empty())
+        && message.quote.is_none()
+        && message.status != DeliveryStatus::Failed
+        && message.extra.as_ref().is_none_or(|extra| {
+            extra.once.is_none() && extra.buttons.is_empty() && extra.signature.is_none() && extra.link.is_none()
+        })
+}
 
 /// One message, with what the view needs to draw it.
 #[derive(Clone, Debug)]
@@ -47,6 +96,8 @@ pub struct Row {
     pub quote_who: Option<String>,
     /// The topic of the group it was written in is named above it: the first of a run in that topic.
     pub show_topic: bool,
+    /// Whether it is drawn together with the photos around it.
+    pub album: Album,
     /// What the message hides until it is clicked is shown. Owned by the view.
     pub revealed: bool,
     /// Height in points as last laid out, zero while unknown. Owned by the view.
@@ -62,10 +113,19 @@ impl Row {
         u8::from(self.starts_day)
             | u8::from(self.show_sender) << 1
             | u8::from(self.starts_run) << 2
-            | u8::from(!self.reactions.is_empty()) << 3
+            | u8::from(!self.shown_reactions().is_empty()) << 3
             | u8::from(self.show_topic) << 4
             | u8::from(self.revealed) << 5
             | u8::from(self.transcribing) << 6
+            | u8::from(matches!(self.album, Album::First(_))) << 7
+    }
+
+    /// The emojis drawn under it: those of the whole album when it stands for one.
+    pub fn shown_reactions(&self) -> &[Reaction] {
+        match &self.album {
+            Album::First(head) => &head.reactions,
+            _ => &self.reactions,
+        }
     }
 
     /// The topic of the group the message was written in, where the group has them.
@@ -153,6 +213,60 @@ pub fn typed_signs(message: &Message) -> Option<Marked> {
     Some(marked)
 }
 
+/// Whether `row` goes on with the album that `before`, just above it, is or could be in.
+fn follows(before: &Row, row: &Row) -> bool {
+    let (one, two) = (&before.message, &row.message);
+    joins_albums(two)
+        && !row.starts_day
+        && one.from_me == two.from_me
+        && one.sender == two.sender
+        && one.forwarded == two.forwarded
+        && before.topic() == row.topic()
+        && two.timestamp.as_millis().saturating_sub(one.timestamp.as_millis()) <= ALBUM_PAUSE_MS
+}
+
+/// See [`Thread::album_around`].
+fn album_around(rows: &[Row], index: usize) -> std::ops::Range<usize> {
+    let mut first = index;
+    while first > 0 && rows.get(first).is_some_and(|row| row.album == Album::Inside) {
+        first -= 1;
+    }
+    match rows.get(first).map(|row| &row.album) {
+        Some(Album::First(head)) => first..(first + head.count).min(rows.len()),
+        _ => index..index + 1,
+    }
+}
+
+impl AlbumHead {
+    fn of(run: &[Row]) -> Self {
+        let mut reactions: Vec<Reaction> = Vec::new();
+        for reaction in run.iter().flat_map(|row| &row.reactions) {
+            match reactions.iter_mut().find(|known| known.emoji == reaction.emoji) {
+                Some(known) => {
+                    known.count += reaction.count;
+                    known.mine |= reaction.mine;
+                }
+                None => reactions.push(reaction.clone()),
+            }
+        }
+        let photos = run.iter().filter(|row| row.message.kind == MessageKind::Image).count();
+        let behind = run.iter().map(|row| row.message.status).min_by_key(|status| status.code());
+        let (what, all) = match photos {
+            0 => ("vídeos", "todos"),
+            photos if photos == run.len() => ("fotos", "todas"),
+            _ => ("fotos e vídeos", "todos"),
+        };
+        Self {
+            count: run.len(),
+            what,
+            all,
+            time: run.last().map(|row| row.time.clone()).unwrap_or_default(),
+            status: behind.unwrap_or(DeliveryStatus::Sent),
+            reactions,
+        }
+    }
+}
+
 pub struct Thread {
     pub account: AccountId,
     pub chat: Jid,
@@ -225,6 +339,7 @@ impl Thread {
             mentions: Vec::new(),
             quote_who: None,
             show_topic: false,
+            album: Album::No,
             revealed: false,
             height: 0.0,
             measured_key: 0,
@@ -252,6 +367,35 @@ impl Thread {
             row.show_topic =
                 row.topic().is_some_and(|topic| row.starts_day || previous.and_then(Row::topic) != Some(topic));
         }
+        self.gather_albums();
+    }
+
+    /// Finds the runs of photos that are drawn together.
+    fn gather_albums(&mut self) {
+        let mut from = 0;
+        while from < self.rows.len() {
+            let mut to = from + 1;
+            if joins_albums(&self.rows[from].message) {
+                while to < self.rows.len() && follows(&self.rows[to - 1], &self.rows[to]) {
+                    to += 1;
+                }
+            }
+            let run = &mut self.rows[from..to];
+            if run.len() < ALBUM_LEAST {
+                run.iter_mut().for_each(|row| row.album = Album::No);
+            } else {
+                let head = AlbumHead::of(run);
+                run.iter_mut().for_each(|row| row.album = Album::Inside);
+                run[0].album = Album::First(Box::new(head));
+            }
+            from = to;
+        }
+    }
+
+    /// The places of the messages drawn together with the one at `index`: itself alone when
+    /// it is not in an album.
+    pub fn album_around(&self, index: usize) -> std::ops::Range<usize> {
+        album_around(&self.rows, index)
     }
 
     /// Folds in the newest page of the chat (as `Archive::page` returns it,
@@ -344,7 +488,7 @@ impl Thread {
                 }
             }
         }
-        if inserted {
+        if inserted || updated {
             self.relabel();
         }
         match (appended, updated) {
@@ -378,7 +522,7 @@ impl Thread {
 
 #[cfg(test)]
 mod tests {
-    use zapspace_model::{DeliveryStatus, MessageId, MessageKind};
+    use zapspace_model::{MediaInfo, MessageId};
 
     use super::*;
 
@@ -776,5 +920,77 @@ mod tests {
         assert_eq!(thread.rows()[0].height, 40.0);
         assert_eq!(thread.rows()[1].height, 0.0);
         assert!(thread.rows()[1].revealed, "what the reader uncovered stays uncovered");
+    }
+
+    fn photo(seq: i64, at: i64, sender: &str) -> StoredMessage {
+        let mut stored = stored(GROUP, seq, at, false, sender);
+        stored.message.kind = MessageKind::Image;
+        stored.message.text = None;
+        stored.message.media = Some(MediaInfo::default());
+        stored
+    }
+
+    fn gathered(messages: Vec<StoredMessage>) -> (Thread, Vec<usize>) {
+        let mut thread = Thread::new(AccountId::from_u128(1), Jid::new(GROUP), Clock::utc());
+        thread.merge_newest(page(messages, None));
+        let runs = counts(&thread);
+        (thread, runs)
+    }
+
+    /// How many messages each thing drawn stands for.
+    fn counts(thread: &Thread) -> Vec<usize> {
+        let drawn = |row: &Row| match &row.album {
+            Album::No => Some(1),
+            Album::First(head) => Some(head.count),
+            Album::Inside => None,
+        };
+        thread.rows().iter().filter_map(drawn).collect()
+    }
+
+    #[test]
+    fn photos_in_a_row_are_drawn_together_and_what_breaks_the_row_stays_out() {
+        let ana = "5511911110001@s.whatsapp.net";
+        let many = |count: i64| (0..count).map(|seq| photo(seq + 1, seq * 1000, ana)).collect::<Vec<_>>();
+        assert_eq!(gathered(many(22)).1, [22]);
+        assert_eq!(gathered(many(3)).1, [1, 1, 1], "a few are shown as they are");
+
+        let mut broken = many(10);
+        broken[4].message.text = Some("a porta riscada".into());
+        assert_eq!(gathered(broken).1, [4, 1, 5], "one with words is read with its words");
+        let mut broken = many(9);
+        broken[4].message.sender = Jid::new("5511911110002@s.whatsapp.net");
+        assert_eq!(gathered(broken).1, [4, 1, 4], "somebody else's");
+        let mut broken = many(8);
+        for stored in &mut broken[4..] {
+            stored.message.timestamp = Timestamp::from_millis(stored.message.timestamp.as_millis() + 30 * MINUTE);
+        }
+        assert_eq!(gathered(broken).1, [4, 4], "sent at another time");
+        let mut broken = many(5);
+        broken[2].message.status = DeliveryStatus::Failed;
+        assert_eq!(gathered(broken).1, [1; 5]);
+    }
+
+    #[test]
+    fn an_album_knows_its_messages_and_grows_with_the_ones_that_come() {
+        let ana = "5511911110001@s.whatsapp.net";
+        let mut all = vec![stored(GROUP, 1, 0, false, ana)];
+        all.extend((2..=6).map(|seq| photo(seq, seq * 1000, ana)));
+        all[2].reactions = vec![Reaction { emoji: "👍".into(), count: 1, mine: false }];
+        all[4].reactions = vec![Reaction { emoji: "👍".into(), count: 1, mine: true }];
+        let (mut thread, runs) = gathered(all.clone());
+        assert_eq!(runs, [1, 5]);
+        assert_eq!(thread.album_around(0), 0..1);
+        for index in 1..6 {
+            assert_eq!(thread.album_around(index), 1..6);
+        }
+        assert_eq!(thread.rows()[1].shown_reactions(), [Reaction { emoji: "👍".into(), count: 2, mine: true }]);
+
+        all.push(photo(7, 8000, ana));
+        thread.merge_newest(page(all.clone(), None));
+        assert_eq!(counts(&thread), [1, 6]);
+        // One of them is taken back: what is left on each side is too little.
+        all[3].message.kind = MessageKind::Revoked;
+        thread.merge_newest(page(all, None));
+        assert_eq!(counts(&thread), [1; 7]);
     }
 }

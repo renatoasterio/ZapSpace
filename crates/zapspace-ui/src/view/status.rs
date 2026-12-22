@@ -140,19 +140,20 @@ pub fn show(ctx: &Context, model: &mut Model, state: &mut State) {
             counted: std::time::Instant::now(),
             film: None,
         });
+        if message.kind == MessageKind::Image {
+            model.want_story_picture(account, &message.id);
+        }
     }
-    if message.kind == MessageKind::Image {
-        model.want_story_picture(account, &message.id);
-        if let Some(shown) = state.shown.as_mut().filter(|shown| !shown.sharp)
-            && let Some(at) = model.story_pictures.iter().position(|(of, _)| *of == key)
-        {
-            let (_, image) = model.story_pictures.remove(at);
-            shown.sharp = true;
-            // The ten seconds are of the picture itself, not of its blur.
-            shown.shown_for = 0.0;
-            if let Some(image) = image {
-                shown.texture = Some(ctx.load_texture("status", image, TextureOptions::LINEAR));
-            }
+    if message.kind == MessageKind::Image
+        && let Some(shown) = state.shown.as_mut().filter(|shown| !shown.sharp)
+        && let Some(at) = model.story_pictures.iter().position(|(of, _)| *of == key)
+    {
+        let (_, image) = model.story_pictures.remove(at);
+        shown.sharp = true;
+        // The ten seconds are of the picture itself, not of its blur.
+        shown.shown_for = 0.0;
+        if let Some(image) = image {
+            shown.texture = Some(ctx.load_texture("status", image, TextureOptions::LINEAR));
         }
     }
     // The film of the post came: it plays here, over its small picture.

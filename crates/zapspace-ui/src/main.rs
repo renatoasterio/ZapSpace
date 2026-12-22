@@ -22,6 +22,7 @@ mod faces;
 mod film;
 mod fonts;
 mod format;
+mod haul;
 mod link;
 mod open;
 mod picker;
@@ -39,6 +40,7 @@ mod thread;
 mod update;
 mod updater;
 mod view;
+mod watch;
 #[cfg(unix)]
 mod xdg;
 
@@ -436,6 +438,7 @@ fn main() -> ExitCode {
         let context = context.clone();
         Arc::new(move || {
             if let Some(context) = context.get() {
+                watch::woken();
                 context.request_repaint();
             }
         })
@@ -494,6 +497,7 @@ fn main() -> ExitCode {
         native,
         Box::new(move |creation| {
             let _ = context.set(creation.egui_ctx.clone());
+            watch::start();
             link::attach(&creation.egui_ctx);
             link::listen();
             fonts::install(&creation.egui_ctx);

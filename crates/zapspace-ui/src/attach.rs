@@ -544,6 +544,7 @@ impl Attach {
             Done::Picture { .. }
             | Done::Sound { .. }
             | Done::Saved(_)
+            | Done::SavedOneOfMany(_)
             | Done::Kept(_)
             | Done::Thumbed { .. }
             | Done::Transcribed { .. } => None,
@@ -612,6 +613,7 @@ impl Shelf {
             | Done::Picture { .. }
             | Done::Sound { .. }
             | Done::Saved(_)
+            | Done::SavedOneOfMany(_)
             | Done::Kept(_)
             | Done::Thumbed { .. }
             | Done::Transcribed { .. } => None,
@@ -700,6 +702,8 @@ pub enum Task {
     Sound { key: MediaKey, path: PathBuf },
     /// Copy a file that was brought from the server to the Downloads folder.
     Save { from: PathBuf, name: String },
+    /// The same for one of several saved together (see [`crate::haul`]).
+    SaveOneOfMany { from: PathBuf, name: String },
     /// Put the sticker in this file, which somebody sent, in the library.
     KeepSticker { workspace: Workspace, path: PathBuf },
     /// Make the small picture of a sticker that was brought from the server, and keep it
@@ -751,6 +755,8 @@ pub enum Done {
     },
     /// The name a file got in the Downloads folder.
     Saved(Result<String, String>),
+    /// The same for one of several saved together.
+    SavedOneOfMany(Result<String, String>),
     /// A sticker somebody sent was put in the library (`false`: it was there already).
     Kept(Result<bool, String>),
     /// The message (by its place in the archive) that has a small picture now, if it got one.
@@ -859,6 +865,7 @@ pub fn run(task: Task, post: &dyn Fn(Msg)) {
         Task::Picture { key, .. } => Done::Picture { key: key.clone(), image: None },
         Task::Sound { key, .. } => Done::Sound { key: key.clone(), path: None },
         Task::Save { .. } => Done::Saved(Err("erro interno".to_owned())),
+        Task::SaveOneOfMany { .. } => Done::SavedOneOfMany(Err("erro interno".to_owned())),
         Task::KeepSticker { .. } => Done::Kept(Err("erro interno".to_owned())),
         Task::Thumb { account, .. } => Done::Thumbed { account: *account, seq: None },
         Task::Transcribe { key, .. } => {
@@ -888,6 +895,7 @@ fn perform(task: Task) -> Done {
         Task::Picture { key, path } => Done::Picture { key, image: open_for_viewer(&path) },
         Task::Sound { key, path } => Done::Sound { key, path: playable_sound(&path) },
         Task::Save { from, name } => Done::Saved(save_to_downloads(&from, &name)),
+        Task::SaveOneOfMany { from, name } => Done::SavedOneOfMany(save_to_downloads(&from, &name)),
         Task::KeepSticker { workspace, path } => Done::Kept(keep_sticker(&workspace, &path)),
         Task::Thumb { account, archive, chat, id, path } => {
             Done::Thumbed { account, seq: sticker_thumb(&archive, &chat, &id, &path) }

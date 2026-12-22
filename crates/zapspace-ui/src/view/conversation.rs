@@ -35,7 +35,7 @@ use crate::record::{Recorder, Recording, Review};
 use crate::service;
 use crate::state::{Find, Instead, Model, OlderLine, Person};
 use crate::theme::{AVATARS, Palette, account_color, mix, on_color};
-use crate::thread::{Change, Row, Thread};
+use crate::thread::{Album, AlbumHead, Change, Row, Thread};
 
 /// Space between a bubble and the edge of the conversation.
 const MARGIN: f32 = 20.0;
@@ -88,8 +88,10 @@ pub struct View {
     /// The first message in view last frame, to notice when the text moves.
     first_seen: Option<i64>,
     /// The preview pictures of the photos and videos on screen.
-    thumbs: Thumbs,
-    movers: Movers,
+    pub(super) thumbs: Thumbs,
+    pub(super) movers: Movers,
+    /// One of the photos drawn together whose sheet, with all of them, is open.
+    pub album: Option<MessageId>,
     /// Where the sticker button was drawn this frame: the panel opens from it.
     pub sticker_button: Option<Rect>,
     /// The voice note being recorded for this chat. Leaving the chat throws it away: a
@@ -286,6 +288,9 @@ pub fn show(ui: &mut Ui, model: &mut Model, view: &mut View) -> Option<Action> {
     }
     // A message the service gave another id is the same message to whatever sheet is about to open for it.
     for (from, to) in std::mem::take(&mut model.renamed) {
+        if view.album.as_ref() == Some(&from) {
+            view.album = Some(to.clone());
+        }
         match &mut view.asked {
             Some(Asked::Emojis(id)) if *id == from => *id = to,
             Some(Asked::Forward(messages)) => {
@@ -295,6 +300,12 @@ pub fn show(ui: &mut Ui, model: &mut Model, view: &mut View) -> Option<Action> {
         }
     }
     model.tend_service();
+    // The microphone is opened away from here: that it could not be is known a little later.
+    if let Some(why) = view.recorder.as_ref().and_then(Recorder::refused) {
+        model.notice = Some(why.text().to_owned());
+        view.recorder = None;
+        view.voice_once = false;
+    }
 
     match header(ui, model, &palette, &who) {
         Header::Close => {
@@ -504,6 +515,9 @@ fn reached_sheet(ctx: &egui::Context, model: &mut Model, palette: &Palette) {
     }
 }
 
+/// The width the bar of the picked messages needs to be a single line.
+const PICK_BAR_WIDE: f32 = 850.0;
+
 /// What stands in the place of the box while messages are being picked: how many there
 /// are, and what to do with them.
 fn pick_bar(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, who: &Who) {
@@ -512,6 +526,7 @@ fn pick_bar(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, 
     // While the question is up, the key answers the question.
     let mut leave = model.revoke_asked.is_none()
         && model.remove_asked.is_none()
+        && view.album.is_none()
         && ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape));
     egui::Panel::bottom("pick_bar")
         .frame(egui::Frame::new().fill(palette.canvas).inner_margin(Margin {
@@ -521,79 +536,110 @@ fn pick_bar(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, 
             bottom: 18,
         }))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let said = if count == 1 {
-                    "1 mensagem selecionada".to_owned()
-                } else {
-                    format!("{count} mensagens selecionadas")
-                };
-                ui.label(egui::RichText::new(said).font(fonts::semibold(14.0)).color(palette.text));
-                // Only where it does not run under the buttons.
-                if ui.available_width() > 700.0 {
+            let said = if count == 1 {
+                "1 mensagem selecionada".to_owned()
+            } else {
+                format!("{count} mensagens selecionadas")
+            };
+            let counted = |ui: &mut Ui, hint: bool| {
+                ui.label(egui::RichText::new(&said).font(fonts::semibold(14.0)).color(palette.text));
+                if hint {
                     ui.label(
-                        egui::RichText::new("Clique nas mensagens para escolher mais.")
+                        egui::RichText::new("Clique para marcar mais, ou Shift+clique para marcar até ali.")
                             .font(fonts::regular(12.5))
                             .color(palette.weak),
                     );
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if super::dialogs::primary(ui, "Encaminhar…", who.color, count > 0).clicked() {
-                        let messages = model.picked_messages();
-                        if !messages.is_empty() {
-                            view.asked = Some(Asked::Forward(messages));
-                        }
+            };
+            let mut buttons = |ui: &mut Ui| {
+                if super::dialogs::primary(ui, "Encaminhar…", who.color, count > 0).clicked() {
+                    let messages = model.picked_messages();
+                    if !messages.is_empty() {
+                        view.asked = Some(Asked::Forward(messages));
                     }
-                    // Only what is the account's own, and went out not long ago, can be taken back.
-                    let revocable = model.picked_revocable();
-                    let erase = ui
-                        .add_enabled(
-                            revocable.is_some(),
-                            egui::Button::new(
-                                egui::RichText::new("Apagar para todos…")
-                                    .font(fonts::medium(14.0))
-                                    .color(Color32::from_rgb(232, 96, 92)),
-                            )
+                }
+                // The files of all of them at once; messages of words alone are passed over.
+                let files = model.picked_files().len();
+                let save = ui
+                    .add_enabled(
+                        files > 0,
+                        egui::Button::new(egui::RichText::new("Salvar").font(fonts::medium(14.0)))
                             .corner_radius(18)
                             .min_size(vec2(96.0, 36.0)),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(if files == 1 {
+                        "Salvar o arquivo em Downloads".to_owned()
+                    } else {
+                        format!("Salvar os {files} arquivos em Downloads")
+                    })
+                    .on_disabled_hover_text("Nenhuma das mensagens selecionadas tem um arquivo.");
+                if save.clicked() {
+                    model.save_picked();
+                }
+                // Only what is the account's own, and went out not long ago, can be taken back.
+                let revocable = model.picked_revocable();
+                let erase = ui
+                    .add_enabled(
+                        revocable.is_some(),
+                        egui::Button::new(
+                            egui::RichText::new("Apagar para todos…")
+                                .font(fonts::medium(14.0))
+                                .color(Color32::from_rgb(232, 96, 92)),
                         )
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_disabled_hover_text(if count > crate::state::REVOKE_MOST {
-                            "Dá para apagar até 50 mensagens de cada vez."
-                        } else {
-                            "Só dá para apagar para todos mensagens suas, já enviadas, de menos de dois dias."
-                        });
-                    if erase.clicked()
-                        && let Some(ids) = revocable
-                    {
-                        model.ask_revoke(ids);
-                    }
-                    // Anybody's, out of this account's own copy only.
-                    let removable = model.picked_removable();
-                    let mine = ui
-                        .add_enabled(
-                            removable.is_some(),
-                            egui::Button::new(
-                                egui::RichText::new("Apagar para mim…").font(fonts::medium(14.0)).color(palette.alert),
-                            )
-                            .corner_radius(18)
-                            .min_size(vec2(96.0, 36.0)),
+                        .corner_radius(18)
+                        .min_size(vec2(96.0, 36.0)),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_disabled_hover_text(if count > crate::state::REVOKE_MOST {
+                        "Dá para apagar até 50 mensagens de cada vez."
+                    } else {
+                        "Só dá para apagar para todos mensagens suas, já enviadas, de menos de dois dias."
+                    });
+                if erase.clicked()
+                    && let Some(ids) = revocable
+                {
+                    model.ask_revoke(ids);
+                }
+                // Anybody's, out of this account's own copy only.
+                let removable = model.picked_removable();
+                let mine = ui
+                    .add_enabled(
+                        removable.is_some(),
+                        egui::Button::new(
+                            egui::RichText::new("Apagar para mim…").font(fonts::medium(14.0)).color(palette.alert),
                         )
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_disabled_hover_text(if count > crate::state::REVOKE_MOST {
-                            "Dá para apagar até 50 mensagens de cada vez."
-                        } else {
-                            "Não dá para apagar só para você mensagens que ainda não saíram, avisos da conversa, \
+                        .corner_radius(18)
+                        .min_size(vec2(96.0, 36.0)),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_disabled_hover_text(if count > crate::state::REVOKE_MOST {
+                        "Dá para apagar até 50 mensagens de cada vez."
+                    } else {
+                        "Não dá para apagar só para você mensagens que ainda não saíram, avisos da conversa, \
                              nem o que está em um canal ou supergrupo do Telegram."
-                        });
-                    if mine.clicked()
-                        && let Some(ids) = removable
-                    {
-                        model.ask_remove(ids);
-                    }
-                    if super::dialogs::secondary(ui, "Cancelar").clicked() {
-                        leave = true;
-                    }
-                });
+                    });
+                if mine.clicked()
+                    && let Some(ids) = removable
+                {
+                    model.ask_remove(ids);
+                }
+                if super::dialogs::secondary(ui, "Cancelar").clicked() {
+                    leave = true;
+                }
+            };
+            // Where they do not fit beside the buttons, the words have a line of their own, and
+            // the buttons take as many as they need.
+            let width = ui.available_width();
+            if width < PICK_BAR_WIDE {
+                ui.horizontal(|ui| counted(ui, width > 560.0));
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(&mut buttons);
+                return;
+            }
+            ui.horizontal(|ui| {
+                counted(ui, width > PICK_BAR_WIDE + 340.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), &mut buttons);
             });
         });
     if leave {
@@ -689,6 +735,19 @@ fn placeholder(ui: &mut Ui, model: &Model, palette: &Palette) {
 
 /// The header. Returns whether the user asked to close the conversation, or to see who
 /// it is with (a click on the picture or the name).
+/// A small round button of the header, beside the words it acts on, with what it does
+/// said under the pointer.
+fn small_button(ui: &Ui, palette: &Palette, rect: Rect, id: egui::Id, icon: Icon, what: &str) -> egui::Response {
+    let response = ui.interact(rect, id, Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, what));
+    if response.hovered() {
+        ui.painter().rect_filled(rect, 7.0, palette.hover);
+    }
+    let color = if response.hovered() { palette.text } else { palette.weak };
+    icons::draw(ui.painter(), rect.center(), 14.0, icon, color);
+    response.on_hover_text(what).on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 fn header(ui: &mut Ui, model: &Model, palette: &Palette, who: &Who) -> Header {
     let Some(thread) = model.thread.as_ref() else {
         return Header::Nothing;
@@ -713,6 +772,7 @@ fn header(ui: &mut Ui, model: &Model, palette: &Palette, who: &Who) -> Header {
     let typing = model.typing_in(thread.account, &thread.chat);
     // A topic is said to be in its group.
     let group = model.current_chat().and_then(|(tab, jid)| model.group_of(tab, jid)).map(|row| row.title.clone());
+    let mut number = None;
     let subtitle = if let Some(kind) = row.and_then(|row| format::chat_kind(&row.chat)).filter(|_| kind_mark.is_some())
     {
         kind.to_owned()
@@ -725,11 +785,17 @@ fn header(ui: &mut Ui, model: &Model, palette: &Palette, who: &Who) -> Header {
     } else if who.channel != Channel::WhatsApp {
         format::channel_name(who.channel).to_owned()
     } else {
-        row.and_then(|row| format::chat_phone(&row.chat))
+        // A person on WhatsApp: their number, hidden until asked for (see below).
+        number = row
+            .and_then(|row| format::chat_phone(&row.chat))
             .or_else(|| format::phone_text(&thread.chat))
-            .filter(|phone| *phone != title)
-            .unwrap_or_default()
+            .filter(|phone| *phone != title);
+        String::new()
     };
+    // Whether the number was asked to be shown, in this chat, since the program started.
+    let shown_id = egui::Id::unique(("conversation-number", thread.account, &thread.chat));
+    let copied_id = shown_id.with("copied");
+    let revealed = ui.ctx().data(|data| data.get_temp::<bool>(shown_id)).unwrap_or(false);
     let face =
         model.tabs.get(who.tab).and_then(|tab| model.faces.borrow_mut().get(ui.ctx(), &tab.handle, &thread.chat));
 
@@ -860,7 +926,7 @@ fn header(ui: &mut Ui, model: &Model, palette: &Palette, who: &Who) -> Header {
             }
             contact = asked.on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
             let painter = ui.painter();
-            let alone = subtitle.is_empty() && typing.is_none();
+            let alone = subtitle.is_empty() && number.is_none() && typing.is_none();
             let title_y = if alone { rect.center().y } else { rect.center().y - 9.0 };
             paint::ellipsized(painter, pos2(text_left, title_y), &title, fonts::semibold(16.5), palette.text, room);
             let under = rect.center().y + 11.0;
@@ -881,6 +947,34 @@ fn header(ui: &mut Ui, model: &Model, palette: &Palette, who: &Who) -> Header {
                     palette.weak,
                     room - (left - text_left),
                 );
+            } else if let Some(number) = &number {
+                // The number, hidden at first; an eye shows it and a button copies it.
+                let hidden = format::hidden_digits(number);
+                let said = if revealed { number } else { &hidden };
+                let most = room - 56.0;
+                paint::ellipsized(painter, pos2(text_left, under), said, fonts::regular(12.5), palette.weak, most);
+                // The buttons stand after the longer of the two ways of writing it: they do
+                // not move from under the pointer when the number is shown or hidden.
+                let wide =
+                    |text: &str| painter.layout_no_wrap(text.to_owned(), fonts::regular(12.5), palette.weak).size().x;
+                let width = wide(number).max(wide(&hidden)).min(most);
+                let eye = Rect::from_center_size(pos2(text_left + width + 15.0, under), vec2(22.0, 22.0));
+                let copy = Rect::from_center_size(pos2(eye.right() + 13.0, under), vec2(22.0, 22.0));
+                let (icon, what) =
+                    if revealed { (Icon::EyeShut, "Esconder o número") } else { (Icon::Eye, "Mostrar o número") };
+                if small_button(ui, palette, eye, ui.make_persistent_id("show_number"), icon, what).clicked() {
+                    ui.ctx().data_mut(|data| data.insert_temp(shown_id, !revealed));
+                }
+                let copied = ui
+                    .ctx()
+                    .data(|data| data.get_temp::<f64>(copied_id))
+                    .is_some_and(|at| ui.input(|input| input.time) - at < 1.5);
+                let what = if copied { "Número copiado" } else { "Copiar o número" };
+                if small_button(ui, palette, copy, ui.make_persistent_id("copy_number"), Icon::Copy, what).clicked() {
+                    ui.ctx().copy_text(number.clone());
+                    let now = ui.input(|input| input.time);
+                    ui.ctx().data_mut(|data| data.insert_temp(copied_id, now));
+                }
             }
         });
     if close {
@@ -1493,11 +1587,8 @@ fn composer(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, 
         });
     if record {
         let longest = Duration::from_millis(u64::from(zapspace_media::voice::MAX_MS));
-        let started = if view.pretend_microphone { Ok(Recorder::pretend(longest)) } else { Recorder::start(longest) };
-        match started {
-            Ok(recorder) => view.recorder = Some(recorder),
-            Err(error) => model.notice = Some(error.text().to_owned()),
-        }
+        view.recorder =
+            Some(if view.pretend_microphone { Recorder::pretend(longest) } else { Recorder::start(longest) });
     }
     match take {
         Take::Going => {}
@@ -1702,6 +1793,9 @@ fn review_row(
         None => pill,
     };
     let progress = review.progress();
+    if review.take_mute() && matches!(take, Take::Going) {
+        take = Take::CannotPlay;
+    }
     let (icon, label) = if progress.is_some() { (Icon::Stop, "Parar") } else { (Icon::Play, "Ouvir a gravação") };
     if pill_button(ui, who, pos2(pill.left() + 23.0, pill.center().y), "composer-hear", icon, label)
         && !review.toggle(scratch)
@@ -1867,7 +1961,15 @@ struct Bubble<'a> {
 impl<'a> Bubble<'a> {
     fn build(painter: &Painter, row: &'a Row, max_width: f32, palette: &Palette) -> Self {
         let message = &row.message;
-        let media = media::plan(message, max_width, PAD_X);
+        let mut media = media::plan(message, max_width, PAD_X);
+        // The first of the photos drawn together stands for all of them.
+        let album = match &row.album {
+            Album::First(head) => Some(head),
+            _ => None,
+        };
+        if let Some(plan) = media.as_mut().filter(|_| album.is_some()) {
+            plan.size = media::album_size(max_width);
+        }
         let picture = media.as_ref().is_some_and(media::Plan::is_picture);
         // A picture sets the width of its bubble, and what is written under it wraps to that width.
         let width = match &media {
@@ -2016,7 +2118,11 @@ impl<'a> Bubble<'a> {
             .map(|views| painter.layout_no_wrap(format::views_text(views), fonts::regular(SMALL), palette.weak));
         let stamped = picture && body.is_none() && signature.is_none() && views.is_none();
         let tucked = body.is_none() && media.as_ref().is_some_and(media::Plan::is_sound);
-        let when = if message.edited { format!("editada {}", row.time) } else { row.time.clone() };
+        let when = match album {
+            Some(head) => head.time.clone(),
+            None if message.edited => format!("editada {}", row.time),
+            None => row.time.clone(),
+        };
         let time = painter.layout_no_wrap(
             signature.map_or(when.clone(), |name| format!("{name} · {when}")),
             fonts::regular(SMALL),
@@ -2123,7 +2229,7 @@ impl<'a> Bubble<'a> {
         self.size.y
             + gap(row)
             + if row.starts_day { DAY_HEIGHT } else { 0.0 }
-            + if row.reactions.is_empty() { 0.0 } else { REACTIONS_ROOM }
+            + if row.shown_reactions().is_empty() { 0.0 } else { REACTIONS_ROOM }
             + self.buttons_room
     }
 }
@@ -2239,7 +2345,7 @@ fn gap(row: &Row) -> f32 {
     if row.starts_run { GAP_RUN } else { GAP_INSIDE }
 }
 
-fn sender_name(row: &Row) -> String {
+pub(super) fn sender_name(row: &Row) -> String {
     let message = &row.message;
     message
         .sender_name
@@ -2355,19 +2461,29 @@ fn messages(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, 
         view.wrap = max_width;
     }
     // How much the first row that was already loaded grew or shrank, when older rows were put before it.
+    // Photos drawn together with those just added change as one.
     let mut first_old_delta = 0.0;
     {
         let painter = ui.painter().clone();
+        let old = view.prepended..thread.album_around(view.prepended).end.max(view.prepended + 1);
         for (index, row) in thread.rows_mut().iter_mut().enumerate() {
             row.transcribing = !listening.is_empty() && listening.contains(&row.message.id);
             let key = row.layout_key();
+            if row.album == Album::Inside {
+                // The first of them has the room of all.
+                if old.contains(&index) {
+                    first_old_delta -= row.height;
+                }
+                row.height = 0.0;
+                continue;
+            }
             if row.height <= 0.0 || row.measured_key != key {
                 let before = row.height;
                 let height = Bubble::build(&painter, row, max_width, palette).row_height(row);
                 row.height = height;
                 row.measured_key = key;
-                if before > 0.0 && index == view.prepended {
-                    first_old_delta = row.height - before;
+                if before > 0.0 && old.contains(&index) {
+                    first_old_delta += row.height - before;
                 }
             }
         }
@@ -2393,6 +2509,7 @@ fn messages(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, 
     if let Some(seq) = model.find_goal.take()
         && let Some(index) = thread.rows().iter().position(|row| row.seq == seq)
     {
+        let index = thread.album_around(index).start;
         let above: f32 = LIST_PAD + around.top + thread.rows()[..index].iter().map(|row| row.height).sum::<f32>();
         let spare = (ui.available_height() - thread.rows()[index].height).max(0.0);
         view.stick = false;
@@ -2496,6 +2613,32 @@ fn messages(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, 
         view.unseen = 0;
     }
 
+    obey(model, view, acts);
+    if wants_remote {
+        model.want_older(false);
+    }
+    if wants_older {
+        let added = model.load_older();
+        if added > 0 {
+            view.prepended += added;
+            ui.ctx().request_repaint();
+        }
+    }
+    fade_under_header(ui.painter(), output.inner_rect, palette);
+    if palette.neon {
+        let area = output.inner_rect;
+        let turn = crate::theme::beat(ui.ctx(), 7.0);
+        paint::streak(ui.painter(), area.left_top(), area.width(), who.color, turn);
+    }
+    if !view.at_bottom {
+        jump_button(ui, output.inner_rect, view, palette, who);
+    }
+    extras::toast(ui, output.inner_rect, model, palette);
+    find_box(ui, output.inner_rect, model, view, palette);
+}
+
+/// Does what was asked of the messages.
+pub(super) fn obey(model: &mut Model, view: &mut View, acts: Vec<RowAct>) {
     for act in acts {
         match act {
             RowAct::Open(message, part, want) => model.open_media(&message, part, want),
@@ -2527,6 +2670,10 @@ fn messages(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, 
             RowAct::ReplyPrivately(id) => view.focus_composer |= model.reply_privately(&id),
             RowAct::Jump(id) => model.show_message(&id),
             RowAct::Pick(id) => model.toggle_pick(&id),
+            RowAct::PickAll(ids) => model.pick_all(&ids),
+            RowAct::SaveAll(messages) => model.save_files(&messages),
+            RowAct::OpenAlbum(id) => view.album = Some(id),
+            RowAct::PickThrough(id) => model.pick_through(&id),
             RowAct::ChatWith(phone) => model.chat_with_card(&phone),
             RowAct::Reached(id) => model.ask_reached(&id),
             RowAct::AskOpen(url) => model.service.open_asked = Some(url),
@@ -2550,27 +2697,6 @@ fn messages(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, 
             }
         }
     }
-    if wants_remote {
-        model.want_older(false);
-    }
-    if wants_older {
-        let added = model.load_older();
-        if added > 0 {
-            view.prepended += added;
-            ui.ctx().request_repaint();
-        }
-    }
-    fade_under_header(ui.painter(), output.inner_rect, palette);
-    if palette.neon {
-        let area = output.inner_rect;
-        let turn = crate::theme::beat(ui.ctx(), 7.0);
-        paint::streak(ui.painter(), area.left_top(), area.width(), who.color, turn);
-    }
-    if !view.at_bottom {
-        jump_button(ui, output.inner_rect, view, palette, who);
-    }
-    extras::toast(ui, output.inner_rect, model, palette);
-    find_box(ui, output.inner_rect, model, view, palette);
 }
 
 /// The box of the search inside the chat, over the top right corner of the messages.
@@ -2702,9 +2828,8 @@ fn jump_button(ui: &mut Ui, area: Rect, view: &mut View, palette: &Palette, who:
     }
 }
 
-/// Paints the rows that are in `viewport`. Returns the `seq` of the first one.
 /// What the user asked of a message, from its bubble.
-enum RowAct {
+pub(super) enum RowAct {
     /// See, hear, look at or keep the file it carries.
     Open(Box<Message>, MediaPart, Want),
     /// Open what was sent to be seen a single time: after this it cannot be opened again.
@@ -2744,6 +2869,14 @@ enum RowAct {
     Jump(MessageId),
     /// Pick it to be sent on with others, or let go of it.
     Pick(MessageId),
+    /// Pick all of these, or let go of them when all are picked.
+    PickAll(Vec<MessageId>),
+    /// Save the files of all of these.
+    SaveAll(Vec<Message>),
+    /// See all the photos drawn together with this one.
+    OpenAlbum(MessageId),
+    /// The same for every message from the last one picked to this one.
+    PickThrough(MessageId),
     /// Open the chat with the person of a contact card, by the digits of their number.
     ChatWith(String),
     /// Show who a message sent from here reached.
@@ -2783,6 +2916,7 @@ const REACTIONS_ROOM: f32 = 18.0;
 /// For how long after it was sent a text can be rewritten (WhatsApp allows 15 minutes).
 const CAN_EDIT_MS: i64 = 14 * 60 * 1000;
 
+/// Paints the rows that are in `viewport`. Returns the `seq` of the first one.
 #[allow(clippy::too_many_arguments)]
 fn draw_rows(
     ui: &mut Ui,
@@ -2858,7 +2992,17 @@ fn draw_rows(
             break;
         }
         let row = &rows[index];
+        if row.album == Album::Inside {
+            // Drawn with the first of them.
+            continue;
+        }
         let message = &row.message;
+        let album = match &row.album {
+            Album::First(head) => Some(head),
+            _ => None,
+        };
+        // The messages this row stands for: its own, or those of all the photos.
+        let run = &rows[thread.album_around(index)];
         let mut top = origin.y + tops[index];
         if row.starts_day {
             let label = thread.clock().day_label(message.timestamp, now);
@@ -2877,15 +3021,26 @@ fn draw_rows(
         let pull = if swipe.row == Some(row.seq) { swipe.pull } else { 0.0 };
         let left = pull + if message.from_me { origin.x + width - MARGIN - bubble.size.x } else { origin.x + MARGIN };
         let rect = Rect::from_min_size(pos2(left, top), bubble.size);
-        // What reached the server, and is still a message, can be answered, sent on and picked.
-        let there = !matches!(message.status, DeliveryStatus::Pending | DeliveryStatus::Failed) || !message.from_me;
-        // What is to be seen a single time is never sent on, so it is not picked either.
-        let whole =
-            there && !matches!(message.kind, MessageKind::Revoked | MessageKind::System) && message.once().is_none();
+        // What can be picked can be answered and sent on too.
+        let answers = crate::state::can_pick(message);
+        let can: Vec<&MessageId> = run
+            .iter()
+            .map(|row| &row.message)
+            .filter(|message| crate::state::can_pick(message))
+            .map(|m| &m.id)
+            .collect();
+        let whole = !can.is_empty();
+        let taken = picked.map_or(0, |picked| can.iter().filter(|id| picked.contains(id)).count());
+        let chosen = whole && taken == can.len();
+        // A click on it picks what it stands for.
+        let pick = || match album {
+            Some(_) => RowAct::PickAll(can.iter().map(|id| (*id).clone()).collect()),
+            None => RowAct::Pick(message.id.clone()),
+        };
         let fill = if message.from_me { palette.outgoing(who.color) } else { palette.incoming };
         let band = Rect::from_min_max(pos2(origin.x, rect.top() - 1.0), pos2(origin.x + width, rect.bottom() + 1.0));
-        if picked.is_some_and(|picked| picked.contains(&message.id)) {
-            painter.rect_filled(band, 0.0, who.color.gamma_multiply(0.2));
+        if taken > 0 {
+            painter.rect_filled(band, 0.0, who.color.gamma_multiply(if chosen { 0.2 } else { 0.1 }));
         }
         // The line itself, under everything on it: pulled to the right it answers the message,
         // and its left end picks the message, to send it on with others.
@@ -2894,22 +3049,26 @@ fn draw_rows(
         if whole && (picked.is_some() || over) {
             let mark = pos2(origin.x + MARGIN / 2.0 + 1.0, rect.center().y);
             let spot = Rect::from_min_max(pos2(origin.x, band.top()), pos2(origin.x + MARGIN + 2.0, band.bottom()));
-            let chosen = picked.is_some_and(|picked| picked.contains(&message.id));
             let mut near = false;
             if picked.is_none() {
                 let margin = ui
                     .interact(spot, ui.make_persistent_id(("margin", row.seq)), Sense::click())
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text("Selecionar para encaminhar");
+                    .on_hover_text("Selecionar para encaminhar, salvar ou apagar");
                 margin.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, false, "Selecionar a mensagem"));
                 near = margin.hovered();
                 if margin.clicked() {
-                    acts.push(RowAct::Pick(message.id.clone()));
+                    acts.push(pick());
                 }
             }
             if chosen {
                 painter.circle_filled(mark, PICK_MARK, who.color);
                 icons::draw(&painter, mark, 13.0, Icon::Check, on_color(who.color));
+            } else if taken > 0 {
+                // Some of the photos, not all.
+                painter.circle_filled(mark, PICK_MARK, who.color);
+                let half = vec2(3.5, 0.0);
+                painter.line_segment([mark - half, mark + half], Stroke::new(1.8, on_color(who.color)));
             } else {
                 let ink = if near || picked.is_some() { palette.text } else { palette.weak.gamma_multiply(0.7) };
                 painter.circle_stroke(mark, PICK_MARK - 0.75, Stroke::new(1.5, ink));
@@ -2927,11 +3086,13 @@ fn draw_rows(
             icons::draw(&painter, at, 17.0, Icon::Undo, ink);
         }
         paint_bubble(&painter, rect, fill, message.from_me, row.starts_run, palette);
-        if found == Some(row.seq) {
+        // Which of the photos drawn together the search is at.
+        let found_here = found.and_then(|seq| run.iter().position(|row| row.seq == seq));
+        if found_here.is_some() && album.is_none() {
             // The message the search is at.
             painter.rect_stroke(rect.expand(3.0), 15.0, Stroke::new(2.0, palette.accent), egui::StrokeKind::Outside);
         }
-        if !row.reactions.is_empty() {
+        if !row.shown_reactions().is_empty() {
             paint_reactions(&painter, rect, row, palette);
         }
 
@@ -3024,6 +3185,8 @@ fn draw_rows(
         // What a click on the attachment does, once the message is all here (or all sent).
         let by_default =
             media.as_ref().filter(|plan| plan.phase == media::Phase::Done).and_then(|_| Want::by_default(message));
+        // Each of the photos drawn together has a click of its own, further down.
+        let by_default = by_default.filter(|_| album.is_none());
         let busy = match by_default {
             Some((_, part)) => opened.busy_at(thread.account, &thread.chat, &message.id, part),
             None => Busy::Idle,
@@ -3039,7 +3202,34 @@ fn draw_rows(
             let side = if picture { media::FRAME_PAD } else { PAD_X };
             let block =
                 Rect::from_min_size(pos2(rect.left() + side, cursor), vec2(rect.width() - 2.0 * side, plan.size.y));
-            if picture {
+            if let Some(head) = album {
+                let radius = media::radius(RADIUS, message.from_me, row.starts_run && !has_sender);
+                let tiles = media::album_tiles(block, radius);
+                for (place, (row, (tile, corners))) in run.iter().zip(tiles).enumerate() {
+                    paint_tile(
+                        ui.ctx(),
+                        &painter,
+                        palette,
+                        thread,
+                        row,
+                        tile,
+                        corners,
+                        previews,
+                        opened,
+                        sending,
+                        acts,
+                    );
+                    let more = place + 1 == tiles.len() && head.count > tiles.len();
+                    if more {
+                        media::paint_more(&painter, tile, corners, head.count - place);
+                    }
+                    if found_here == Some(place) || (more && found_here.is_some_and(|found| found > place)) {
+                        painter.rect_stroke(tile, corners, Stroke::new(3.0, palette.accent), egui::StrokeKind::Inside);
+                    }
+                }
+                picture_rect = Some(block);
+                cursor += plan.size.y + media::CAPTION_GAP;
+            } else if picture {
                 let radius = media::radius(RADIUS, message.from_me, row.starts_run && !has_sender);
                 let sticker = message.kind == MessageKind::Sticker && plan.phase == media::Phase::Done;
                 let photo = message.kind == MessageKind::Image && plan.phase == media::Phase::Done;
@@ -3050,18 +3240,8 @@ fn draw_rows(
                 // A sticker comes without a picture: its file is small, and is brought to show it,
                 // and to play it when it moves.
                 let unseen = preview.is_none() && previews.lacks(row.seq);
-                // The small picture a photo comes with is a few dozen pixels: its file is
-                // brought too, once, and a preview that fills the bubble is kept in its place.
-                let coarse = photo
-                    && !message.from_me
-                    && preview.is_some_and(|(_, size)| size.max_elem() < media::COARSE_SIDE)
-                    && message.media.as_ref().is_some_and(|info| {
-                        let side = info.width.max(info.height) as f32;
-                        // A picture that says no size may be any size.
-                        side == 0.0 || side > media::COARSE_SIDE
-                    });
                 let unplayed = message.media.as_ref().is_some_and(|info| info.animated);
-                if ((sticker && (unseen || unplayed)) || (photo && (unseen || coarse)))
+                if ((sticker && (unseen || unplayed)) || (photo && wants_picture(message, row.seq, preview, previews)))
                     && !previews.has_file(&message.id)
                 {
                     acts.push(RowAct::Preview(message.id.clone()));
@@ -3110,10 +3290,12 @@ fn draw_rows(
             cursor += height;
             body_bottom = cursor;
         }
+        // How far it is on its way: of several photos, the one that is furthest behind.
+        let status = album.map_or(message.status, |head| head.status);
         if stamped {
             // A picture alone: the time is on the picture, in its corner.
             if let Some(block) = picture_rect {
-                media::stamp(&painter, block, &time, message.from_me.then_some(message.status));
+                media::stamp(&painter, block, &time, message.from_me.then_some(status));
             }
         } else {
             let time_width = time.size().x;
@@ -3136,7 +3318,7 @@ fn draw_rows(
             }
             if message.from_me {
                 let mid = pos2(stamp_right, time_top + time_height * 0.58);
-                paint::delivery_mark(&painter, mid, message.status, palette.weak);
+                paint::delivery_mark(&painter, mid, status, palette.weak);
             }
         }
 
@@ -3144,181 +3326,25 @@ fn draw_rows(
         let response = ui.interact(rect, ui.make_persistent_id(("bubble", row.seq)), Sense::click_and_drag());
         response.widget_info(|| {
             let who_wrote = if message.from_me { "Você".to_owned() } else { sender_name(row) };
-            let kind = format::kind_label(message.kind);
+            let several = album.map(|head| format!("{} {}", head.count, head.what));
+            let kind = several.as_deref().unwrap_or(format::kind_label(message.kind));
             let text = match &body_text {
                 Some(caption) if message.kind != MessageKind::Text => format!("{kind}: {caption}"),
                 Some(text) => text.clone(),
                 None => said.map_or_else(|| kind.to_owned(), |said| format!("{kind}, transcrição: {said}")),
             };
-            let status =
-                if message.from_me { format!(". {}", format::status_text(message.status)) } else { String::new() };
+            let status = if message.from_me { format!(". {}", format::status_text(status)) } else { String::new() };
             WidgetInfo::labeled(Role::Label, true, format!("{who_wrote}, {}: {text}{status}", row.time))
         });
         // Opened by a click on what stands for it, while nothing of it is on the way.
         let once_want = Want::by_default(message).filter(|_| message.can_open_once() && once_busy == Busy::Idle);
+        let offers = Offers { by_default, said, can_scribe, opens_once: once_want.is_some() };
         let mut menu = |ui: &mut Ui| {
-            let plain = !matches!(message.kind, MessageKind::Revoked | MessageKind::System);
-            // Anything that reached the server can be answered with an emoji.
-            if there && plain {
-                let mine = row.reactions.iter().find(|reaction| reaction.mine).map(|reaction| reaction.emoji.as_str());
-                match emoji_row(ui, palette, who.color, mine) {
-                    Some(Reacted::With(emoji, chosen)) => {
-                        acts.push(RowAct::React(message.id.clone(), (!chosen).then_some(emoji)));
-                        ui.close();
-                    }
-                    Some(Reacted::More) => {
-                        acts.push(RowAct::Ask(Asked::Emojis(message.id.clone())));
-                        ui.close();
-                    }
-                    None => {}
-                }
-                // One given from the phone with another emoji can still be taken back.
-                if mine.is_some_and(|mine| !QUICK_REACTIONS.contains(&mine))
-                    && menu::item(ui, palette, Icon::Close, "Tirar a reação")
-                {
-                    acts.push(RowAct::React(message.id.clone(), None));
-                    ui.close();
-                }
-                menu::rule(ui, palette);
+            if let Some(head) = album {
+                album_menu(ui, palette, run, head, acts);
+            } else {
+                message_menu(ui, palette, who.color, thread, row, &offers, acts);
             }
-            if there && plain {
-                if menu::item(ui, palette, Icon::Undo, "Responder") {
-                    acts.push(RowAct::Reply(message.id.clone()));
-                    ui.close();
-                }
-                // What somebody wrote in a group can be answered to them alone.
-                if zapspace_model::Quote::can_go_private(message)
-                    && menu::item(ui, palette, Icon::Person, "Responder no particular")
-                {
-                    acts.push(RowAct::ReplyPrivately(message.id.clone()));
-                    ui.close();
-                }
-                // What reached the server can be sent on to other chats.
-                if once.is_none() && menu::item(ui, palette, Icon::Redo, "Encaminhar…") {
-                    acts.push(RowAct::Ask(Asked::Forward(vec![message.clone()])));
-                    ui.close();
-                }
-            }
-            if let Some(text) = &body_text
-                && menu::item(ui, palette, Icon::Copy, "Copiar texto")
-            {
-                ui.ctx().copy_text(text.clone());
-                ui.close();
-            }
-            if let Some(said) = said
-                && menu::item(ui, palette, Icon::Copy, "Copiar transcrição")
-            {
-                ui.ctx().copy_text(said.to_owned());
-                ui.close();
-            }
-            if message.kind == MessageKind::Contact
-                && let Some((_, Some(phone))) = message.text.as_deref().map(zapspace_model::card_parts)
-                && menu::item(ui, palette, Icon::Send, "Conversar com o contato")
-            {
-                acts.push(RowAct::ChatWith(phone.to_owned()));
-                ui.close();
-            }
-            if there && plain && once.is_none() && menu::item(ui, palette, Icon::Check, "Selecionar") {
-                acts.push(RowAct::Pick(message.id.clone()));
-                ui.close();
-            }
-            if once_want.is_some() {
-                menu::rule(ui, palette);
-                if menu::item(ui, palette, Icon::Once, "Abrir uma vez") {
-                    acts.push(RowAct::OpenOnce(Box::new(message.clone())));
-                    ui.close();
-                }
-            }
-            if let Some((want, part)) = by_default {
-                menu::rule(ui, palette);
-                let icon = match message.kind {
-                    MessageKind::Image | MessageKind::Sticker => Icon::Photo,
-                    MessageKind::Document => Icon::File,
-                    _ => Icon::Play,
-                };
-                if menu::item(ui, palette, icon, want.verb()) {
-                    acts.push(RowAct::Open(Box::new(message.clone()), part, want));
-                    ui.close();
-                }
-                if can_scribe
-                    && menu::item(
-                        ui,
-                        palette,
-                        Icon::Transcript,
-                        if said.is_some() { "Transcrever de novo" } else { "Transcrever áudio" },
-                    )
-                {
-                    acts.push(RowAct::Transcribe(Box::new(message.clone())));
-                    ui.close();
-                }
-                if part == MediaPart::StickerSound && menu::item(ui, palette, Icon::Photo, "Ver a figurinha") {
-                    acts.push(RowAct::Open(Box::new(message.clone()), MediaPart::Main, Want::View));
-                    ui.close();
-                }
-                if message.kind == MessageKind::Sticker && menu::item(ui, palette, Icon::Sticker, Want::Keep.verb()) {
-                    acts.push(RowAct::Open(Box::new(message.clone()), MediaPart::Main, Want::Keep));
-                    ui.close();
-                }
-                for (icon, save) in [(Icon::Download, Want::Save), (Icon::Folder, Want::SaveAs)] {
-                    if menu::item(ui, palette, icon, save.verb()) {
-                        acts.push(RowAct::Open(Box::new(message.clone()), MediaPart::Main, save));
-                        ui.close();
-                    }
-                }
-            }
-            if message.from_me && message.status == DeliveryStatus::Pending {
-                menu::rule(ui, palette);
-                if menu::item(ui, palette, Icon::Close, "Cancelar o envio") {
-                    acts.push(RowAct::Cancel(message.id.clone()));
-                    ui.close();
-                }
-            }
-            if message.from_me && message.status == DeliveryStatus::Failed {
-                menu::rule(ui, palette);
-                menu::note(ui, palette, "Não foi possível enviar esta mensagem.");
-                if menu::item(ui, palette, Icon::Rotate, "Tentar de novo") {
-                    acts.push(RowAct::Retry(message.id.clone()));
-                    ui.close();
-                }
-                if menu::danger(ui, palette, Icon::Trash, "Descartar") {
-                    acts.push(RowAct::Discard(message.id.clone()));
-                    ui.close();
-                }
-            }
-            // What went out can still be changed for a while: WhatsApp's own limits, kept a little short.
-            let age = now.as_millis().saturating_sub(message.timestamp.as_millis());
-            if message.from_me && there && plain {
-                menu::rule(ui, palette);
-                if menu::item(ui, palette, Icon::Check, "Dados da mensagem") {
-                    acts.push(RowAct::Reached(message.id.clone()));
-                    ui.close();
-                }
-            }
-            let (revocable, removable) = (crate::state::can_revoke(message, now), crate::state::can_remove(message));
-            if revocable || removable {
-                menu::rule(ui, palette);
-            }
-            // What cannot be undone comes last.
-            if revocable {
-                if let (MessageKind::Text, Some(text), true) = (message.kind, &body_text, age < CAN_EDIT_MS)
-                    && menu::item(ui, palette, Icon::Pencil, "Editar")
-                {
-                    acts.push(RowAct::Edit(message.id.clone(), text.clone()));
-                    ui.close();
-                }
-                // It cannot be undone: the user is asked before anything is sent.
-                if menu::danger(ui, palette, Icon::Trash, "Apagar para todos…") {
-                    acts.push(RowAct::Revoke(message.id.clone()));
-                    ui.close();
-                }
-            }
-            // Anybody's message, out of this account's own copy only.
-            if removable && menu::danger(ui, palette, Icon::Trash, "Apagar para mim…") {
-                acts.push(RowAct::Remove(message.id.clone()));
-                ui.close();
-            }
-            menu::rule(ui, palette);
-            menu::note(ui, palette, &thread.clock().full(message.timestamp));
         };
         menu::context(&response, palette, menu::WIDE, &mut menu);
         // Kept until the menu, which says what it does through the same list, is done with.
@@ -3484,7 +3510,41 @@ fn draw_rows(
                 });
             }
         }
-        if whole && picked.is_none() {
+        // Each of the photos drawn together opens itself; the last one, with the count over
+        // it, opens all of them.
+        if let (Some(head), Some(block)) = (album, media_rect) {
+            let tiles = media::album_tiles(block, CornerRadius::ZERO);
+            for (place, (row, (tile, _))) in run.iter().zip(tiles).enumerate() {
+                let message = &row.message;
+                let more = place + 1 == tiles.len() && head.count > tiles.len();
+                let want = Want::by_default(message)
+                    .filter(|_| media::Phase::of(message) == media::Phase::Done)
+                    .filter(|_| !more);
+                let button = ui.interact(tile, ui.make_persistent_id(("tile", row.seq)), Sense::click_and_drag());
+                pulled |= button.dragged();
+                let_go |= button.drag_stopped();
+                let hint = if more { format!("Ver {} ({})", head.all, head.count) } else { "Abrir".to_owned() };
+                button.widget_info(|| WidgetInfo::labeled(Role::Button, more || want.is_some(), &hint));
+                menu::context(&button, palette, menu::WIDE, |ui| {
+                    album_menu(ui, palette, run, head, acts);
+                    if !more {
+                        menu::rule(ui, palette);
+                        let offers = Offers { by_default: want, ..Offers::default() };
+                        message_menu(ui, palette, who.color, thread, row, &offers, acts);
+                    }
+                });
+                if !more && want.is_none() {
+                    continue;
+                }
+                if button.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    acts.push(match want {
+                        Some((want, part)) => RowAct::Open(Box::new(message.clone()), part, want),
+                        None => RowAct::OpenAlbum(message.id.clone()),
+                    });
+                }
+            }
+        }
+        if answers && picked.is_none() {
             // Held and pulled to the right, the message follows the pointer; let go far enough, it is answered.
             if pulled
                 && let (Some(from), Some(at)) =
@@ -3541,20 +3601,294 @@ fn draw_rows(
             }
         }
         // While messages are being picked, the whole line is one target, over everything else.
-        if let Some(picked) = picked
-            && whole
-        {
-            let chosen = picked.contains(&message.id);
+        if picked.is_some() && whole {
             let line = ui
                 .interact(band, ui.make_persistent_id(("pick", row.seq)), Sense::click())
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
             line.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, chosen, "Selecionar a mensagem"));
             if line.clicked() {
-                acts.push(RowAct::Pick(message.id.clone()));
+                let stretch = ui.input(|input| input.modifiers.shift);
+                acts.push(if stretch { RowAct::PickThrough(message.id.clone()) } else { pick() });
             }
         }
     }
     first_seq
+}
+
+/// What the menu of a message offers beyond what the message itself tells.
+#[derive(Default)]
+pub(super) struct Offers<'a> {
+    /// What a click on its attachment does, once it is all here.
+    pub by_default: Option<(Want, MediaPart)>,
+    /// What is said in its sound, written down.
+    pub said: Option<&'a str>,
+    /// Its sound can be written down here.
+    pub can_scribe: bool,
+    /// It is to be seen a single time, and still can be.
+    pub opens_once: bool,
+}
+
+/// The menu of several photos drawn together: what is done to all of them with one click.
+pub(super) fn album_menu(ui: &mut Ui, palette: &Palette, run: &[Row], head: &AlbumHead, acts: &mut Vec<RowAct>) {
+    let whole = || run.iter().map(|row| &row.message).filter(|message| crate::state::can_pick(message)).cloned();
+    if menu::item(ui, palette, Icon::Photo, &format!("Ver {} ({})", head.all, head.count)) {
+        acts.push(RowAct::OpenAlbum(run[0].message.id.clone()));
+        ui.close();
+    }
+    // Those still on their way are not here to be kept or sent on.
+    if whole().next().is_none() {
+        return;
+    }
+    if menu::item(ui, palette, Icon::Download, &format!("Salvar {}", head.all)) {
+        acts.push(RowAct::SaveAll(whole().collect()));
+        ui.close();
+    }
+    if menu::item(ui, palette, Icon::Redo, &format!("Encaminhar {}…", head.all)) {
+        acts.push(RowAct::Ask(Asked::Forward(whole().collect())));
+        ui.close();
+    }
+    if menu::item(ui, palette, Icon::Check, &format!("Selecionar {}", head.all)) {
+        acts.push(RowAct::PickAll(whole().map(|message| message.id).collect()));
+        ui.close();
+    }
+}
+
+/// The menu of a message: answering it with an emoji, and everything else that is done to it.
+pub(super) fn message_menu(
+    ui: &mut Ui,
+    palette: &Palette,
+    account: Color32,
+    thread: &Thread,
+    row: &Row,
+    offers: &Offers<'_>,
+    acts: &mut Vec<RowAct>,
+) {
+    let message = &row.message;
+    let now = Timestamp::now();
+    let there = !matches!(message.status, DeliveryStatus::Pending | DeliveryStatus::Failed) || !message.from_me;
+    let body_text = message.text.as_ref().filter(|text| !text.is_empty());
+    let Offers { by_default, said, can_scribe, .. } = *offers;
+    let plain = !matches!(message.kind, MessageKind::Revoked | MessageKind::System);
+    // Anything that reached the server can be answered with an emoji.
+    if there && plain {
+        let mine = row.reactions.iter().find(|reaction| reaction.mine).map(|reaction| reaction.emoji.as_str());
+        match emoji_row(ui, palette, account, mine) {
+            Some(Reacted::With(emoji, chosen)) => {
+                acts.push(RowAct::React(message.id.clone(), (!chosen).then_some(emoji)));
+                ui.close();
+            }
+            Some(Reacted::More) => {
+                acts.push(RowAct::Ask(Asked::Emojis(message.id.clone())));
+                ui.close();
+            }
+            None => {}
+        }
+        // One given from the phone with another emoji can still be taken back.
+        if mine.is_some_and(|mine| !QUICK_REACTIONS.contains(&mine))
+            && menu::item(ui, palette, Icon::Close, "Tirar a reação")
+        {
+            acts.push(RowAct::React(message.id.clone(), None));
+            ui.close();
+        }
+        menu::rule(ui, palette);
+    }
+    if there && plain {
+        if menu::item(ui, palette, Icon::Undo, "Responder") {
+            acts.push(RowAct::Reply(message.id.clone()));
+            ui.close();
+        }
+        // What somebody wrote in a group can be answered to them alone.
+        if zapspace_model::Quote::can_go_private(message)
+            && menu::item(ui, palette, Icon::Person, "Responder no particular")
+        {
+            acts.push(RowAct::ReplyPrivately(message.id.clone()));
+            ui.close();
+        }
+        // What reached the server can be sent on to other chats.
+        if message.once().is_none() && menu::item(ui, palette, Icon::Redo, "Encaminhar…") {
+            acts.push(RowAct::Ask(Asked::Forward(vec![message.clone()])));
+            ui.close();
+        }
+    }
+    if let Some(text) = body_text
+        && menu::item(ui, palette, Icon::Copy, "Copiar texto")
+    {
+        ui.ctx().copy_text(text.clone());
+        ui.close();
+    }
+    if let Some(said) = said
+        && menu::item(ui, palette, Icon::Copy, "Copiar transcrição")
+    {
+        ui.ctx().copy_text(said.to_owned());
+        ui.close();
+    }
+    if message.kind == MessageKind::Contact
+        && let Some((_, Some(phone))) = message.text.as_deref().map(zapspace_model::card_parts)
+        && menu::item(ui, palette, Icon::Send, "Conversar com o contato")
+    {
+        acts.push(RowAct::ChatWith(phone.to_owned()));
+        ui.close();
+    }
+    if there && plain && message.once().is_none() && menu::item(ui, palette, Icon::Check, "Selecionar") {
+        acts.push(RowAct::Pick(message.id.clone()));
+        ui.close();
+    }
+    if offers.opens_once {
+        menu::rule(ui, palette);
+        if menu::item(ui, palette, Icon::Once, "Abrir uma vez") {
+            acts.push(RowAct::OpenOnce(Box::new(message.clone())));
+            ui.close();
+        }
+    }
+    if let Some((want, part)) = by_default {
+        menu::rule(ui, palette);
+        let icon = match message.kind {
+            MessageKind::Image | MessageKind::Sticker => Icon::Photo,
+            MessageKind::Document => Icon::File,
+            _ => Icon::Play,
+        };
+        if menu::item(ui, palette, icon, want.verb()) {
+            acts.push(RowAct::Open(Box::new(message.clone()), part, want));
+            ui.close();
+        }
+        if can_scribe
+            && menu::item(
+                ui,
+                palette,
+                Icon::Transcript,
+                if said.is_some() { "Transcrever de novo" } else { "Transcrever áudio" },
+            )
+        {
+            acts.push(RowAct::Transcribe(Box::new(message.clone())));
+            ui.close();
+        }
+        if part == MediaPart::StickerSound && menu::item(ui, palette, Icon::Photo, "Ver a figurinha") {
+            acts.push(RowAct::Open(Box::new(message.clone()), MediaPart::Main, Want::View));
+            ui.close();
+        }
+        if message.kind == MessageKind::Sticker && menu::item(ui, palette, Icon::Sticker, Want::Keep.verb()) {
+            acts.push(RowAct::Open(Box::new(message.clone()), MediaPart::Main, Want::Keep));
+            ui.close();
+        }
+        for (icon, save) in [(Icon::Download, Want::Save), (Icon::Folder, Want::SaveAs)] {
+            if menu::item(ui, palette, icon, save.verb()) {
+                acts.push(RowAct::Open(Box::new(message.clone()), MediaPart::Main, save));
+                ui.close();
+            }
+        }
+    }
+    if message.from_me && message.status == DeliveryStatus::Pending {
+        menu::rule(ui, palette);
+        if menu::item(ui, palette, Icon::Close, "Cancelar o envio") {
+            acts.push(RowAct::Cancel(message.id.clone()));
+            ui.close();
+        }
+    }
+    if message.from_me && message.status == DeliveryStatus::Failed {
+        menu::rule(ui, palette);
+        menu::note(ui, palette, "Não foi possível enviar esta mensagem.");
+        if menu::item(ui, palette, Icon::Rotate, "Tentar de novo") {
+            acts.push(RowAct::Retry(message.id.clone()));
+            ui.close();
+        }
+        if menu::danger(ui, palette, Icon::Trash, "Descartar") {
+            acts.push(RowAct::Discard(message.id.clone()));
+            ui.close();
+        }
+    }
+    // What went out can still be changed for a while: WhatsApp's own limits, kept a little short.
+    let age = now.as_millis().saturating_sub(message.timestamp.as_millis());
+    if message.from_me && there && plain {
+        menu::rule(ui, palette);
+        if menu::item(ui, palette, Icon::Check, "Dados da mensagem") {
+            acts.push(RowAct::Reached(message.id.clone()));
+            ui.close();
+        }
+    }
+    let (revocable, removable) = (crate::state::can_revoke(message, now), crate::state::can_remove(message));
+    if revocable || removable {
+        menu::rule(ui, palette);
+    }
+    // What cannot be undone comes last.
+    if revocable {
+        if let (MessageKind::Text, Some(text), true) = (message.kind, body_text, age < CAN_EDIT_MS)
+            && menu::item(ui, palette, Icon::Pencil, "Editar")
+        {
+            acts.push(RowAct::Edit(message.id.clone(), text.clone()));
+            ui.close();
+        }
+        // It cannot be undone: the user is asked before anything is sent.
+        if menu::danger(ui, palette, Icon::Trash, "Apagar para todos…") {
+            acts.push(RowAct::Revoke(message.id.clone()));
+            ui.close();
+        }
+    }
+    // Anybody's message, out of this account's own copy only.
+    if removable && menu::danger(ui, palette, Icon::Trash, "Apagar para mim…") {
+        acts.push(RowAct::Remove(message.id.clone()));
+        ui.close();
+    }
+    menu::rule(ui, palette);
+    menu::note(ui, palette, &thread.clock().full(message.timestamp));
+}
+
+/// Whether the file of a photo is worth bringing to show it: it has no preview, or one of a
+/// few dozen pixels, as phones send them, which a better one takes the place of.
+fn wants_picture(
+    message: &Message,
+    seq: i64,
+    preview: Option<(egui::TextureId, egui::Vec2)>,
+    previews: &Previews<'_>,
+) -> bool {
+    let Some((_, size)) = preview else {
+        return previews.lacks(seq);
+    };
+    !message.from_me
+        && size.max_elem() < media::COARSE_SIDE
+        && message.media.as_ref().is_some_and(|info| {
+            let side = info.width.max(info.height) as f32;
+            // A picture that says no size may be any size.
+            side == 0.0 || side > media::COARSE_SIDE
+        })
+}
+
+/// Paints one of several photos drawn together into `tile`, asking for its file when what
+/// is here of it is too little to show.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn paint_tile(
+    ctx: &egui::Context,
+    painter: &Painter,
+    palette: &Palette,
+    thread: &Thread,
+    row: &Row,
+    tile: Rect,
+    corners: CornerRadius,
+    previews: &mut Previews<'_>,
+    opened: &Opened,
+    sending: &HashMap<(AccountId, MessageId), u8>,
+    acts: &mut Vec<RowAct>,
+) {
+    let message = &row.message;
+    let Some(mut plan) = media::plan(message, tile.width(), 0.0) else {
+        return;
+    };
+    let mut busy = Busy::Idle;
+    match plan.phase {
+        media::Phase::Sending => plan.percent = sending.get(&(thread.account, message.id.clone())).copied(),
+        media::Phase::Done => {
+            busy = opened.busy_at(thread.account, &thread.chat, &message.id, MediaPart::Main);
+        }
+        media::Phase::Failed => {}
+    }
+    let preview = previews.of(ctx, row.seq);
+    if message.kind == MessageKind::Image
+        && plan.phase == media::Phase::Done
+        && wants_picture(message, row.seq, preview, previews)
+        && !previews.has_file(&message.id)
+    {
+        acts.push(RowAct::Preview(message.id.clone()));
+    }
+    plan.paint_picture(painter, palette, tile, corners, preview, busy);
 }
 
 /// What the row of emojis of a message's menu was clicked for.
@@ -3609,12 +3943,12 @@ pub(super) fn emoji_row(ui: &mut Ui, palette: &Palette, account: Color32, mine: 
 
 /// The emojis a message was answered with, in a pill that hangs from the bubble's lower edge.
 fn paint_reactions(painter: &Painter, bubble: Rect, row: &Row, palette: &Palette) {
-    let mut text: String = row.reactions.iter().take(4).map(|reaction| reaction.emoji.as_str()).collect();
-    let people: u32 = row.reactions.iter().map(|reaction| reaction.count).sum();
+    let mut text: String = row.shown_reactions().iter().take(4).map(|reaction| reaction.emoji.as_str()).collect();
+    let people: u32 = row.shown_reactions().iter().map(|reaction| reaction.count).sum();
     if people > 1 {
         text.push_str(&format!(" {people}"));
     }
-    let mine = row.reactions.iter().any(|reaction| reaction.mine);
+    let mine = row.shown_reactions().iter().any(|reaction| reaction.mine);
     let galley = painter.layout_no_wrap(text, fonts::regular(12.5), palette.text);
     let size = galley.size() + vec2(14.0, 6.0);
     let top = bubble.bottom() - 5.0;

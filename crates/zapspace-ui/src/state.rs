@@ -29,6 +29,7 @@ use crate::attach::{self, Attach, Dispatch, FromLibrary, MAX_ITEMS, Shelf, Sourc
 use crate::desk::{Alert, Counts};
 use crate::faces::Faces;
 use crate::format::{self, Clock};
+use crate::haul::{Haul, Wanted};
 use crate::open::{MediaKey, Next, Opened, SaveAsk, Want};
 use crate::record::Recording;
 use crate::service::{self, Older, Place, Pressing, Service};
@@ -647,6 +648,15 @@ pub const CAN_REVOKE_MS: i64 = 47 * 60 * 60 * 1000;
 /// The most messages taken back in one go: each is its own message to the server.
 pub const REVOKE_MOST: usize = 50;
 
+/// Whether a message can be picked along with others, to be sent on, saved or erased: it
+/// reached the server and is still a message. What is to be seen a single time is never
+/// sent on, so it is not picked either.
+pub fn can_pick(message: &Message) -> bool {
+    use zapspace_model::MessageKind::{Revoked, System};
+    let there = !message.from_me || !matches!(message.status, DeliveryStatus::Pending | DeliveryStatus::Failed);
+    there && !matches!(message.kind, Revoked | System) && message.once().is_none()
+}
+
 /// Whether `message` can be taken back for everyone: one of the account's own, that went
 /// out not too long ago and is still there.
 pub fn can_revoke(message: &Message, now: Timestamp) -> bool {
@@ -665,6 +675,23 @@ pub fn can_remove(message: &Message) -> bool {
     let shared = matches!(message.chat.server(), Jid::TG_SUPER | Jid::TG_CHANNEL | Jid::TG_TOPIC);
     !waiting && !shared && !message.chat.is_status() && message.kind != zapspace_model::MessageKind::System
 }
+
+/// The microphone and the speakers being opened, and the call they are for.
+struct Opening {
+    devices: std::sync::mpsc::Receiver<crate::talk::Opened>,
+    call: OpeningFor,
+}
+
+/// A call that goes on once its devices are open.
+enum OpeningFor {
+    /// One that is ringing, by its id.
+    Answer { id: String, video: bool },
+    /// One from here.
+    Place { account: AccountId, chat: Jid, video: bool },
+}
+
+/// How often the devices being opened are looked at.
+const OPENING_LOOK: Duration = Duration::from_millis(30);
 
 /// The call answered or placed here: one at a time.
 pub struct Talk {
@@ -844,6 +871,8 @@ pub struct Model {
     call_alerts: Vec<Alert>,
     /// The call answered or placed here, if any.
     pub talk: Option<Talk>,
+    /// The devices of the call about to be answered or placed.
+    opening: Option<Opening>,
     /// A call to a group the user is being asked about.
     pub group_call_asked: Option<GroupCallAsked>,
     /// Calls open no microphone and no speaker (the demo, a script at the controls).
@@ -880,6 +909,10 @@ pub struct Model {
     /// Files to be saved where the user says, until the window opens the system's window
     /// for each.
     save_asks: Vec<SaveAsk>,
+    /// The files of picked messages that are being saved together.
+    haul: Haul,
+    /// The line that says how that is going, while it is the one on screen.
+    haul_said: Option<String>,
     /// The system's window for saving is open.
     saving_as: bool,
     /// The folder it opens in: Downloads, then wherever the last file went.
@@ -965,6 +998,7 @@ impl Model {
             ring_tone: None,
             call_alerts: Vec::new(),
             talk: None,
+            opening: None,
             group_call_asked: None,
             pretend_sound: false,
             chimes: crate::chime::Player::default(),
@@ -983,6 +1017,8 @@ impl Model {
             status_draft: None,
             link_asks: Vec::new(),
             save_asks: Vec::new(),
+            haul: Haul::default(),
+            haul_said: None,
             saving_as: false,
             save_folder: None,
             tasks: Vec::new(),
@@ -1183,6 +1219,11 @@ impl Model {
                             Err(reason) => format!("Não foi possível guardar a figurinha: {reason}."),
                         })
                     }
+                    attach::Done::SavedOneOfMany(outcome) => {
+                        self.haul.copied(outcome);
+                        self.pull_haul();
+                        None
+                    }
                     attach::Done::Saved(Ok(name)) => Some(format!("Salvo na pasta Downloads como \"{name}\".")),
                     attach::Done::Saved(Err(reason)) => Some(format!("Não foi possível salvar: {reason}.")),
                     done => {
@@ -1250,6 +1291,8 @@ impl Model {
             }
             Event::AccountRemoved(id) => {
                 self.scribe.forget(id);
+                self.haul.forget(id);
+                self.pull_haul();
                 self.broken.retain(|account| account.id != id);
                 if let Some(index) = self.tabs.iter().position(|tab| tab.handle.id() == id) {
                     self.remove_tab(index);
@@ -1647,6 +1690,9 @@ impl Model {
                         path: path.clone(),
                     });
                 }
+                // One of several being saved together.
+                self.haul.arrived(&key, &outcome);
+                self.pull_haul();
                 // A sound that is to be written down goes to the helper.
                 match self.scribe.arrived(&key, &outcome) {
                     Some(Ok((readers, path))) => match self.tabs.iter().find(|tab| tab.handle.id() == account) {
@@ -2604,6 +2650,60 @@ impl Model {
         }
     }
 
+    /// Picks all of these messages, or lets go of them when all were picked already. Those
+    /// that cannot be picked are passed over.
+    pub fn pick_all(&mut self, ids: &[MessageId]) {
+        let Some(thread) = &self.thread else {
+            return;
+        };
+        let can = |id: &MessageId| thread.rows().iter().any(|row| row.message.id == *id && can_pick(&row.message));
+        let ids: Vec<&MessageId> = ids.iter().filter(|id| can(id)).collect();
+        let picked = self.picked.get_or_insert_with(Vec::new);
+        if ids.iter().all(|id| picked.contains(id)) {
+            picked.retain(|known| !ids.contains(&known));
+        } else {
+            for id in ids {
+                if !picked.contains(id) {
+                    picked.push(id.clone());
+                }
+            }
+        }
+        if picked.is_empty() {
+            self.picked = None;
+        }
+    }
+
+    /// Picks every message from the last one picked to `id`, both ends included, whichever
+    /// comes first, along with what was picked before. Those that cannot be picked are
+    /// passed over. With nothing picked yet, or the last one no longer among the messages
+    /// that were read, it is `id` alone.
+    pub fn pick_through(&mut self, id: &MessageId) {
+        let ends = self.picked.as_ref().and_then(|picked| picked.last()).zip(self.thread.as_ref()).and_then(
+            |(last, thread)| {
+                let place = |id: &MessageId| thread.rows().iter().position(|row| row.message.id == *id);
+                Some((place(last)?, place(id)?))
+            },
+        );
+        let (Some((from, to)), Some(picked), Some(thread)) = (ends, &mut self.picked, &self.thread) else {
+            if self.picked.as_ref().is_none_or(|picked| !picked.contains(id)) {
+                self.toggle_pick(id);
+            }
+            return;
+        };
+        // Photos drawn together are one thing to click: the whole of them is in the stretch.
+        let stretch = thread.album_around(from.min(to)).start..thread.album_around(from.max(to)).end;
+        for row in &thread.rows()[stretch] {
+            if can_pick(&row.message) && !picked.contains(&row.message.id) {
+                picked.push(row.message.id.clone());
+            }
+        }
+        // The next stretch starts where this one ended.
+        if let Some(index) = picked.iter().position(|known| known == id) {
+            let last = picked.remove(index);
+            picked.push(last);
+        }
+    }
+
     /// The picked messages in the order of the conversation, as they are sent on.
     pub fn picked_messages(&self) -> Vec<Message> {
         let (Some(picked), Some(thread)) = (&self.picked, &self.thread) else {
@@ -3358,6 +3458,78 @@ impl Model {
         std::mem::take(&mut self.link_asks)
     }
 
+    /// The picked messages that carry a file, in the order of the conversation.
+    pub fn picked_files(&self) -> Vec<Message> {
+        let mut messages = self.picked_messages();
+        messages.retain(|message| message.kind.has_media() && message.once().is_none());
+        messages
+    }
+
+    /// Saves the files of the picked messages in the Downloads folder, all of them with
+    /// this one click, and ends the picking. Messages without a file are passed over.
+    pub fn save_picked(&mut self) {
+        let messages = self.picked_files();
+        if !messages.is_empty() && self.attach_target().is_some() {
+            self.save_files(&messages);
+            self.picked = None;
+        }
+    }
+
+    /// Saves the files of these messages of the chat on screen in the Downloads folder.
+    pub fn save_files(&mut self, messages: &[Message]) {
+        let Some(target) = self.attach_target().filter(|_| !messages.is_empty()) else {
+            return;
+        };
+        let wanted = messages.iter().map(|message| Wanted {
+            key: MediaKey {
+                account: target.account,
+                chat: target.chat.clone(),
+                id: message.id.clone(),
+                part: MediaPart::Main,
+            },
+            name: crate::open::save_name(message),
+            size: message.media.as_ref().map_or(0, |info| info.size),
+        });
+        self.haul.add(wanted.collect());
+        let said = self.haul.progress();
+        self.notice = Some(said.clone());
+        self.haul_said = Some(said);
+        self.pull_haul();
+    }
+
+    /// Moves the files being saved together one step on: copies those that are here, asks
+    /// for the next ones and says how it is going. A line the user dismissed, or that gave
+    /// way to another, does not come back until the end.
+    fn pull_haul(&mut self) {
+        loop {
+            for (from, name) in self.haul.next_copies() {
+                self.tasks.push(Task::SaveOneOfMany { from, name });
+            }
+            let mut nobody = false;
+            for key in self.haul.next_asks() {
+                match self.tabs.iter().find(|tab| tab.handle.id() == key.account) {
+                    Some(tab) => tab.handle.fetch_media(&key.chat, &key.id, key.part),
+                    // There is no account to bring it: the ones after it still get their turn.
+                    None => {
+                        self.haul.arrived(&key, &Err(zapspace_model::FetchError::Offline));
+                        nobody = true;
+                    }
+                }
+            }
+            if !nobody {
+                break;
+            }
+        }
+        if let Some(said) = self.haul.take_outcome() {
+            self.haul_said = None;
+            self.notice = Some(said);
+        } else if self.haul_said.is_some() && self.notice == self.haul_said {
+            let said = self.haul.progress();
+            self.notice = Some(said.clone());
+            self.haul_said = Some(said);
+        }
+    }
+
     /// The files to be saved where the user says, that have piled up since the last call.
     pub fn take_save_asks(&mut self) -> Vec<SaveAsk> {
         std::mem::take(&mut self.save_asks)
@@ -3542,12 +3714,16 @@ impl Model {
         }
     }
 
-    /// Asks for the file of a status that is a picture, to show it sharp. Once.
+    /// Asks for the file of a status that is a picture, to show it sharp. Each time the post
+    /// comes on show: the sharp picture of the last time was let go, and without asking again
+    /// the post would only have its small blurred one.
     pub fn want_story_picture(&mut self, account: AccountId, id: &MessageId) {
-        if self.story_wanted.len() < 512
-            && self.story_wanted.insert((account, id.clone()))
-            && let Some(tab) = self.tabs.iter().find(|tab| tab.handle.id() == account)
-        {
+        let story = (account, id.clone());
+        if !self.story_wanted.contains(&story) && self.story_wanted.len() >= 512 {
+            return;
+        }
+        self.story_wanted.insert(story);
+        if let Some(tab) = self.tabs.iter().find(|tab| tab.handle.id() == account) {
             tab.handle.fetch_media_unasked(&Jid::new(Jid::STATUS), id, MediaPart::Main);
         }
     }
@@ -3835,24 +4011,61 @@ impl Model {
         }
     }
 
-    /// Opens the microphone and the speakers for a call; `None`, with the reason on
-    /// screen, when another call is going on or they could not be opened.
-    fn open_sound(&mut self) -> Option<(crate::talk::Rig, zapspace_wa::CallAudio)> {
+    /// Opens the microphone and the speakers for a call, which goes on once they are open
+    /// (see [`Model::tend_talk`]). While another call is going on, it says so instead.
+    fn open_sound(&mut self, call: OpeningFor) {
         if self.talk.is_some() {
             self.notice = Some("Termine a ligação atual antes de começar outra.".to_owned());
-            return None;
+            return;
+        }
+        // Clicked again while the devices are still on their way.
+        if self.opening.is_some() {
+            return;
         }
         // A sound of a message that was playing gives way to the call.
         self.opened.stop_sound();
         if self.pretend_sound {
-            return Some(crate::talk::Rig::pretend());
+            let (rig, audio) = crate::talk::Rig::pretend();
+            self.begin_talk(call, rig, audio);
+            return;
         }
-        match crate::talk::Rig::open() {
-            Ok(opened) => Some(opened),
-            Err(error) => {
-                self.notice = Some(error.text().to_owned());
-                None
-            }
+        self.opening = Some(Opening { devices: crate::talk::Rig::open(), call });
+    }
+
+    /// Goes on with the call whose devices were being opened, when that is over. Returns
+    /// whether they are still being opened.
+    fn tend_opening(&mut self) -> bool {
+        use std::sync::mpsc::TryRecvError;
+        let Some(opening) = &self.opening else {
+            return false;
+        };
+        // Whoever was calling gave up: the devices are let go of as soon as they open.
+        if let OpeningFor::Answer { id, .. } = &opening.call
+            && !self.ringing.iter().any(|ringing| ringing.id == *id)
+        {
+            self.opening = None;
+            return false;
+        }
+        let outcome = match opening.devices.try_recv() {
+            Err(TryRecvError::Empty) => return true,
+            Err(TryRecvError::Disconnected) => Err(crate::talk::TalkError::Failed),
+            Ok(outcome) => outcome,
+        };
+        let Some(opening) = self.opening.take() else {
+            return false;
+        };
+        match outcome {
+            Ok((rig, audio)) => self.begin_talk(opening.call, rig, audio),
+            Err(error) => self.notice = Some(error.text().to_owned()),
+        }
+        false
+    }
+
+    /// The devices are open: the call is answered, or placed.
+    fn begin_talk(&mut self, call: OpeningFor, rig: crate::talk::Rig, audio: zapspace_wa::CallAudio) {
+        match call {
+            OpeningFor::Answer { id, video } => self.begin_answer(&id, video, rig, audio),
+            OpeningFor::Place { account, chat, video } => self.begin_call(account, &chat, video, rig, audio),
         }
     }
 
@@ -3869,10 +4082,13 @@ impl Model {
     /// Answers a call that is ringing: with voice only, or, with `video` and when the
     /// caller offered pictures, with the camera too.
     pub fn answer_call(&mut self, id: &str, video: bool) {
+        if self.ringing.iter().any(|ringing| ringing.id == id) {
+            self.open_sound(OpeningFor::Answer { id: id.to_owned(), video });
+        }
+    }
+
+    fn begin_answer(&mut self, id: &str, video: bool, rig: crate::talk::Rig, audio: zapspace_wa::CallAudio) {
         let Some(at) = self.ringing.iter().position(|ringing| ringing.id == id) else {
-            return;
-        };
-        let Some((rig, audio)) = self.open_sound() else {
             return;
         };
         let ringing = self.ringing.remove(at);
@@ -3929,12 +4145,24 @@ impl Model {
     }
 
     fn place_call(&mut self, tab: usize, chat: &Jid, video: bool) {
-        let Some((rig, audio)) = self.open_sound() else {
+        let account = self.tabs[tab].handle.id();
+        self.open_sound(OpeningFor::Place { account, chat: chat.clone(), video });
+    }
+
+    fn begin_call(
+        &mut self,
+        account: AccountId,
+        chat: &Jid,
+        video: bool,
+        rig: crate::talk::Rig,
+        audio: zapspace_wa::CallAudio,
+    ) {
+        // The account may have been removed meanwhile.
+        let Some(tab) = self.tabs.iter().position(|tab| tab.handle.id() == account) else {
             return;
         };
         let group = chat.is_group();
         let (sight, pictures) = if video { self.open_sight(group) } else { None }.unzip();
-        let account = self.tabs[tab].handle.id();
         let name = self.caller_name(account, chat);
         self.tabs[tab].handle.place_call(chat, audio, pictures);
         // Heard until somebody answers: without it nothing tells that the call is going.
@@ -4012,9 +4240,13 @@ impl Model {
         }
     }
 
-    /// Looks after the call of this device: one whose microphone or speakers went away is
+    /// Goes on with a call whose devices were being opened, and looks after the call of this
+    /// device: one whose microphone or speakers went away is
     /// ended. Returns when to look again, while there is a call.
     pub fn tend_talk(&mut self) -> Option<Duration> {
+        if self.tend_opening() {
+            return Some(OPENING_LOOK);
+        }
         let talk = self.talk.as_mut()?;
         if let Some(trouble) = talk.sight.as_mut().and_then(crate::sight::Sight::take_trouble) {
             self.notice = Some(trouble.text().to_owned());
@@ -5513,6 +5745,195 @@ mod tests {
     }
 
     #[test]
+    fn a_stretch_of_messages_is_picked_with_two_clicks_in_either_direction() {
+        let mut fixture = Fixture::new();
+        fixture.settle();
+        fixture.model.open_chat(EMPRESA, &jid(ANA));
+        fixture.settle();
+        // One in the middle was taken back, and is passed over.
+        fixture.model.thread.as_mut().unwrap().rows_mut()[5].message.kind = zapspace_model::MessageKind::Revoked;
+        let ids: Vec<MessageId> =
+            fixture.model.thread.as_ref().unwrap().rows().iter().map(|row| row.message.id.clone()).collect();
+        let picked = |model: &Model| -> Vec<usize> {
+            let picked = model.picked.clone().unwrap_or_default();
+            (0..ids.len()).filter(|&index| picked.contains(&ids[index])).collect()
+        };
+        let model = &mut fixture.model;
+
+        // With nothing picked, it is a click like any other, and never lets go of one.
+        model.pick_through(&ids[3]);
+        model.pick_through(&ids[3]);
+        assert_eq!(picked(model), [3]);
+        model.pick_through(&ids[7]);
+        assert_eq!(picked(model), [3, 4, 6, 7]);
+        // Upwards, from where the last one ended, keeping what was picked, none of it twice.
+        model.pick_through(&ids[1]);
+        assert_eq!(picked(model), [1, 2, 3, 4, 6, 7]);
+        assert_eq!(model.picked.as_ref().unwrap().len(), 6);
+        // One picked by itself is where the next stretch starts.
+        model.toggle_pick(&ids[10]);
+        model.pick_through(&ids[12]);
+        assert_eq!(picked(model), [1, 2, 3, 4, 6, 7, 10, 11, 12]);
+        // Letting go of one leaves the others.
+        model.toggle_pick(&ids[11]);
+        assert_eq!(picked(model), [1, 2, 3, 4, 6, 7, 10, 12]);
+    }
+
+    #[test]
+    fn a_call_waits_for_its_devices_without_holding_the_window() {
+        let mut fixture = Fixture::new();
+        fixture.settle();
+        let account = fixture.model.tabs[EMPRESA].handle.id();
+        let opening = |call| {
+            let (tell, devices) = std::sync::mpsc::channel();
+            (tell, Some(Opening { devices, call }))
+        };
+        let place = || OpeningFor::Place { account, chat: jid(ANA), video: false };
+
+        // Still being opened: nothing is placed, and it is looked at again soon.
+        let (tell, waiting) = opening(place());
+        fixture.model.opening = waiting;
+        assert_eq!(fixture.model.tend_talk(), Some(OPENING_LOOK));
+        assert!(fixture.model.talk.is_none());
+        tell.send(Ok(crate::talk::Rig::pretend())).ok().unwrap();
+        fixture.model.tend_talk();
+        assert!(fixture.model.opening.is_none());
+        assert_eq!(fixture.model.talk.as_ref().unwrap().stage, TalkStage::Calling);
+        fixture.model.talk = None;
+
+        // Without a microphone there is no call, and the user is told why.
+        let (tell, waiting) = opening(place());
+        fixture.model.opening = waiting;
+        tell.send(Err(crate::talk::TalkError::NoMicrophone)).ok().unwrap();
+        assert_eq!(fixture.model.tend_talk(), None);
+        assert!(fixture.model.talk.is_none());
+        assert_eq!(fixture.model.notice.as_deref(), Some(crate::talk::TalkError::NoMicrophone.text()));
+
+        // Whoever was calling gave up before they opened: they are let go of.
+        let (tell, waiting) = opening(OpeningFor::Answer { id: "gone".to_owned(), video: false });
+        fixture.model.opening = waiting;
+        assert_eq!(fixture.model.tend_talk(), None);
+        assert!(tell.send(Ok(crate::talk::Rig::pretend())).is_err());
+    }
+
+    #[test]
+    fn photos_drawn_together_are_picked_together() {
+        use zapspace_model::{MediaInfo, MessageKind};
+        use zapspace_wa::mock::fake_incoming;
+
+        let mut fixture = Fixture::new();
+        fixture.settle();
+        let sent: Vec<Message> = (0..12)
+            .map(|index| {
+                let mut message = fake_incoming(&jid(ANA), "Ana Souza", Duration::from_secs(60 - index));
+                if (3..10).contains(&index) {
+                    (message.kind, message.text) = (MessageKind::Image, None);
+                    message.media = Some(MediaInfo { mime: "image/jpeg".to_owned(), ..MediaInfo::default() });
+                }
+                message
+            })
+            .collect();
+        fixture.servers[EMPRESA].deliver(sent.clone());
+        fixture.settle();
+        fixture.model.open_chat(EMPRESA, &jid(ANA));
+        fixture.settle();
+        let model = &mut fixture.model;
+        let picked = |model: &Model| -> Vec<usize> {
+            let picked = model.picked.clone().unwrap_or_default();
+            (0..sent.len()).filter(|&index| picked.contains(&sent[index].id)).collect()
+        };
+        let photos: Vec<MessageId> = sent[3..10].iter().map(|message| message.id.clone()).collect();
+        model.pick_all(&photos);
+        assert_eq!(picked(model), [3, 4, 5, 6, 7, 8, 9]);
+        // One let go of by itself: the next click picks what is missing, the one after none.
+        model.toggle_pick(&photos[2]);
+        model.pick_all(&photos);
+        assert_eq!(model.picked.as_ref().unwrap().len(), 7);
+        model.pick_all(&photos);
+        assert!(model.picked.is_none());
+        // A stretch that ends on them, from either side, takes them all: the click is on the first.
+        model.pick_through(&sent[1].id);
+        model.pick_through(&photos[0]);
+        assert_eq!(picked(model), [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        model.picked = None;
+        model.pick_through(&sent[11].id);
+        model.pick_through(&photos[0]);
+        assert_eq!(picked(model), [3, 4, 5, 6, 7, 8, 9, 10, 11]);
+    }
+
+    #[test]
+    fn the_files_of_the_picked_messages_are_all_saved_with_one_click() {
+        use zapspace_model::{MediaInfo, MessageKind};
+        use zapspace_wa::mock::fake_incoming;
+
+        let mut fixture = Fixture::new();
+        fixture.settle();
+        // What Ana sends: 22 photos, a document, a photo the server no longer has, and words.
+        let sent: Vec<Message> = (0..25)
+            .map(|index| {
+                let mut message = fake_incoming(&jid(ANA), "Ana Souza", Duration::from_secs(60 - index));
+                let raw = format!("file {index}").into_bytes();
+                if index < 23 {
+                    fixture.servers[EMPRESA].host_file(&raw, MediaPart::Main, vec![index as u8; 64]);
+                }
+                if index < 24 {
+                    message.kind = if index == 22 { MessageKind::Document } else { MessageKind::Image };
+                    let file_name = (index == 22).then(|| "Laudo.pdf".to_owned());
+                    message.media = Some(MediaInfo { size: 64, file_name, ..MediaInfo::default() });
+                    message.raw = Some(raw);
+                    message.text = None;
+                }
+                message
+            })
+            .collect();
+        fixture.servers[EMPRESA].deliver(sent.clone());
+        fixture.settle();
+        fixture.model.open_chat(EMPRESA, &jid(ANA));
+        fixture.settle();
+
+        // Words alone have nothing to save.
+        fixture.model.toggle_pick(&sent[24].id);
+        assert!(fixture.model.picked_files().is_empty());
+        fixture.model.save_picked();
+        assert!(fixture.model.picked.is_some() && fixture.model.notice.is_none());
+
+        // Picked in any order, they are saved in the order of the conversation.
+        for message in sent[..24].iter().rev() {
+            fixture.model.toggle_pick(&message.id);
+        }
+        assert_eq!(fixture.model.picked_files().len(), 24);
+        fixture.model.save_picked();
+        assert!(fixture.model.picked.is_none(), "the picking is over");
+        assert!(fixture.model.notice.as_deref().is_some_and(|said| said.contains("0 de 24")));
+
+        let folder = tempfile::tempdir().unwrap();
+        for _ in 0..40 {
+            fixture.settle();
+            for task in fixture.model.take_tasks() {
+                if let Task::SaveOneOfMany { from, name } = task {
+                    let copied = crate::open::save_copy(&from, folder.path(), &name).map_err(|error| error.to_string());
+                    fixture.model.apply(Msg::Attach(attach::Done::SavedOneOfMany(copied)));
+                }
+            }
+            if fixture.model.notice.as_deref().is_some_and(|said| said.starts_with("23 de 24")) {
+                break;
+            }
+        }
+        let said = fixture.model.notice.take().unwrap();
+        assert!(said.starts_with("23 de 24 arquivos salvos") && said.contains("não guarda mais"), "{said}");
+        assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 23);
+        assert!(folder.path().join("Laudo.pdf").is_file());
+        let ending = |number: usize| if number == 0 { String::new() } else { format!(" ({})", number + 1) };
+        for index in 0..22 {
+            let names =
+                ["jpg", "bin"].map(|kind| folder.path().join(format!("Foto do ZapSpace{}.{kind}", ending(index))));
+            let bytes = names.iter().find_map(|path| std::fs::read(path).ok()).expect("every photo has its name");
+            assert_eq!(bytes[0], index as u8, "in the order of the conversation");
+        }
+        assert!(fixture.model.opened.viewer.is_none(), "nothing opens by itself");
+    }
+
+    #[test]
     fn a_message_goes_with_the_page_of_its_address_unless_the_user_takes_it_away() {
         let mut fixture = Fixture::new();
         fixture.settle();
@@ -5769,6 +6190,32 @@ mod tests {
         assert!(fixture.model.story_listed(ana));
         fixture.model.watch(ana);
         assert_eq!(fixture.model.watching, Some(Watching { story: ana, item: 1 }));
+    }
+
+    #[test]
+    fn the_picture_of_a_status_is_brought_sharp_every_time_it_is_shown() {
+        let mut fixture = Fixture::new();
+        fixture.settle();
+        let mut photo = zapspace_wa::mock::fake_incoming(&jid(ANA), "Ana Souza", Duration::ZERO);
+        photo.chat = jid(Jid::STATUS);
+        photo.kind = zapspace_model::MessageKind::Image;
+        photo.text = None;
+        photo.raw = Some(b"photo".to_vec());
+        let id = photo.id.clone();
+        fixture.servers[EMPRESA].host_file(b"photo", MediaPart::Main, vec![7; 64]);
+        fixture.servers[EMPRESA].deliver(vec![photo]);
+        fixture.settle();
+        let account = fixture.model.tabs[EMPRESA].handle.id();
+        let pictures = |tasks: Vec<Task>| tasks.iter().filter(|task| matches!(task, Task::Picture { .. })).count();
+
+        fixture.model.want_story_picture(account, &id);
+        fixture.settle();
+        assert_eq!(pictures(fixture.model.take_tasks()), 1, "the first time");
+        // Seen again later, its sharp picture is made again: the one of the last time is gone.
+        fixture.model.want_story_picture(account, &id);
+        fixture.settle();
+        assert_eq!(pictures(fixture.model.take_tasks()), 1, "and the next");
+        assert_eq!(fixture.servers[EMPRESA].fetched().len(), 1, "the file is brought from the server once");
     }
 
     #[test]

@@ -68,6 +68,9 @@ pub struct Desk {
     next_token: u64,
     #[cfg(target_os = "macos")]
     item: Option<objc2::rc::Retained<objc2_app_kit::NSStatusItem>>,
+    /// The thread that shows the notifications of Windows.
+    #[cfg(windows)]
+    toasts: toast::Line,
     /// The window, to make its taskbar button flash when a message arrives.
     #[cfg(not(target_os = "macos"))]
     window: OnceLock<eframe::egui::Context>,
@@ -83,6 +86,8 @@ impl Desk {
             next_token: 1,
             #[cfg(target_os = "macos")]
             item: None,
+            #[cfg(windows)]
+            toasts: toast::Line::start(toast::show),
             #[cfg(not(target_os = "macos"))]
             window: OnceLock::new(),
         }
@@ -147,7 +152,7 @@ impl Desk {
     /// button flashes until the window is looked at.
     #[cfg(windows)]
     fn banners_elsewhere(&self, alerts: &[&Alert]) {
-        toast::show(alerts);
+        self.toasts.post(alerts.iter().map(|alert| (*alert).clone()).collect());
         self.ask_attention();
     }
 
@@ -821,13 +826,19 @@ mod linux_text {
 /// a copy that was only unpacked borrows PowerShell's identity, which every Windows has.
 #[cfg_attr(not(windows), allow(dead_code, reason = "Windows only; tested everywhere"))]
 mod toast {
-    use super::{Alert, part};
+    use std::sync::mpsc::{self, Receiver, Sender};
+
+    use super::{Alert, BANNERS_AT_ONCE, part};
     use crate::powershell;
 
     /// The identity the installer gives the Start menu shortcut (`AppUserModelID`).
     pub const APP_ID: &str = "ASOFT.ZapSpace";
     /// Windows PowerShell's own identity.
     const POWERSHELL_ID: &str = r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe";
+
+    /// How long one PowerShell may take to show its notifications.
+    #[cfg(windows)]
+    const LONGEST: std::time::Duration = std::time::Duration::from_secs(20);
 
     /// A text inside XML: what could end it or start a tag is written as an entity.
     fn xml(text: &str) -> String {
@@ -881,20 +892,67 @@ mod toast {
             .is_some_and(|shortcut| shortcut.is_file())
     }
 
-    /// Shows the notifications and does not wait for them.
+    /// The line of notifications to show, and the thread that shows them.
+    ///
+    /// Each time is a PowerShell of its own, which takes a second or more of the processor
+    /// and some hundred megabytes to start. Started by the window as messages arrived, it
+    /// held the window until the system (and the antivirus) let it start, and a busy morning
+    /// had dozens of them starting side by side, with the whole machine waiting. Here there
+    /// is one at a time, away from the window; what arrives meanwhile goes together in the
+    /// next, the newest few of it.
+    pub struct Line(Option<Sender<Vec<Alert>>>);
+
+    impl Line {
+        /// `show` shows some notifications, and returns when that is done.
+        pub fn start(show: impl Fn(&[&Alert]) + Send + 'static) -> Self {
+            let (line, asked) = mpsc::channel();
+            let started = std::thread::Builder::new().name("zapspace-toasts".into()).spawn(move || {
+                while let Some(alerts) = next(&asked) {
+                    show(&alerts.iter().collect::<Vec<_>>());
+                }
+            });
+            Self(started.is_ok().then_some(line))
+        }
+
+        /// Asks for these, and waits for nothing.
+        pub fn post(&self, alerts: Vec<Alert>) {
+            if let Some(line) = &self.0 {
+                let _ = line.send(alerts);
+            }
+        }
+    }
+
+    /// Everything asked for since the last time, the newest few of it. Waits for the first;
+    /// `None` when the window is gone.
+    fn next(asked: &Receiver<Vec<Alert>>) -> Option<Vec<Alert>> {
+        let mut alerts = asked.recv().ok()?;
+        alerts.extend(asked.try_iter().flatten());
+        let old = alerts.len().saturating_sub(BANNERS_AT_ONCE);
+        Some(alerts.split_off(old))
+    }
+
+    /// Shows the notifications, and waits for that: at most [`LONGEST`].
     #[cfg(windows)]
     pub fn show(alerts: &[&Alert]) {
         let id = if installed() { APP_ID } else { POWERSHELL_ID };
-        let spawned = powershell::command(&script(alerts, id), false)
+        let spawned = powershell::command_behind(&script(alerts, id))
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn();
-        if let Ok(mut child) = spawned {
-            // Reaped off the window's thread, so that nothing is left behind and nothing waits.
-            std::thread::spawn(move || {
+        let Ok(mut child) = spawned else {
+            tracing::warn!("PowerShell could not be started: a notification was not shown");
+            return;
+        };
+        let started = std::time::Instant::now();
+        while matches!(child.try_wait(), Ok(None)) {
+            if started.elapsed() > LONGEST {
+                tracing::warn!("a notification took too long to be shown: it was let go");
+                let _ = child.kill();
                 let _ = child.wait();
-            });
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
         }
     }
 
@@ -926,6 +984,31 @@ mod toast {
             assert!(one.contains("<audio silent=\"true\"/>"), "{one}");
             let two = script(&[&alert("A", "X"), &alert("B", "Y")], APP_ID);
             assert_eq!(two.matches("$notifier.Show(").count(), 2, "one call, two notifications");
+        }
+
+        #[test]
+        fn a_flood_is_shown_one_at_a_time_and_the_window_waits_for_none() {
+            let (showing, shown) = mpsc::channel();
+            let (go, wait) = mpsc::channel::<()>();
+            let line = Line::start(move |alerts: &[&Alert]| {
+                showing.send(alerts.iter().map(|alert| alert.chat.clone()).collect::<Vec<_>>()).unwrap();
+                // A PowerShell that takes its time.
+                let _ = wait.recv();
+            });
+            let soon = std::time::Duration::from_secs(5);
+            line.post(vec![alert("0", "X")]);
+            assert_eq!(shown.recv_timeout(soon).unwrap(), ["0"]);
+            // Asked for while the first is being shown: none is started beside it.
+            for name in 1..=40 {
+                line.post(vec![alert(&name.to_string(), "X")]);
+            }
+            assert!(shown.try_recv().is_err());
+            go.send(()).unwrap();
+            assert_eq!(shown.recv_timeout(soon).unwrap(), ["38", "39", "40"], "the newest, together");
+            go.send(()).unwrap();
+            // Nothing is left behind of the others, and the thread goes with the window.
+            drop(line);
+            assert!(shown.recv_timeout(soon).is_err());
         }
 
         #[cfg(windows)]
