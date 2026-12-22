@@ -648,6 +648,15 @@ pub const CAN_REVOKE_MS: i64 = 47 * 60 * 60 * 1000;
 /// The most messages taken back in one go: each is its own message to the server.
 pub const REVOKE_MOST: usize = 50;
 
+/// Whether a message can be picked along with others, to be sent on, saved or erased: it
+/// reached the server and is still a message. What is to be seen a single time is never
+/// sent on, so it is not picked either.
+pub fn can_pick(message: &Message) -> bool {
+    use zapspace_model::MessageKind::{Revoked, System};
+    let there = !message.from_me || !matches!(message.status, DeliveryStatus::Pending | DeliveryStatus::Failed);
+    there && !matches!(message.kind, Revoked | System) && message.once().is_none()
+}
+
 /// Whether `message` can be taken back for everyone: one of the account's own, that went
 /// out not too long ago and is still there.
 pub fn can_revoke(message: &Message, now: Timestamp) -> bool {
@@ -2618,6 +2627,35 @@ impl Model {
         }
         if picked.is_empty() {
             self.picked = None;
+        }
+    }
+
+    /// Picks every message from the last one picked to `id`, both ends included, whichever
+    /// comes first, along with what was picked before. Those that cannot be picked are
+    /// passed over. With nothing picked yet, or the last one no longer among the messages
+    /// that were read, it is `id` alone.
+    pub fn pick_through(&mut self, id: &MessageId) {
+        let ends = self.picked.as_ref().and_then(|picked| picked.last()).zip(self.thread.as_ref()).and_then(
+            |(last, thread)| {
+                let place = |id: &MessageId| thread.rows().iter().position(|row| row.message.id == *id);
+                Some((place(last)?, place(id)?))
+            },
+        );
+        let (Some((from, to)), Some(picked), Some(thread)) = (ends, &mut self.picked, &self.thread) else {
+            if self.picked.as_ref().is_none_or(|picked| !picked.contains(id)) {
+                self.toggle_pick(id);
+            }
+            return;
+        };
+        for row in &thread.rows()[from.min(to)..=from.max(to)] {
+            if can_pick(&row.message) && !picked.contains(&row.message.id) {
+                picked.push(row.message.id.clone());
+            }
+        }
+        // The next stretch starts where this one ended.
+        if let Some(index) = picked.iter().position(|known| known == id) {
+            let last = picked.remove(index);
+            picked.push(last);
         }
     }
 
@@ -5596,6 +5634,41 @@ mod tests {
         assert!(model.notice.take().is_some_and(|text| text.contains("não consegui gravar")));
         model.save_viewed_as();
         assert_eq!(model.take_save_asks().len(), 1);
+    }
+
+    #[test]
+    fn a_stretch_of_messages_is_picked_with_two_clicks_in_either_direction() {
+        let mut fixture = Fixture::new();
+        fixture.settle();
+        fixture.model.open_chat(EMPRESA, &jid(ANA));
+        fixture.settle();
+        // One in the middle was taken back, and is passed over.
+        fixture.model.thread.as_mut().unwrap().rows_mut()[5].message.kind = zapspace_model::MessageKind::Revoked;
+        let ids: Vec<MessageId> =
+            fixture.model.thread.as_ref().unwrap().rows().iter().map(|row| row.message.id.clone()).collect();
+        let picked = |model: &Model| -> Vec<usize> {
+            let picked = model.picked.clone().unwrap_or_default();
+            (0..ids.len()).filter(|&index| picked.contains(&ids[index])).collect()
+        };
+        let model = &mut fixture.model;
+
+        // With nothing picked, it is a click like any other, and never lets go of one.
+        model.pick_through(&ids[3]);
+        model.pick_through(&ids[3]);
+        assert_eq!(picked(model), [3]);
+        model.pick_through(&ids[7]);
+        assert_eq!(picked(model), [3, 4, 6, 7]);
+        // Upwards, from where the last one ended, keeping what was picked, none of it twice.
+        model.pick_through(&ids[1]);
+        assert_eq!(picked(model), [1, 2, 3, 4, 6, 7]);
+        assert_eq!(model.picked.as_ref().unwrap().len(), 6);
+        // One picked by itself is where the next stretch starts.
+        model.toggle_pick(&ids[10]);
+        model.pick_through(&ids[12]);
+        assert_eq!(picked(model), [1, 2, 3, 4, 6, 7, 10, 11, 12]);
+        // Letting go of one leaves the others.
+        model.toggle_pick(&ids[11]);
+        assert_eq!(picked(model), [1, 2, 3, 4, 6, 7, 10, 12]);
     }
 
     #[test]

@@ -10,6 +10,7 @@
 //! 2.0 drop          /path/to/photo.jpg       a file is dropped on the window
 //! 2.0 hover 1.5     /path/to/photo.jpg       a file is held over the window for 1.5 s
 //! 3.0 click         640 480
+//! 3.1 shiftclick    640 520                  the same with Shift held down
 //! 3.2 menu          640 480                  the other button: opens the menu of what is there
 //! 3.5 drag          300 300 520 410          press, move and release, a frame at a time
 //! 4.0 move          10 10
@@ -44,6 +45,8 @@ enum Act {
     Move(Pos2),
     Press,
     Release,
+    /// The button goes up with Shift held down.
+    ShiftRelease,
     /// The other button, down or up: what opens a menu.
     Other(bool),
     /// The wheel: how far the content moves, in points.
@@ -133,13 +136,10 @@ impl Play {
                 }
                 "down" => steps.push((at, Act::Press)),
                 "up" => steps.push((at, Act::Release)),
-                "click" => {
+                "click" | "shiftclick" => {
                     let at_point = numbers(2, 2)?;
-                    steps.extend([
-                        (at, Act::Move(pos2(at_point[0], at_point[1]))),
-                        (at, Act::Press),
-                        (at, Act::Release),
-                    ]);
+                    let release = if what == "click" { Act::Release } else { Act::ShiftRelease };
+                    steps.extend([(at, Act::Move(pos2(at_point[0], at_point[1]))), (at, Act::Press), (at, release)]);
                 }
                 "menu" => {
                     let at_point = numbers(2, 2)?;
@@ -259,6 +259,11 @@ impl Play {
             }
             Act::Press => raw.events.push(button(true, self.pointer)),
             Act::Release => raw.events.push(button(false, self.pointer)),
+            Act::ShiftRelease => {
+                raw.events.push(Event::ModifiersChanged(Modifiers::SHIFT));
+                raw.events.push(button(false, self.pointer));
+                self.held = true;
+            }
             Act::Other(pressed) => raw.events.push(Event::PointerButton {
                 pos: self.pointer,
                 button: PointerButton::Secondary,

@@ -529,8 +529,15 @@ fn pick_bar(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, 
             } else {
                 format!("{count} mensagens selecionadas")
             };
-            let counted = |ui: &mut Ui| {
+            let counted = |ui: &mut Ui, hint: bool| {
                 ui.label(egui::RichText::new(&said).font(fonts::semibold(14.0)).color(palette.text));
+                if hint {
+                    ui.label(
+                        egui::RichText::new("Clique para marcar mais, ou Shift+clique para marcar até ali.")
+                            .font(fonts::regular(12.5))
+                            .color(palette.weak),
+                    );
+                }
             };
             let mut buttons = |ui: &mut Ui| {
                 if super::dialogs::primary(ui, "Encaminhar…", who.color, count > 0).clicked() {
@@ -613,20 +620,13 @@ fn pick_bar(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, 
             // the buttons take as many as they need.
             let width = ui.available_width();
             if width < PICK_BAR_WIDE {
-                counted(ui);
+                ui.horizontal(|ui| counted(ui, width > 560.0));
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(&mut buttons);
                 return;
             }
             ui.horizontal(|ui| {
-                counted(ui);
-                if width > PICK_BAR_WIDE + 230.0 {
-                    ui.label(
-                        egui::RichText::new("Clique nas mensagens para escolher mais.")
-                            .font(fonts::regular(12.5))
-                            .color(palette.weak),
-                    );
-                }
+                counted(ui, width > PICK_BAR_WIDE + 340.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), &mut buttons);
             });
         });
@@ -2612,6 +2612,7 @@ fn messages(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, 
             RowAct::ReplyPrivately(id) => view.focus_composer |= model.reply_privately(&id),
             RowAct::Jump(id) => model.show_message(&id),
             RowAct::Pick(id) => model.toggle_pick(&id),
+            RowAct::PickThrough(id) => model.pick_through(&id),
             RowAct::ChatWith(phone) => model.chat_with_card(&phone),
             RowAct::Reached(id) => model.ask_reached(&id),
             RowAct::AskOpen(url) => model.service.open_asked = Some(url),
@@ -2829,6 +2830,8 @@ enum RowAct {
     Jump(MessageId),
     /// Pick it to be sent on with others, or let go of it.
     Pick(MessageId),
+    /// The same for every message from the last one picked to this one.
+    PickThrough(MessageId),
     /// Open the chat with the person of a contact card, by the digits of their number.
     ChatWith(String),
     /// Show who a message sent from here reached.
@@ -2962,11 +2965,10 @@ fn draw_rows(
         let pull = if swipe.row == Some(row.seq) { swipe.pull } else { 0.0 };
         let left = pull + if message.from_me { origin.x + width - MARGIN - bubble.size.x } else { origin.x + MARGIN };
         let rect = Rect::from_min_size(pos2(left, top), bubble.size);
-        // What reached the server, and is still a message, can be answered, sent on and picked.
+        // What reached the server.
         let there = !matches!(message.status, DeliveryStatus::Pending | DeliveryStatus::Failed) || !message.from_me;
-        // What is to be seen a single time is never sent on, so it is not picked either.
-        let whole =
-            there && !matches!(message.kind, MessageKind::Revoked | MessageKind::System) && message.once().is_none();
+        // What can be picked can be answered and sent on too.
+        let whole = crate::state::can_pick(message);
         let fill = if message.from_me { palette.outgoing(who.color) } else { palette.incoming };
         let band = Rect::from_min_max(pos2(origin.x, rect.top() - 1.0), pos2(origin.x + width, rect.bottom() + 1.0));
         if picked.is_some_and(|picked| picked.contains(&message.id)) {
@@ -3635,7 +3637,9 @@ fn draw_rows(
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
             line.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, chosen, "Selecionar a mensagem"));
             if line.clicked() {
-                acts.push(RowAct::Pick(message.id.clone()));
+                let stretch = ui.input(|input| input.modifiers.shift);
+                let id = message.id.clone();
+                acts.push(if stretch { RowAct::PickThrough(id) } else { RowAct::Pick(id) });
             }
         }
     }
