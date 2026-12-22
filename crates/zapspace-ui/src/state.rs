@@ -3542,12 +3542,16 @@ impl Model {
         }
     }
 
-    /// Asks for the file of a status that is a picture, to show it sharp. Once.
+    /// Asks for the file of a status that is a picture, to show it sharp. Each time the post
+    /// comes on show: the sharp picture of the last time was let go, and without asking again
+    /// the post would only have its small blurred one.
     pub fn want_story_picture(&mut self, account: AccountId, id: &MessageId) {
-        if self.story_wanted.len() < 512
-            && self.story_wanted.insert((account, id.clone()))
-            && let Some(tab) = self.tabs.iter().find(|tab| tab.handle.id() == account)
-        {
+        let story = (account, id.clone());
+        if !self.story_wanted.contains(&story) && self.story_wanted.len() >= 512 {
+            return;
+        }
+        self.story_wanted.insert(story);
+        if let Some(tab) = self.tabs.iter().find(|tab| tab.handle.id() == account) {
             tab.handle.fetch_media_unasked(&Jid::new(Jid::STATUS), id, MediaPart::Main);
         }
     }
@@ -5769,6 +5773,32 @@ mod tests {
         assert!(fixture.model.story_listed(ana));
         fixture.model.watch(ana);
         assert_eq!(fixture.model.watching, Some(Watching { story: ana, item: 1 }));
+    }
+
+    #[test]
+    fn the_picture_of_a_status_is_brought_sharp_every_time_it_is_shown() {
+        let mut fixture = Fixture::new();
+        fixture.settle();
+        let mut photo = zapspace_wa::mock::fake_incoming(&jid(ANA), "Ana Souza", Duration::ZERO);
+        photo.chat = jid(Jid::STATUS);
+        photo.kind = zapspace_model::MessageKind::Image;
+        photo.text = None;
+        photo.raw = Some(b"photo".to_vec());
+        let id = photo.id.clone();
+        fixture.servers[EMPRESA].host_file(b"photo", MediaPart::Main, vec![7; 64]);
+        fixture.servers[EMPRESA].deliver(vec![photo]);
+        fixture.settle();
+        let account = fixture.model.tabs[EMPRESA].handle.id();
+        let pictures = |tasks: Vec<Task>| tasks.iter().filter(|task| matches!(task, Task::Picture { .. })).count();
+
+        fixture.model.want_story_picture(account, &id);
+        fixture.settle();
+        assert_eq!(pictures(fixture.model.take_tasks()), 1, "the first time");
+        // Seen again later, its sharp picture is made again: the one of the last time is gone.
+        fixture.model.want_story_picture(account, &id);
+        fixture.settle();
+        assert_eq!(pictures(fixture.model.take_tasks()), 1, "and the next");
+        assert_eq!(fixture.servers[EMPRESA].fetched().len(), 1, "the file is brought from the server once");
     }
 
     #[test]
