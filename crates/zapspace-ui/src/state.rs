@@ -29,6 +29,7 @@ use crate::attach::{self, Attach, Dispatch, FromLibrary, MAX_ITEMS, Shelf, Sourc
 use crate::desk::{Alert, Counts};
 use crate::faces::Faces;
 use crate::format::{self, Clock};
+use crate::haul::{Haul, Wanted};
 use crate::open::{MediaKey, Next, Opened, SaveAsk, Want};
 use crate::record::Recording;
 use crate::service::{self, Older, Place, Pressing, Service};
@@ -880,6 +881,10 @@ pub struct Model {
     /// Files to be saved where the user says, until the window opens the system's window
     /// for each.
     save_asks: Vec<SaveAsk>,
+    /// The files of picked messages that are being saved together.
+    haul: Haul,
+    /// The line that says how that is going, while it is the one on screen.
+    haul_said: Option<String>,
     /// The system's window for saving is open.
     saving_as: bool,
     /// The folder it opens in: Downloads, then wherever the last file went.
@@ -983,6 +988,8 @@ impl Model {
             status_draft: None,
             link_asks: Vec::new(),
             save_asks: Vec::new(),
+            haul: Haul::default(),
+            haul_said: None,
             saving_as: false,
             save_folder: None,
             tasks: Vec::new(),
@@ -1183,6 +1190,11 @@ impl Model {
                             Err(reason) => format!("Não foi possível guardar a figurinha: {reason}."),
                         })
                     }
+                    attach::Done::SavedOneOfMany(outcome) => {
+                        self.haul.copied(outcome);
+                        self.pull_haul();
+                        None
+                    }
                     attach::Done::Saved(Ok(name)) => Some(format!("Salvo na pasta Downloads como \"{name}\".")),
                     attach::Done::Saved(Err(reason)) => Some(format!("Não foi possível salvar: {reason}.")),
                     done => {
@@ -1250,6 +1262,8 @@ impl Model {
             }
             Event::AccountRemoved(id) => {
                 self.scribe.forget(id);
+                self.haul.forget(id);
+                self.pull_haul();
                 self.broken.retain(|account| account.id != id);
                 if let Some(index) = self.tabs.iter().position(|tab| tab.handle.id() == id) {
                     self.remove_tab(index);
@@ -1647,6 +1661,9 @@ impl Model {
                         path: path.clone(),
                     });
                 }
+                // One of several being saved together.
+                self.haul.arrived(&key, &outcome);
+                self.pull_haul();
                 // A sound that is to be written down goes to the helper.
                 match self.scribe.arrived(&key, &outcome) {
                     Some(Ok((readers, path))) => match self.tabs.iter().find(|tab| tab.handle.id() == account) {
@@ -3356,6 +3373,71 @@ impl Model {
     /// The pages to bring from the web that have piled up since the last call.
     pub fn take_link_asks(&mut self) -> Vec<LinkAsk> {
         std::mem::take(&mut self.link_asks)
+    }
+
+    /// The picked messages that carry a file, in the order of the conversation.
+    pub fn picked_files(&self) -> Vec<Message> {
+        let mut messages = self.picked_messages();
+        messages.retain(|message| message.kind.has_media() && message.once().is_none());
+        messages
+    }
+
+    /// Saves the files of the picked messages in the Downloads folder, all of them with
+    /// this one click, and ends the picking. Messages without a file are passed over.
+    pub fn save_picked(&mut self) {
+        let messages = self.picked_files();
+        let Some(target) = self.attach_target().filter(|_| !messages.is_empty()) else {
+            return;
+        };
+        let wanted = messages.iter().map(|message| Wanted {
+            key: MediaKey {
+                account: target.account,
+                chat: target.chat.clone(),
+                id: message.id.clone(),
+                part: MediaPart::Main,
+            },
+            name: crate::open::save_name(message),
+            size: message.media.as_ref().map_or(0, |info| info.size),
+        });
+        self.haul.add(wanted.collect());
+        self.picked = None;
+        let said = self.haul.progress();
+        self.notice = Some(said.clone());
+        self.haul_said = Some(said);
+        self.pull_haul();
+    }
+
+    /// Moves the files being saved together one step on: copies those that are here, asks
+    /// for the next ones and says how it is going. A line the user dismissed, or that gave
+    /// way to another, does not come back until the end.
+    fn pull_haul(&mut self) {
+        loop {
+            for (from, name) in self.haul.next_copies() {
+                self.tasks.push(Task::SaveOneOfMany { from, name });
+            }
+            let mut nobody = false;
+            for key in self.haul.next_asks() {
+                match self.tabs.iter().find(|tab| tab.handle.id() == key.account) {
+                    Some(tab) => tab.handle.fetch_media(&key.chat, &key.id, key.part),
+                    // There is no account to bring it: the ones after it still get their turn.
+                    None => {
+                        self.haul.arrived(&key, &Err(zapspace_model::FetchError::Offline));
+                        nobody = true;
+                    }
+                }
+            }
+            if !nobody {
+                break;
+            }
+        }
+        if let Some(said) = self.haul.take_outcome() {
+            self.haul_said = None;
+            self.notice = Some(said);
+        } else if self.haul_said.is_some() && self.notice == self.haul_said {
+            let said = self.haul.progress();
+            self.notice = Some(said.clone());
+            self.haul_said = Some(said);
+        }
     }
 
     /// The files to be saved where the user says, that have piled up since the last call.
@@ -5514,6 +5596,78 @@ mod tests {
         assert!(model.notice.take().is_some_and(|text| text.contains("não consegui gravar")));
         model.save_viewed_as();
         assert_eq!(model.take_save_asks().len(), 1);
+    }
+
+    #[test]
+    fn the_files_of_the_picked_messages_are_all_saved_with_one_click() {
+        use zapspace_model::{MediaInfo, MessageKind};
+        use zapspace_wa::mock::fake_incoming;
+
+        let mut fixture = Fixture::new();
+        fixture.settle();
+        // What Ana sends: 22 photos, a document, a photo the server no longer has, and words.
+        let sent: Vec<Message> = (0..25)
+            .map(|index| {
+                let mut message = fake_incoming(&jid(ANA), "Ana Souza", Duration::from_secs(60 - index));
+                let raw = format!("file {index}").into_bytes();
+                if index < 23 {
+                    fixture.servers[EMPRESA].host_file(&raw, MediaPart::Main, vec![index as u8; 64]);
+                }
+                if index < 24 {
+                    message.kind = if index == 22 { MessageKind::Document } else { MessageKind::Image };
+                    let file_name = (index == 22).then(|| "Laudo.pdf".to_owned());
+                    message.media = Some(MediaInfo { size: 64, file_name, ..MediaInfo::default() });
+                    message.raw = Some(raw);
+                    message.text = None;
+                }
+                message
+            })
+            .collect();
+        fixture.servers[EMPRESA].deliver(sent.clone());
+        fixture.settle();
+        fixture.model.open_chat(EMPRESA, &jid(ANA));
+        fixture.settle();
+
+        // Words alone have nothing to save.
+        fixture.model.toggle_pick(&sent[24].id);
+        assert!(fixture.model.picked_files().is_empty());
+        fixture.model.save_picked();
+        assert!(fixture.model.picked.is_some() && fixture.model.notice.is_none());
+
+        // Picked in any order, they are saved in the order of the conversation.
+        for message in sent[..24].iter().rev() {
+            fixture.model.toggle_pick(&message.id);
+        }
+        assert_eq!(fixture.model.picked_files().len(), 24);
+        fixture.model.save_picked();
+        assert!(fixture.model.picked.is_none(), "the picking is over");
+        assert!(fixture.model.notice.as_deref().is_some_and(|said| said.contains("0 de 24")));
+
+        let folder = tempfile::tempdir().unwrap();
+        for _ in 0..40 {
+            fixture.settle();
+            for task in fixture.model.take_tasks() {
+                if let Task::SaveOneOfMany { from, name } = task {
+                    let copied = crate::open::save_copy(&from, folder.path(), &name).map_err(|error| error.to_string());
+                    fixture.model.apply(Msg::Attach(attach::Done::SavedOneOfMany(copied)));
+                }
+            }
+            if fixture.model.notice.as_deref().is_some_and(|said| said.starts_with("23 de 24")) {
+                break;
+            }
+        }
+        let said = fixture.model.notice.take().unwrap();
+        assert!(said.starts_with("23 de 24 arquivos salvos") && said.contains("não guarda mais"), "{said}");
+        assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 23);
+        assert!(folder.path().join("Laudo.pdf").is_file());
+        let ending = |number: usize| if number == 0 { String::new() } else { format!(" ({})", number + 1) };
+        for index in 0..22 {
+            let names =
+                ["jpg", "bin"].map(|kind| folder.path().join(format!("Foto do ZapSpace{}.{kind}", ending(index))));
+            let bytes = names.iter().find_map(|path| std::fs::read(path).ok()).expect("every photo has its name");
+            assert_eq!(bytes[0], index as u8, "in the order of the conversation");
+        }
+        assert!(fixture.model.opened.viewer.is_none(), "nothing opens by itself");
     }
 
     #[test]

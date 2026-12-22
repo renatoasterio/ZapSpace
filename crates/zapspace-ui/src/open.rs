@@ -572,7 +572,7 @@ pub fn fetch_error_text(reason: FetchError) -> &'static str {
 }
 
 /// The name a saved file gets: a document keeps its own, anything else is named after what it is.
-fn save_name(message: &Message) -> String {
+pub fn save_name(message: &Message) -> String {
     let own = message.media.as_ref().and_then(|info| info.file_name.as_deref()).map(clean_name).unwrap_or_default();
     if !own.is_empty() {
         return own;

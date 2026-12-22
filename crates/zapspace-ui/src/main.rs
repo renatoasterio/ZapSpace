@@ -22,6 +22,7 @@ mod faces;
 mod film;
 mod fonts;
 mod format;
+mod haul;
 mod link;
 mod open;
 mod picker;

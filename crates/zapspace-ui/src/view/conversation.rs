@@ -504,6 +504,9 @@ fn reached_sheet(ctx: &egui::Context, model: &mut Model, palette: &Palette) {
     }
 }
 
+/// The width the bar of the picked messages needs to be a single line.
+const PICK_BAR_WIDE: f32 = 850.0;
+
 /// What stands in the place of the box while messages are being picked: how many there
 /// are, and what to do with them.
 fn pick_bar(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, who: &Who) {
@@ -521,79 +524,110 @@ fn pick_bar(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, 
             bottom: 18,
         }))
         .show(ui, |ui| {
+            let said = if count == 1 {
+                "1 mensagem selecionada".to_owned()
+            } else {
+                format!("{count} mensagens selecionadas")
+            };
+            let counted = |ui: &mut Ui| {
+                ui.label(egui::RichText::new(&said).font(fonts::semibold(14.0)).color(palette.text));
+            };
+            let mut buttons = |ui: &mut Ui| {
+                if super::dialogs::primary(ui, "Encaminhar…", who.color, count > 0).clicked() {
+                    let messages = model.picked_messages();
+                    if !messages.is_empty() {
+                        view.asked = Some(Asked::Forward(messages));
+                    }
+                }
+                // The files of all of them at once; messages of words alone are passed over.
+                let files = model.picked_files().len();
+                let save = ui
+                    .add_enabled(
+                        files > 0,
+                        egui::Button::new(egui::RichText::new("Salvar").font(fonts::medium(14.0)))
+                            .corner_radius(18)
+                            .min_size(vec2(96.0, 36.0)),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(if files == 1 {
+                        "Salvar o arquivo em Downloads".to_owned()
+                    } else {
+                        format!("Salvar os {files} arquivos em Downloads")
+                    })
+                    .on_disabled_hover_text("Nenhuma das mensagens selecionadas tem um arquivo.");
+                if save.clicked() {
+                    model.save_picked();
+                }
+                // Only what is the account's own, and went out not long ago, can be taken back.
+                let revocable = model.picked_revocable();
+                let erase = ui
+                    .add_enabled(
+                        revocable.is_some(),
+                        egui::Button::new(
+                            egui::RichText::new("Apagar para todos…")
+                                .font(fonts::medium(14.0))
+                                .color(Color32::from_rgb(232, 96, 92)),
+                        )
+                        .corner_radius(18)
+                        .min_size(vec2(96.0, 36.0)),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_disabled_hover_text(if count > crate::state::REVOKE_MOST {
+                        "Dá para apagar até 50 mensagens de cada vez."
+                    } else {
+                        "Só dá para apagar para todos mensagens suas, já enviadas, de menos de dois dias."
+                    });
+                if erase.clicked()
+                    && let Some(ids) = revocable
+                {
+                    model.ask_revoke(ids);
+                }
+                // Anybody's, out of this account's own copy only.
+                let removable = model.picked_removable();
+                let mine = ui
+                    .add_enabled(
+                        removable.is_some(),
+                        egui::Button::new(
+                            egui::RichText::new("Apagar para mim…").font(fonts::medium(14.0)).color(palette.alert),
+                        )
+                        .corner_radius(18)
+                        .min_size(vec2(96.0, 36.0)),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_disabled_hover_text(if count > crate::state::REVOKE_MOST {
+                        "Dá para apagar até 50 mensagens de cada vez."
+                    } else {
+                        "Não dá para apagar só para você mensagens que ainda não saíram, avisos da conversa, \
+                             nem o que está em um canal ou supergrupo do Telegram."
+                    });
+                if mine.clicked()
+                    && let Some(ids) = removable
+                {
+                    model.ask_remove(ids);
+                }
+                if super::dialogs::secondary(ui, "Cancelar").clicked() {
+                    leave = true;
+                }
+            };
+            // Where they do not fit beside the buttons, the words have a line of their own, and
+            // the buttons take as many as they need.
+            let width = ui.available_width();
+            if width < PICK_BAR_WIDE {
+                counted(ui);
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(&mut buttons);
+                return;
+            }
             ui.horizontal(|ui| {
-                let said = if count == 1 {
-                    "1 mensagem selecionada".to_owned()
-                } else {
-                    format!("{count} mensagens selecionadas")
-                };
-                ui.label(egui::RichText::new(said).font(fonts::semibold(14.0)).color(palette.text));
-                // Only where it does not run under the buttons.
-                if ui.available_width() > 700.0 {
+                counted(ui);
+                if width > PICK_BAR_WIDE + 230.0 {
                     ui.label(
                         egui::RichText::new("Clique nas mensagens para escolher mais.")
                             .font(fonts::regular(12.5))
                             .color(palette.weak),
                     );
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if super::dialogs::primary(ui, "Encaminhar…", who.color, count > 0).clicked() {
-                        let messages = model.picked_messages();
-                        if !messages.is_empty() {
-                            view.asked = Some(Asked::Forward(messages));
-                        }
-                    }
-                    // Only what is the account's own, and went out not long ago, can be taken back.
-                    let revocable = model.picked_revocable();
-                    let erase = ui
-                        .add_enabled(
-                            revocable.is_some(),
-                            egui::Button::new(
-                                egui::RichText::new("Apagar para todos…")
-                                    .font(fonts::medium(14.0))
-                                    .color(Color32::from_rgb(232, 96, 92)),
-                            )
-                            .corner_radius(18)
-                            .min_size(vec2(96.0, 36.0)),
-                        )
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_disabled_hover_text(if count > crate::state::REVOKE_MOST {
-                            "Dá para apagar até 50 mensagens de cada vez."
-                        } else {
-                            "Só dá para apagar para todos mensagens suas, já enviadas, de menos de dois dias."
-                        });
-                    if erase.clicked()
-                        && let Some(ids) = revocable
-                    {
-                        model.ask_revoke(ids);
-                    }
-                    // Anybody's, out of this account's own copy only.
-                    let removable = model.picked_removable();
-                    let mine = ui
-                        .add_enabled(
-                            removable.is_some(),
-                            egui::Button::new(
-                                egui::RichText::new("Apagar para mim…").font(fonts::medium(14.0)).color(palette.alert),
-                            )
-                            .corner_radius(18)
-                            .min_size(vec2(96.0, 36.0)),
-                        )
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_disabled_hover_text(if count > crate::state::REVOKE_MOST {
-                            "Dá para apagar até 50 mensagens de cada vez."
-                        } else {
-                            "Não dá para apagar só para você mensagens que ainda não saíram, avisos da conversa, \
-                             nem o que está em um canal ou supergrupo do Telegram."
-                        });
-                    if mine.clicked()
-                        && let Some(ids) = removable
-                    {
-                        model.ask_remove(ids);
-                    }
-                    if super::dialogs::secondary(ui, "Cancelar").clicked() {
-                        leave = true;
-                    }
-                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), &mut buttons);
             });
         });
     if leave {
@@ -2951,7 +2985,7 @@ fn draw_rows(
                 let margin = ui
                     .interact(spot, ui.make_persistent_id(("margin", row.seq)), Sense::click())
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text("Selecionar para encaminhar");
+                    .on_hover_text("Selecionar para encaminhar, salvar ou apagar");
                 margin.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, false, "Selecionar a mensagem"));
                 near = margin.hovered();
                 if margin.clicked() {
