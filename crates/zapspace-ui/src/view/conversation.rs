@@ -689,6 +689,19 @@ fn placeholder(ui: &mut Ui, model: &Model, palette: &Palette) {
 
 /// The header. Returns whether the user asked to close the conversation, or to see who
 /// it is with (a click on the picture or the name).
+/// A small round button of the header, beside the words it acts on, with what it does
+/// said under the pointer.
+fn small_button(ui: &Ui, palette: &Palette, rect: Rect, id: egui::Id, icon: Icon, what: &str) -> egui::Response {
+    let response = ui.interact(rect, id, Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, what));
+    if response.hovered() {
+        ui.painter().rect_filled(rect, 7.0, palette.hover);
+    }
+    let color = if response.hovered() { palette.text } else { palette.weak };
+    icons::draw(ui.painter(), rect.center(), 14.0, icon, color);
+    response.on_hover_text(what).on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 fn header(ui: &mut Ui, model: &Model, palette: &Palette, who: &Who) -> Header {
     let Some(thread) = model.thread.as_ref() else {
         return Header::Nothing;
@@ -713,6 +726,7 @@ fn header(ui: &mut Ui, model: &Model, palette: &Palette, who: &Who) -> Header {
     let typing = model.typing_in(thread.account, &thread.chat);
     // A topic is said to be in its group.
     let group = model.current_chat().and_then(|(tab, jid)| model.group_of(tab, jid)).map(|row| row.title.clone());
+    let mut number = None;
     let subtitle = if let Some(kind) = row.and_then(|row| format::chat_kind(&row.chat)).filter(|_| kind_mark.is_some())
     {
         kind.to_owned()
@@ -725,11 +739,17 @@ fn header(ui: &mut Ui, model: &Model, palette: &Palette, who: &Who) -> Header {
     } else if who.channel != Channel::WhatsApp {
         format::channel_name(who.channel).to_owned()
     } else {
-        row.and_then(|row| format::chat_phone(&row.chat))
+        // A person on WhatsApp: their number, hidden until asked for (see below).
+        number = row
+            .and_then(|row| format::chat_phone(&row.chat))
             .or_else(|| format::phone_text(&thread.chat))
-            .filter(|phone| *phone != title)
-            .unwrap_or_default()
+            .filter(|phone| *phone != title);
+        String::new()
     };
+    // Whether the number was asked to be shown, in this chat, since the program started.
+    let shown_id = egui::Id::unique(("conversation-number", thread.account, &thread.chat));
+    let copied_id = shown_id.with("copied");
+    let revealed = ui.ctx().data(|data| data.get_temp::<bool>(shown_id)).unwrap_or(false);
     let face =
         model.tabs.get(who.tab).and_then(|tab| model.faces.borrow_mut().get(ui.ctx(), &tab.handle, &thread.chat));
 
@@ -860,7 +880,7 @@ fn header(ui: &mut Ui, model: &Model, palette: &Palette, who: &Who) -> Header {
             }
             contact = asked.on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
             let painter = ui.painter();
-            let alone = subtitle.is_empty() && typing.is_none();
+            let alone = subtitle.is_empty() && number.is_none() && typing.is_none();
             let title_y = if alone { rect.center().y } else { rect.center().y - 9.0 };
             paint::ellipsized(painter, pos2(text_left, title_y), &title, fonts::semibold(16.5), palette.text, room);
             let under = rect.center().y + 11.0;
@@ -881,6 +901,34 @@ fn header(ui: &mut Ui, model: &Model, palette: &Palette, who: &Who) -> Header {
                     palette.weak,
                     room - (left - text_left),
                 );
+            } else if let Some(number) = &number {
+                // The number, hidden at first; an eye shows it and a button copies it.
+                let hidden = format::hidden_digits(number);
+                let said = if revealed { number } else { &hidden };
+                let most = room - 56.0;
+                paint::ellipsized(painter, pos2(text_left, under), said, fonts::regular(12.5), palette.weak, most);
+                // The buttons stand after the longer of the two ways of writing it: they do
+                // not move from under the pointer when the number is shown or hidden.
+                let wide =
+                    |text: &str| painter.layout_no_wrap(text.to_owned(), fonts::regular(12.5), palette.weak).size().x;
+                let width = wide(number).max(wide(&hidden)).min(most);
+                let eye = Rect::from_center_size(pos2(text_left + width + 15.0, under), vec2(22.0, 22.0));
+                let copy = Rect::from_center_size(pos2(eye.right() + 13.0, under), vec2(22.0, 22.0));
+                let (icon, what) =
+                    if revealed { (Icon::EyeShut, "Esconder o número") } else { (Icon::Eye, "Mostrar o número") };
+                if small_button(ui, palette, eye, ui.make_persistent_id("show_number"), icon, what).clicked() {
+                    ui.ctx().data_mut(|data| data.insert_temp(shown_id, !revealed));
+                }
+                let copied = ui
+                    .ctx()
+                    .data(|data| data.get_temp::<f64>(copied_id))
+                    .is_some_and(|at| ui.input(|input| input.time) - at < 1.5);
+                let what = if copied { "Número copiado" } else { "Copiar o número" };
+                if small_button(ui, palette, copy, ui.make_persistent_id("copy_number"), Icon::Copy, what).clicked() {
+                    ui.ctx().copy_text(number.clone());
+                    let now = ui.input(|input| input.time);
+                    ui.ctx().data_mut(|data| data.insert_temp(copied_id, now));
+                }
             }
         });
     if close {

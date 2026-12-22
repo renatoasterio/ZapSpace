@@ -132,6 +132,12 @@ pub fn chat_phone(chat: &Chat) -> Option<String> {
     })
 }
 
+/// A number with its digits hidden, so its look stays: "+55 11 94757-5933" becomes
+/// "+•• •• •••••-••••".
+pub fn hidden_digits(number: &str) -> String {
+    number.chars().map(|c| if c.is_ascii_digit() { '•' } else { c }).collect()
+}
+
 /// What a chat is called: the name, or else the number, or a generic word. An address
 /// that hides the number is never shown: its digits mean nothing to a person, so the
 /// last of them only tell two such chats apart.
@@ -732,6 +738,12 @@ mod tests {
 
     const HOUR: i64 = 3_600_000;
     const DAY: i64 = 24 * HOUR;
+
+    #[test]
+    fn a_hidden_number_keeps_its_look_and_none_of_its_digits() {
+        assert_eq!(hidden_digits("+55 11 94757-5933"), "+•• •• •••••-••••");
+        assert_eq!(hidden_digits(&pretty_digits("5511947575933")), "+•• •• •••••-••••");
+    }
 
     #[test]
     fn a_shortcut_is_written_the_way_each_system_writes_it() {

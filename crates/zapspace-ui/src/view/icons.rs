@@ -95,8 +95,10 @@ pub enum Icon {
     Megaphone,
     /// A square head with two eyes and an antenna: a program that answers.
     Robot,
-    /// An eye: how many saw a post.
+    /// An eye: how many saw a post; show what is hidden.
     Eye,
+    /// An eye struck through: hide it again.
+    EyeShut,
     /// A hash sign: a topic of a group, and a group whose talk is sorted into topics.
     Hash,
     /// A folder: where the account sorts its chats.
@@ -386,6 +388,14 @@ pub fn draw(painter: &Painter, center: Pos2, size: f32, icon: Icon, color: Color
             lid.push(lid[0]);
             line(&lid);
             painter.circle_filled(at(0.0, 0.0), size * 0.09, color);
+        }
+        Icon::EyeShut => {
+            let mut lid = arc((0.0, 0.26), 0.48, PI * 1.20, PI * 1.80);
+            lid.extend(arc((0.0, -0.26), 0.48, PI * 0.20, PI * 0.80));
+            lid.push(lid[0]);
+            line(&lid);
+            painter.circle_filled(at(0.0, 0.0), size * 0.09, color);
+            line(&[(-0.40, -0.40), (0.40, 0.40)]);
         }
         Icon::Camera => {
             line(&[(-0.40, -0.24), (0.12, -0.24), (0.12, 0.24), (-0.40, 0.24), (-0.40, -0.24)]);
