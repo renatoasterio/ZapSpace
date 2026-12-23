@@ -184,7 +184,7 @@ cargo build --release --locked -p zapspace-ui -p zapspace-webcam -p zapspace-whi
 ```
 
 ```bash
-packaging/linux/build-deb.sh 1.3.1 target/release target/installer
+packaging/linux/build-deb.sh 1.4.0 target/release target/installer
 ```
 
 ### Vincular um número do WhatsApp
