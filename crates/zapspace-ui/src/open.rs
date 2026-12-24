@@ -2,9 +2,9 @@
 //!
 //! The conversation only has small previews. When the user clicks one, the account brings the
 //! file to its private viewing folder (see `AccountHandle::fetch_media`) and this module decides
-//! what happens with it: a photo goes to the viewer inside the window, a sound is played, a
-//! video or a document is shown by the system's Quick Look, and anything can be copied to the
-//! Downloads folder, or to wherever the user says in the system's own window for saving.
+//! what happens with it: a photo goes to the viewer inside the window, and so does a video on
+//! the Mac and on Windows; a sound is played, a document is shown by the system's Quick Look,
+//! and anything can be copied to the Downloads folder, or to wherever the user says in the system's own window for saving.
 //!
 //! On the Mac, Quick Look is done by the system's own tool (`qlmanage`), as a child process.
 //! Windows and Linux have none: see [`show`]. A sound is played by [`crate::speaker`], which
@@ -319,9 +319,9 @@ impl Opened {
                 Next::PrepareSound { key, path }
             }
             // A film plays inside the window, never in a program of the system: in the status
-            // it belongs to, or in the viewer. Windows and Linux have no helper that plays
-            // one in the window: there the film player of the system has it (see `show`).
-            Want::Look if is_film(&path) && cfg!(target_os = "macos") => {
+            // it belongs to, or in the viewer. Linux has no helper that plays one in the
+            // window: there the film player of the system has it (see `show`).
+            Want::Look if is_film(&path) && cfg!(any(target_os = "macos", windows)) => {
                 if key.chat == Jid::new(Jid::STATUS) {
                     self.story_reel = Some((key, path));
                 } else {
@@ -440,17 +440,14 @@ fn show(path: &Path) -> Option<Child> {
 }
 
 /// Windows has no Quick Look, and opening a document would run what it carries: it is
-/// shown selected in Explorer instead, and opening it is the user's own choice. A film
-/// carries nothing that runs, and is opened in the system's player. Explorer hands the
-/// window to the one already running and goes, so nothing is kept to close.
+/// shown selected in Explorer instead, and opening it is the user's own choice. Explorer
+/// hands the window to the one already running and goes, so nothing is kept to close.
 #[cfg(windows)]
 fn show(path: &Path) -> Option<Child> {
     use std::os::windows::process::CommandExt as _;
     // Explorer reads `/select,` and the quoted path as one word, which Rust's own
     // quoting of arguments would not give it.
-    let what =
-        if is_film(path) { format!("\"{}\"", path.display()) } else { format!("/select,\"{}\"", path.display()) };
-    let spawned = Command::new("explorer.exe").raw_arg(what).spawn();
+    let spawned = Command::new("explorer.exe").raw_arg(format!("/select,\"{}\"", path.display())).spawn();
     if let Ok(mut child) = spawned {
         std::thread::spawn(move || {
             let _ = child.wait();
@@ -840,6 +837,28 @@ mod tests {
         };
         assert!(text.contains("não guarda mais"), "{text}");
         assert!(!opened.tick());
+    }
+
+    #[test]
+    fn a_film_plays_in_the_window_and_only_on_linux_in_the_system() {
+        let path = PathBuf::from("/tmp/viewing/abc-a.mp4");
+        let mut opened = quiet();
+        opened.ask(key(MediaPart::Main), Want::Look, &message(MessageKind::Video, MediaInfo::default()));
+        assert_eq!(opened.arrived(key(MediaPart::Main), Ok(path.clone())), Next::Nothing);
+        if cfg!(target_os = "linux") {
+            assert_eq!(opened.looked.as_deref(), Some(path.as_path()));
+        } else {
+            assert!(opened.viewer.as_ref().is_some_and(|viewer| viewer.film && viewer.path == path));
+            assert_eq!(opened.looked, None, "no other program is opened");
+        }
+
+        // The film of a status goes to the status on show.
+        let mut opened = quiet();
+        let story = MediaKey { chat: Jid::new(Jid::STATUS), ..key(MediaPart::Main) };
+        opened.ask(story.clone(), Want::Look, &message(MessageKind::Video, MediaInfo::default()));
+        opened.arrived(story.clone(), Ok(path.clone()));
+        assert!(opened.viewer.is_none());
+        assert_eq!(opened.story_reel.is_some(), !cfg!(target_os = "linux"));
     }
 
     #[test]

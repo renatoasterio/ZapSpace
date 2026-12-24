@@ -94,7 +94,7 @@ The Mac is where the app started and is the most complete. What changes on the o
 | **Voice and video calls** | Yes | Yes | Yes |
 | **Camera and H.264 of calls** | AVFoundation and VideoToolbox | `zapspace-webcam` helper (Media Foundation and OpenH264) | `zapspace-webcam` helper (Video4Linux2 and OpenH264) |
 | **Sending a video** | Converted to WhatsApp's format | Goes as a video when it is already MP4 (H.264) and fits the limit; otherwise as a document | Same as Windows |
-| **A video received** | Plays inside the window | Opens in the system's player | Opens in the system's player |
+| **A video received** | Plays inside the window | Plays inside the window | Opens in the system's player |
 | **Audio transcription** | Speech recognition of macOS 26 or later; on an earlier macOS, as on Windows | `zapspace-whisper` helper (whisper.cpp), with a 547 MB speech model downloaded once | Same as Windows |
 | **Notifications** | ZapSpace's own; a click opens the chat | Windows'; the taskbar button flashes | The system's; a click opens the chat |
 | **Shortcuts** | **⌘** | **Ctrl** in place of **⌘** | **Ctrl** in place of **⌘** |
@@ -156,7 +156,7 @@ The installer `ZapSpace-<version>-setup.exe` comes out of the **Windows** workfl
 To build it: Rust 1.95 or newer with the Visual Studio build tools (MSVC), CMake, Perl and LLVM (`winget install LLVM.LLVM`; audio transcription uses its `libclang` while building).
 
 ```bash
-cargo build --release --locked -p zapspace-ui -p zapspace-webcam -p zapspace-whisper
+cargo build --release --locked -p zapspace-ui -p zapspace-webcam -p zapspace-player -p zapspace-whisper
 ```
 
 The installer is put together by Inno Setup from `packaging/windows/ZapSpace.iss`, the way `.github/workflows/windows.yml` does it.
@@ -275,6 +275,7 @@ A Cargo workspace of ten crates. The engine does not depend on the interface, an
 | `zapspace-cli` | The `zapspace` command line tool (demo, link, link --telegram, run) |
 | `zapspace-ui` | The window, drawn with egui |
 | `zapspace-webcam` | Helper for video calls on Windows and Linux: opens the webcam and encodes and decodes H.264 |
+| `zapspace-player` | Helper that plays received videos on Windows, with the decoders of the system (Media Foundation) |
 | `zapspace-whisper` | Helper for audio transcription on Windows, on Linux and on Macs older than macOS 26: whisper.cpp, on the computer itself |
 
 The in-depth documents are in Portuguese: [architecture](docs/ARQUITETURA.md), [media](docs/MIDIA.md) and the [user guide](docs/GUIA.md).
