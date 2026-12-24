@@ -463,6 +463,7 @@ O motor (`zapspace-model`, `-store`, `-wa`, `-core`) e a janela em egui são os 
 | Documento recebido | Visualização Rápida | Mostrado selecionado no Explorer, sem abrir | Mostrado no gerenciador de arquivos (FileManager1 do D-Bus), sem abrir |
 | Escolher arquivos | Painel do macOS | Diálogo do Windows, por PowerShell (`powershell.rs`) | `zenity` ou `kdialog` |
 | Salvar como… (`picker.rs`) | Painel de salvar do macOS, pelo `osascript` | `SaveFileDialog`, por PowerShell | `zenity --file-selection --save` ou `kdialog --getsavefilename` (`xdg.rs`) |
+| Salvar vários como… (`picker.rs`) | Painel de escolher pasta do macOS, pelo `osascript` | `FolderBrowserDialog`, por PowerShell | `zenity --file-selection --directory` ou `kdialog --getexistingdirectory` (`xdg.rs`) |
 | Notificações (`desk.rs`) | Mini-aplicativo auxiliar em Swift; clique abre a conversa | Toasts pela API do sistema via PowerShell, com a identidade `ASOFT.ZapSpace` do atalho instalado; o botão da barra de tarefas pisca | D-Bus, com clique que abre a conversa, contador na dock do Ubuntu e pedido de atenção da janela |
 | Fora da janela | Selo no Dock e item na barra de menus | Ícone na barra de tarefas e na barra de título | App id `zapspace`, entrada no menu de aplicativos |
 | Atualizar (`updater.rs`) | Troca o `ZapSpace.app` a partir do `.dmg` e reabre | Roda o instalador depois de fechar e reabre | Abre o `.deb` no instalador do sistema e mostra o comando |

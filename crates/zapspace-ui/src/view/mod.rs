@@ -656,6 +656,9 @@ impl eframe::App for ZapApp {
         for ask in self.model.take_save_asks() {
             self.start_save_window(ask);
         }
+        if let Some(folder) = self.model.take_folder_ask() {
+            self.start_folder_window(folder);
+        }
         // Whatever the user did above may have asked the worker for something.
         self.worker.submit(self.model.take_tasks());
         for ask in self.model.take_link_asks() {
@@ -703,6 +706,26 @@ impl ZapApp {
         });
         if spawned.is_err() {
             self.model.apply(Msg::SavedAs(Err("Não consegui abrir a janela para escolher onde salvar.".to_owned())));
+        }
+    }
+
+    /// Opens the system's window for choosing the folder several files are saved in,
+    /// starting from `folder`, on a thread of its own like the one for saving a file.
+    fn start_folder_window(&mut self, folder: Option<PathBuf>) {
+        // A script is at the controls: there is nobody to answer a window of the system.
+        if self.model.opened.quiet {
+            self.model.apply(Msg::FolderChosen(Ok(None)));
+            return;
+        }
+        let control = self.control.clone();
+        let spawned = std::thread::Builder::new().name("zapspace-save".into()).spawn(move || {
+            // The last one used may be gone by now.
+            let folder = folder.filter(|folder| folder.is_dir());
+            control.post(Msg::FolderChosen(picker::choose_folder(folder.as_deref())));
+        });
+        if spawned.is_err() {
+            self.model
+                .apply(Msg::FolderChosen(Err("Não consegui abrir a janela para escolher onde salvar.".to_owned())));
         }
     }
 

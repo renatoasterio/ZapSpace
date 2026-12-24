@@ -516,7 +516,7 @@ fn reached_sheet(ctx: &egui::Context, model: &mut Model, palette: &Palette) {
 }
 
 /// The width the bar of the picked messages needs to be a single line.
-const PICK_BAR_WIDE: f32 = 850.0;
+const PICK_BAR_WIDE: f32 = 980.0;
 
 /// What stands in the place of the box while messages are being picked: how many there
 /// are, and what to do with them.
@@ -528,7 +528,7 @@ fn pick_bar(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, 
         && model.remove_asked.is_none()
         && view.album.is_none()
         && ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape));
-    egui::Panel::bottom("pick_bar")
+    let bar = egui::Panel::bottom("pick_bar")
         .frame(egui::Frame::new().fill(palette.canvas).inner_margin(Margin {
             left: 20,
             right: 20,
@@ -565,7 +565,7 @@ fn pick_bar(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, 
                         files > 0,
                         egui::Button::new(egui::RichText::new("Salvar").font(fonts::medium(14.0)))
                             .corner_radius(18)
-                            .min_size(vec2(96.0, 36.0)),
+                            .min_size(vec2(84.0, 36.0)),
                     )
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .on_hover_text(if files == 1 {
@@ -576,6 +576,23 @@ fn pick_bar(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, 
                     .on_disabled_hover_text("Nenhuma das mensagens selecionadas tem um arquivo.");
                 if save.clicked() {
                     model.save_picked();
+                }
+                let save_as = ui
+                    .add_enabled(
+                        files > 0,
+                        egui::Button::new(egui::RichText::new(Want::SaveAs.verb()).font(fonts::medium(14.0)))
+                            .corner_radius(18)
+                            .min_size(vec2(96.0, 36.0)),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(if files == 1 {
+                        "Escolher a pasta e o nome do arquivo".to_owned()
+                    } else {
+                        format!("Escolher a pasta onde salvar os {files} arquivos")
+                    })
+                    .on_disabled_hover_text("Nenhuma das mensagens selecionadas tem um arquivo.");
+                if save_as.clicked() {
+                    model.save_picked_as();
                 }
                 // Only what is the account's own, and went out not long ago, can be taken back.
                 let revocable = model.picked_revocable();
@@ -634,7 +651,10 @@ fn pick_bar(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, 
             if width < PICK_BAR_WIDE {
                 ui.horizontal(|ui| counted(ui, width > 560.0));
                 ui.add_space(6.0);
-                ui.horizontal_wrapped(&mut buttons);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    buttons(ui);
+                });
                 return;
             }
             ui.horizontal(|ui| {
@@ -642,6 +662,19 @@ fn pick_bar(ui: &mut Ui, model: &mut Model, view: &mut View, palette: &Palette, 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), &mut buttons);
             });
         });
+    // The panel is drawn with the height it had before: when the buttons need another, the
+    // frame is laid out again, or they would be cut until the pointer moved.
+    let height = bar.response.rect.height();
+    let known = egui::Id::unique("height of pick_bar");
+    let before: Option<f32> = ui.data_mut(|data| {
+        let before = data.get_temp(known);
+        data.insert_temp(known, height);
+        before
+    });
+    if before.is_none_or(|before| (height - before).abs() > 0.5) {
+        ui.ctx().request_discard("the bar of the picked messages changed its height");
+        ui.ctx().request_repaint();
+    }
     if leave {
         model.picked = None;
     }
@@ -2672,6 +2705,7 @@ pub(super) fn obey(model: &mut Model, view: &mut View, acts: Vec<RowAct>) {
             RowAct::Pick(id) => model.toggle_pick(&id),
             RowAct::PickAll(ids) => model.pick_all(&ids),
             RowAct::SaveAll(messages) => model.save_files(&messages),
+            RowAct::SaveAllAs(messages) => model.save_files_as(&messages),
             RowAct::OpenAlbum(id) => view.album = Some(id),
             RowAct::PickThrough(id) => model.pick_through(&id),
             RowAct::ChatWith(phone) => model.chat_with_card(&phone),
@@ -2873,6 +2907,8 @@ pub(super) enum RowAct {
     PickAll(Vec<MessageId>),
     /// Save the files of all of these.
     SaveAll(Vec<Message>),
+    /// The same where the user says.
+    SaveAllAs(Vec<Message>),
     /// See all the photos drawn together with this one.
     OpenAlbum(MessageId),
     /// The same for every message from the last one picked to this one.
@@ -3641,6 +3677,10 @@ pub(super) fn album_menu(ui: &mut Ui, palette: &Palette, run: &[Row], head: &Alb
     }
     if menu::item(ui, palette, Icon::Download, &format!("Salvar {}", head.all)) {
         acts.push(RowAct::SaveAll(whole().collect()));
+        ui.close();
+    }
+    if menu::item(ui, palette, Icon::Folder, &format!("Salvar {} como…", head.all)) {
+        acts.push(RowAct::SaveAllAs(whole().collect()));
         ui.close();
     }
     if menu::item(ui, palette, Icon::Redo, &format!("Encaminhar {}…", head.all)) {

@@ -1,13 +1,14 @@
 //! Several files of a conversation saved with one click: the ones of the messages picked.
 //!
-//! Each file is brought from the server and then copied to the Downloads folder. A few come
+//! Each file is brought from the server and then copied to the Downloads folder, or to the
+//! one the user chose. A few come
 //! at a time, so that a long selection neither floods the account nor pushes its own files
 //! out of the private viewing folder, and they are copied in the order of the conversation,
 //! whatever the order they arrive in: "Foto do ZapSpace (2)" is the second photo. One that
 //! cannot be brought does not stop the others. What is said of it all is a single line.
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use zapspace_model::{AccountId, FetchError};
 
@@ -27,6 +28,28 @@ pub struct Wanted {
     /// The name it gets.
     pub name: String,
     pub size: u64,
+    /// The folder it goes to: Downloads, without one.
+    pub folder: Option<PathBuf>,
+}
+
+/// One file that is here, to be copied.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Copy {
+    pub from: PathBuf,
+    pub name: String,
+    pub folder: Option<PathBuf>,
+}
+
+/// A folder in the middle of a line: `pasta Downloads`, `pasta "Obra"`.
+pub fn folder_words(folder: Option<&Path>) -> String {
+    match folder {
+        None => "pasta Downloads".to_owned(),
+        // The root of a disk has no name of its own.
+        Some(folder) => {
+            let name = folder.file_name().map_or_else(|| folder.to_string_lossy(), |name| name.to_string_lossy());
+            format!("pasta \"{name}\"")
+        }
+    }
 }
 
 enum Stage {
@@ -46,16 +69,22 @@ pub struct Haul {
     copying: usize,
     total: usize,
     saved: usize,
+    /// The folders they go to, each once.
+    folders: Vec<Option<PathBuf>>,
     /// Why the first of those that failed did.
     trouble: Option<String>,
 }
 
 impl Haul {
-    /// Adds files to be saved. One that is already waiting for its turn is not saved twice.
+    /// Adds files to be saved. One that is already waiting for its turn is not saved
+    /// twice in the same folder.
     pub fn add(&mut self, wanted: Vec<Wanted>) {
         for file in wanted {
-            if !self.files.iter().any(|(known, _)| known.key == file.key) {
+            if !self.files.iter().any(|(known, _)| known.key == file.key && known.folder == file.folder) {
                 self.total += 1;
+                if !self.folders.contains(&file.folder) {
+                    self.folders.push(file.folder.clone());
+                }
                 self.files.push_back((file, Stage::Queued));
             }
         }
@@ -81,22 +110,23 @@ impl Haul {
 
     /// An account answered about `key`, whoever asked for it.
     pub fn arrived(&mut self, key: &MediaKey, outcome: &Result<PathBuf, FetchError>) {
-        if let Some((_, stage)) = self.files.iter_mut().find(|(file, _)| file.key == *key)
-            && matches!(stage, Stage::Asked)
-        {
-            *stage = Stage::Answered(outcome.clone());
+        // The same file may be going to two folders.
+        for (_, stage) in self.files.iter_mut().filter(|(file, _)| file.key == *key) {
+            if matches!(stage, Stage::Asked) {
+                *stage = Stage::Answered(outcome.clone());
+            }
         }
     }
 
-    /// The files to be copied now, each with its name: those that are here with none before
+    /// The files to be copied now, each with its name and its folder: those that are here with none before
     /// them still to come.
-    pub fn next_copies(&mut self) -> Vec<(PathBuf, String)> {
+    pub fn next_copies(&mut self) -> Vec<Copy> {
         let mut copies = Vec::new();
         while let Some((file, stage)) = self.files.pop_front() {
             match stage {
                 Stage::Answered(Ok(path)) => {
                     self.copying += 1;
-                    copies.push((path, file.name));
+                    copies.push(Copy { from: path, name: file.name, folder: file.folder });
                 }
                 Stage::Answered(Err(reason)) => self.failed(open::fetch_error_text(reason).to_owned()),
                 waiting => {
@@ -130,11 +160,20 @@ impl Haul {
         self.trouble.get_or_insert(why);
     }
 
+    /// Where the files go, as a line says it.
+    fn place(&self) -> String {
+        match self.folders.as_slice() {
+            [folder] => format!("na {}", folder_words(folder.as_deref())),
+            _ => "nas pastas escolhidas".to_owned(),
+        }
+    }
+
     /// What to say while files are being saved.
     pub fn progress(&self) -> String {
+        let place = self.place();
         match self.total {
-            1 => "Salvando 1 arquivo na pasta Downloads…".to_owned(),
-            total => format!("Salvando {total} arquivos na pasta Downloads… {} de {total}", self.saved),
+            1 => format!("Salvando 1 arquivo {place}…"),
+            total => format!("Salvando {total} arquivos {place}… {} de {total}", self.saved),
         }
     }
 
@@ -144,12 +183,13 @@ impl Haul {
             return None;
         }
         let done = std::mem::take(self);
+        let place = done.place();
         let trouble = done.trouble.unwrap_or_default();
         Some(match (done.saved, done.total) {
-            (1, 1) => "1 arquivo salvo na pasta Downloads.".to_owned(),
-            (saved, total) if saved == total => format!("{total} arquivos salvos na pasta Downloads."),
+            (1, 1) => format!("1 arquivo salvo {place}."),
+            (saved, total) if saved == total => format!("{total} arquivos salvos {place}."),
             (0, _) => format!("Nenhum arquivo foi salvo. {trouble}"),
-            (saved, total) => format!("{saved} de {total} arquivos salvos na pasta Downloads. {trouble}"),
+            (saved, total) => format!("{saved} de {total} arquivos salvos {place}. {trouble}"),
         })
     }
 }
@@ -167,7 +207,7 @@ mod tests {
             id: MessageId::new(format!("M{id}")),
             part: MediaPart::Main,
         };
-        Wanted { key, name: format!("Foto {id}"), size }
+        Wanted { key, name: format!("Foto {id}"), size, folder: None }
     }
 
     fn path(id: usize) -> PathBuf {
@@ -195,7 +235,7 @@ mod tests {
             for key in &asks {
                 haul.arrived(key, &Ok(path(1)));
             }
-            for (_, name) in haul.next_copies() {
+            for Copy { name, .. } in haul.next_copies() {
                 haul.copied(Ok(name.clone()));
                 names.push(name);
             }
@@ -214,7 +254,7 @@ mod tests {
         haul.arrived(&files[1].key, &Ok(path(1)));
         assert!(haul.next_copies().is_empty(), "the first has not come");
         haul.arrived(&files[0].key, &Err(FetchError::Gone));
-        assert_eq!(haul.next_copies(), [(path(1), "Foto 1".to_owned())]);
+        assert_eq!(haul.next_copies(), [Copy { from: path(1), name: "Foto 1".to_owned(), folder: None }]);
         haul.arrived(&files[2].key, &Ok(path(2)));
         assert_eq!(haul.next_copies().len(), 1);
         haul.copied(Ok("Foto 1.jpg".into()));
@@ -222,6 +262,30 @@ mod tests {
         haul.copied(Ok("Foto 2.jpg".into()));
         let said = haul.take_outcome().unwrap();
         assert!(said.starts_with("2 de 3 arquivos salvos") && said.contains("não guarda mais"), "{said}");
+    }
+
+    #[test]
+    fn files_go_to_the_folder_chosen_and_the_line_names_it() {
+        let to = |id, folder: &str| Wanted { folder: Some(PathBuf::from(folder)), ..wanted(id, 10) };
+        let mut haul = Haul::default();
+        haul.add(vec![to(0, "/fotos/Obra"), to(1, "/fotos/Obra")]);
+        assert_eq!(haul.progress(), "Salvando 2 arquivos na pasta \"Obra\"… 0 de 2");
+        // The same file to another folder is another copy; to the same one it is not.
+        haul.add(vec![to(0, "/fotos/Obra"), wanted(0, 10)]);
+        assert_eq!(haul.progress(), "Salvando 3 arquivos nas pastas escolhidas… 0 de 3");
+        for key in haul.next_asks() {
+            haul.arrived(&key, &Ok(path(1)));
+        }
+        let folders: Vec<_> = haul.next_copies().into_iter().map(|copy| copy.folder).collect();
+        assert_eq!(folders, [Some("/fotos/Obra".into()), Some("/fotos/Obra".into()), None]);
+        for _ in 0..3 {
+            haul.copied(Ok("Foto.jpg".into()));
+        }
+        assert_eq!(haul.take_outcome().as_deref(), Some("3 arquivos salvos nas pastas escolhidas."));
+        // What comes next starts anew.
+        haul.add(vec![to(2, "/fotos/Obra")]);
+        assert_eq!(haul.progress(), "Salvando 1 arquivo na pasta \"Obra\"…");
+        assert_eq!(folder_words(Some(Path::new("/"))), "pasta \"/\"");
     }
 
     #[test]

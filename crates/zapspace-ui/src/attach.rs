@@ -703,7 +703,7 @@ pub enum Task {
     /// Copy a file that was brought from the server to the Downloads folder.
     Save { from: PathBuf, name: String },
     /// The same for one of several saved together (see [`crate::haul`]).
-    SaveOneOfMany { from: PathBuf, name: String },
+    SaveOneOfMany(crate::haul::Copy),
     /// Put the sticker in this file, which somebody sent, in the library.
     KeepSticker { workspace: Workspace, path: PathBuf },
     /// Make the small picture of a sticker that was brought from the server, and keep it
@@ -865,7 +865,7 @@ pub fn run(task: Task, post: &dyn Fn(Msg)) {
         Task::Picture { key, .. } => Done::Picture { key: key.clone(), image: None },
         Task::Sound { key, .. } => Done::Sound { key: key.clone(), path: None },
         Task::Save { .. } => Done::Saved(Err("erro interno".to_owned())),
-        Task::SaveOneOfMany { .. } => Done::SavedOneOfMany(Err("erro interno".to_owned())),
+        Task::SaveOneOfMany(_) => Done::SavedOneOfMany(Err("erro interno".to_owned())),
         Task::KeepSticker { .. } => Done::Kept(Err("erro interno".to_owned())),
         Task::Thumb { account, .. } => Done::Thumbed { account: *account, seq: None },
         Task::Transcribe { key, .. } => {
@@ -895,7 +895,10 @@ fn perform(task: Task) -> Done {
         Task::Picture { key, path } => Done::Picture { key, image: open_for_viewer(&path) },
         Task::Sound { key, path } => Done::Sound { key, path: playable_sound(&path) },
         Task::Save { from, name } => Done::Saved(save_to_downloads(&from, &name)),
-        Task::SaveOneOfMany { from, name } => Done::SavedOneOfMany(save_to_downloads(&from, &name)),
+        Task::SaveOneOfMany(copy) => Done::SavedOneOfMany(match &copy.folder {
+            Some(folder) => save_to(&copy.from, folder, &copy.name),
+            None => save_to_downloads(&copy.from, &copy.name),
+        }),
         Task::KeepSticker { workspace, path } => Done::Kept(keep_sticker(&workspace, &path)),
         Task::Thumb { account, archive, chat, id, path } => {
             Done::Thumbed { account, seq: sticker_thumb(&archive, &chat, &id, &path) }
@@ -1091,6 +1094,12 @@ fn decoded_voice(path: &Path) -> Option<PathBuf> {
 fn save_to_downloads(from: &Path, name: &str) -> Result<String, String> {
     let folder = open::downloads().ok_or_else(|| "não encontrei a pasta Downloads".to_owned())?;
     open::save_copy(from, &folder, name).map_err(|_| "não consegui gravar na pasta Downloads".to_owned())
+}
+
+/// The same in a folder the user chose.
+fn save_to(from: &Path, folder: &Path, name: &str) -> Result<String, String> {
+    open::save_copy(from, folder, name)
+        .map_err(|_| format!("não consegui gravar na {}", crate::haul::folder_words(Some(folder))))
 }
 
 /// Keeps a sticker somebody sent: the file as it came when it is a sticker as WhatsApp
