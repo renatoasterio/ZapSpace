@@ -5525,6 +5525,23 @@ mod tests {
             self.model.refresh();
         }
 
+        /// Settles until `done` says that what is waited for has happened: a busy machine
+        /// takes longer than one moment. Gives up after some ten seconds.
+        fn settle_until(&mut self, what: &str, mut done: impl FnMut(&mut Self) -> bool) {
+            for _ in 0..40 {
+                self.settle();
+                if done(self) {
+                    return;
+                }
+            }
+            panic!("it took too long: {what}");
+        }
+
+        /// Whether the archive of an account holds this message of the chat with Ana.
+        fn holds(&self, tab: usize, id: &MessageId) -> bool {
+            matches!(self.model.tabs[tab].handle.archive().message(&jid(ANA), id), Ok(Some(_)))
+        }
+
         /// The (account, title) of every line of the list, in order.
         fn lines(&self) -> Vec<(usize, String)> {
             self.model.list.iter().map(|&entry| (entry.tab, self.model.entry(entry).1.title.clone())).collect()
@@ -5583,8 +5600,10 @@ mod tests {
 
         // An account starts without it: the voice note is a message as any other.
         assert!(!fixture.model.tabs[EMPRESA].profile.transcribe);
-        fixture.servers[EMPRESA].deliver(vec![voice(b"one")]);
-        fixture.settle();
+        let first = voice(b"one");
+        let id = first.id.clone();
+        fixture.servers[EMPRESA].deliver(vec![first]);
+        fixture.settle_until("the first sound arrives", |fixture| fixture.holds(EMPRESA, &id));
         fixture.settle();
         assert!(fixture.servers[EMPRESA].fetched().is_empty(), "nothing is brought that nobody asked for");
         assert!(written(fixture.model.take_tasks()).is_empty());
@@ -5597,12 +5616,17 @@ mod tests {
         let second = voice(b"two");
         let id = second.id.clone();
         fixture.servers[EMPRESA].deliver(vec![second]);
-        fixture.servers[PESSOAL].deliver(vec![voice(b"three")]);
-        fixture.settle();
-        fixture.settle();
+        let third = voice(b"three");
+        let other = third.id.clone();
+        fixture.servers[PESSOAL].deliver(vec![third]);
+        fixture.settle_until("the sound of the other account arrives", |fixture| fixture.holds(PESSOAL, &other));
+        let mut keys = Vec::new();
+        fixture.settle_until("the second sound is handed to be written down", |fixture| {
+            keys.extend(written(fixture.model.take_tasks()));
+            !keys.is_empty()
+        });
         assert_eq!(fixture.servers[EMPRESA].fetched(), [(b"two".to_vec(), MediaPart::Main)]);
         assert!(fixture.servers[PESSOAL].fetched().is_empty());
-        let keys = written(fixture.model.take_tasks());
         let account = fixture.model.tabs[EMPRESA].handle.id();
         let key = MediaKey { account, chat: jid(ANA), id, part: MediaPart::Main };
         assert_eq!(keys, std::slice::from_ref(&key));
