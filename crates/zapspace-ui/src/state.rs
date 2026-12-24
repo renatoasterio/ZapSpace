@@ -118,6 +118,9 @@ pub enum Msg {
     /// The system's window for saving a file closed: where the copy is, `None` when the
     /// user gave up, or what to tell them when it could not be made.
     SavedAs(Result<Option<PathBuf>, String>),
+    /// The system's window for choosing a folder closed: the one several files are to be
+    /// saved in, `None` when the user gave up, or what to tell them.
+    FolderChosen(Result<Option<PathBuf>, String>),
     /// The page of an address in the status being written, or `None` when it has none
     /// that could be shown.
     LinkPreview {
@@ -648,6 +651,9 @@ pub const CAN_REVOKE_MS: i64 = 47 * 60 * 60 * 1000;
 /// The most messages taken back in one go: each is its own message to the server.
 pub const REVOKE_MOST: usize = 50;
 
+/// Said when the system's window for saving is asked for while it is open.
+const SAVE_WINDOW_OPEN: &str = "A janela de salvar já está aberta: termine ou cancele nela primeiro.";
+
 /// Whether a message can be picked along with others, to be sent on, saved or erased: it
 /// reached the server and is still a message. What is to be seen a single time is never
 /// sent on, so it is not picked either.
@@ -913,8 +919,12 @@ pub struct Model {
     haul: Haul,
     /// The line that says how that is going, while it is the one on screen.
     haul_said: Option<String>,
-    /// The system's window for saving is open.
+    /// The system's window for saving, or the one for choosing a folder, is open.
     saving_as: bool,
+    /// Files that wait for the user to choose their folder.
+    homeless: Vec<Wanted>,
+    /// The window for choosing it is to be opened, starting from this folder.
+    folder_ask: Option<Option<PathBuf>>,
     /// The folder it opens in: Downloads, then wherever the last file went.
     save_folder: Option<PathBuf>,
     /// Work for the background worker that the window has not handed over yet.
@@ -1019,6 +1029,8 @@ impl Model {
             save_asks: Vec::new(),
             haul: Haul::default(),
             haul_said: None,
+            homeless: Vec::new(),
+            folder_ask: None,
             saving_as: false,
             save_folder: None,
             tasks: Vec::new(),
@@ -1154,6 +1166,7 @@ impl Model {
             Msg::Resync => self.resync(),
             Msg::Notice(text) => self.notice = Some(text),
             Msg::SavedAs(outcome) => self.saved_as(outcome),
+            Msg::FolderChosen(outcome) => self.folder_chosen(outcome),
             Msg::Picked { target, paths, stickers } => {
                 self.attach.picking = false;
                 self.attach.stickers_next = stickers && !paths.is_empty();
@@ -3475,10 +3488,73 @@ impl Model {
         }
     }
 
+    /// The same where the user says. The picking ends once they said it.
+    pub fn save_picked_as(&mut self) {
+        let messages = self.picked_files();
+        self.save_files_as(&messages);
+        // A single file has the window for saving, which knows nothing of what was picked.
+        if messages.len() == 1 {
+            self.picked = None;
+        }
+    }
+
     /// Saves the files of these messages of the chat on screen in the Downloads folder.
     pub fn save_files(&mut self, messages: &[Message]) {
-        let Some(target) = self.attach_target().filter(|_| !messages.is_empty()) else {
+        let wanted = self.wanted(messages);
+        self.save_wanted(wanted);
+    }
+
+    /// Saves the files of these messages of the chat on screen where the user says: one by
+    /// itself through the system's window for saving, several in a folder they choose.
+    pub fn save_files_as(&mut self, messages: &[Message]) {
+        if let [message] = messages {
+            self.open_media(message, MediaPart::Main, Want::SaveAs);
             return;
+        }
+        let wanted = self.wanted(messages);
+        if wanted.is_empty() {
+            return;
+        }
+        if std::mem::replace(&mut self.saving_as, true) {
+            self.notice = Some(SAVE_WINDOW_OPEN.to_owned());
+            return;
+        }
+        self.homeless = wanted;
+        self.folder_ask = Some(self.save_folder.clone().or_else(crate::open::downloads));
+    }
+
+    /// The folder to start from, when the window for choosing one is to be opened now.
+    pub fn take_folder_ask(&mut self) -> Option<Option<PathBuf>> {
+        self.folder_ask.take()
+    }
+
+    /// The system's window for choosing a folder closed.
+    fn folder_chosen(&mut self, outcome: Result<Option<PathBuf>, String>) {
+        self.saving_as = false;
+        let mut wanted = std::mem::take(&mut self.homeless);
+        match outcome {
+            // The user gave up: what was picked stays picked.
+            Ok(None) => {}
+            Ok(Some(folder)) => {
+                // What was picked for this is done with.
+                if self.picked.as_ref().is_some_and(|picked| wanted.iter().any(|file| picked.contains(&file.key.id))) {
+                    self.picked = None;
+                }
+                for file in &mut wanted {
+                    file.folder = Some(folder.clone());
+                }
+                self.save_wanted(wanted);
+                // The next one starts where these went.
+                self.save_folder = Some(folder);
+            }
+            Err(text) => self.notice = Some(text),
+        }
+    }
+
+    /// The files of these messages of the chat on screen, to be saved in Downloads.
+    fn wanted(&self, messages: &[Message]) -> Vec<Wanted> {
+        let Some(target) = self.attach_target() else {
+            return Vec::new();
         };
         let wanted = messages.iter().map(|message| Wanted {
             key: MediaKey {
@@ -3489,8 +3565,17 @@ impl Model {
             },
             name: crate::open::save_name(message),
             size: message.media.as_ref().map_or(0, |info| info.size),
+            folder: None,
         });
-        self.haul.add(wanted.collect());
+        wanted.collect()
+    }
+
+    /// Starts saving these files, along with those that are being saved already.
+    fn save_wanted(&mut self, wanted: Vec<Wanted>) {
+        if wanted.is_empty() {
+            return;
+        }
+        self.haul.add(wanted);
         let said = self.haul.progress();
         self.notice = Some(said.clone());
         self.haul_said = Some(said);
@@ -3502,8 +3587,8 @@ impl Model {
     /// way to another, does not come back until the end.
     fn pull_haul(&mut self) {
         loop {
-            for (from, name) in self.haul.next_copies() {
-                self.tasks.push(Task::SaveOneOfMany { from, name });
+            for copy in self.haul.next_copies() {
+                self.tasks.push(Task::SaveOneOfMany(copy));
             }
             let mut nobody = false;
             for key in self.haul.next_asks() {
@@ -3539,7 +3624,7 @@ impl Model {
     /// that is asked for, starting from `name`. One at a time.
     fn ask_save_as(&mut self, from: PathBuf, name: &str) {
         if std::mem::replace(&mut self.saving_as, true) {
-            self.notice = Some("A janela de salvar já está aberta: termine ou cancele nela primeiro.".to_owned());
+            self.notice = Some(SAVE_WINDOW_OPEN.to_owned());
             return;
         }
         let folder = self.save_folder.clone().or_else(crate::open::downloads);
@@ -5910,8 +5995,10 @@ mod tests {
         for _ in 0..40 {
             fixture.settle();
             for task in fixture.model.take_tasks() {
-                if let Task::SaveOneOfMany { from, name } = task {
-                    let copied = crate::open::save_copy(&from, folder.path(), &name).map_err(|error| error.to_string());
+                if let Task::SaveOneOfMany(copy) = task {
+                    assert_eq!(copy.folder, None, "in Downloads, without asking");
+                    let copied = crate::open::save_copy(&copy.from, folder.path(), &copy.name)
+                        .map_err(|error| error.to_string());
                     fixture.model.apply(Msg::Attach(attach::Done::SavedOneOfMany(copied)));
                 }
             }
@@ -5931,6 +6018,91 @@ mod tests {
             assert_eq!(bytes[0], index as u8, "in the order of the conversation");
         }
         assert!(fixture.model.opened.viewer.is_none(), "nothing opens by itself");
+    }
+
+    #[test]
+    fn the_files_of_the_picked_messages_go_to_the_folder_the_user_chooses() {
+        use zapspace_model::{MediaInfo, MessageKind};
+        use zapspace_wa::mock::fake_incoming;
+
+        let mut fixture = Fixture::new();
+        fixture.settle();
+        // A photo, a video, a document, and words.
+        let kinds = [MessageKind::Image, MessageKind::Video, MessageKind::Document, MessageKind::Text];
+        let sent: Vec<Message> = (0..4)
+            .map(|index| {
+                let mut message = fake_incoming(&jid(ANA), "Ana Souza", Duration::from_secs(60 - index as u64));
+                message.kind = kinds[index];
+                if index < 3 {
+                    let raw = format!("file {index}").into_bytes();
+                    fixture.servers[EMPRESA].host_file(&raw, MediaPart::Main, vec![index as u8; 64]);
+                    message.media = Some(MediaInfo { size: 64, ..MediaInfo::default() });
+                    message.raw = Some(raw);
+                    message.text = None;
+                }
+                message
+            })
+            .collect();
+        fixture.servers[EMPRESA].deliver(sent.clone());
+        fixture.settle();
+        fixture.model.open_chat(EMPRESA, &jid(ANA));
+        fixture.settle();
+
+        // Words alone open no window.
+        fixture.model.toggle_pick(&sent[3].id);
+        fixture.model.save_picked_as();
+        assert!(fixture.model.take_folder_ask().is_none() && fixture.model.picked.is_some());
+
+        for message in &sent[..3] {
+            fixture.model.toggle_pick(&message.id);
+        }
+        fixture.model.save_picked_as();
+        assert_eq!(fixture.model.take_folder_ask(), Some(crate::open::downloads()));
+        assert!(fixture.model.take_folder_ask().is_none(), "one window");
+        // While it is open another is not asked for, and a line says why.
+        fixture.model.save_picked_as();
+        assert!(fixture.model.take_folder_ask().is_none());
+        assert!(fixture.model.notice.take().is_some_and(|text| text.contains("já está aberta")));
+
+        // Given up: nothing is saved, nothing is said, and what was picked still is.
+        fixture.model.apply(Msg::FolderChosen(Ok(None)));
+        fixture.settle();
+        assert!(fixture.model.notice.is_none() && fixture.model.picked.as_ref().is_some_and(|ids| ids.len() == 4));
+        assert!(!fixture.model.take_tasks().iter().any(|task| matches!(task, Task::SaveOneOfMany(_))));
+
+        // Chosen: all of them go there, and the picking is over.
+        let folder = tempfile::tempdir().unwrap();
+        let obra = folder.path().join("Obra");
+        fixture.model.save_picked_as();
+        assert!(fixture.model.take_folder_ask().is_some());
+        fixture.model.apply(Msg::FolderChosen(Ok(Some(obra.clone()))));
+        assert!(fixture.model.picked.is_none());
+        assert_eq!(fixture.model.notice.as_deref(), Some("Salvando 3 arquivos na pasta \"Obra\"… 0 de 3"));
+        for _ in 0..10 {
+            fixture.settle();
+            for task in fixture.model.take_tasks() {
+                if let Task::SaveOneOfMany(copy) = task {
+                    assert_eq!(copy.folder.as_ref(), Some(&obra));
+                    let copied = crate::open::save_copy(&copy.from, &obra, &copy.name).map_err(|e| e.to_string());
+                    fixture.model.apply(Msg::Attach(attach::Done::SavedOneOfMany(copied)));
+                }
+            }
+        }
+        assert_eq!(fixture.model.notice.take().as_deref(), Some("3 arquivos salvos na pasta \"Obra\"."));
+        assert_eq!(std::fs::read_dir(&obra).unwrap().count(), 3);
+
+        // The next window starts there, and one that did not open says so and frees the way.
+        fixture.model.save_files_as(&sent[..2]);
+        assert_eq!(fixture.model.take_folder_ask(), Some(Some(obra)));
+        fixture.model.apply(Msg::FolderChosen(Err("O macOS não abriu a janela.".into())));
+        assert!(fixture.model.notice.take().is_some_and(|text| text.contains("não abriu")));
+
+        // One file alone has the window for saving, where its name can be changed too.
+        fixture.model.toggle_pick(&sent[0].id);
+        fixture.model.save_picked_as();
+        assert!(fixture.model.picked.is_none() && fixture.model.take_folder_ask().is_none());
+        fixture.settle();
+        assert_eq!(fixture.model.take_save_asks().len(), 1);
     }
 
     #[test]

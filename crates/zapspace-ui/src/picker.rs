@@ -1,11 +1,13 @@
-//! The system's own window for choosing files, and the one for saving a file.
+//! The system's own window for choosing files, the one for saving a file and the one for
+//! choosing the folder several files are saved in.
 //!
 //! On the Mac it is opened through `osascript`: macOS shows it, in the user's language,
 //! with Finder's sidebar, tags and Quick Look. On Windows it is the Explorer dialog,
 //! opened through PowerShell, which every Windows has. On Linux it is `zenity` (or
 //! `kdialog` on KDE), see [`crate::xdg`]. Either way the window needs no
 //! file dialog library of its own. It runs in a process of its own and takes as long as
-//! the user does, so call [`choose_files`] and [`choose_save`] from a thread that can wait.
+//! the user does, so call [`choose_files`], [`choose_save`] and
+//! [`choose_folder`] from a thread that can wait.
 
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "macos")]
@@ -61,6 +63,29 @@ const SAVE_SCRIPT: &[&str] = &[
     "return POSIX path of chosen & linefeed",
     "end run",
 ];
+
+/// Asks for a folder, to save several files in, and prints its path. The folder to start
+/// from, when there is one, comes as the first argument.
+#[cfg(target_os = "macos")]
+const FOLDER_SCRIPT: &[&str] = &[
+    "on run argv",
+    "tell me to activate",
+    "try",
+    "if (count of argv) > 0 then",
+    "set chosen to choose folder with prompt \"Escolha a pasta onde salvar os arquivos\" default location (POSIX file (item 1 of argv))",
+    "else",
+    "set chosen to choose folder with prompt \"Escolha a pasta onde salvar os arquivos\"",
+    "end if",
+    "on error number -128",
+    "return \"\"",
+    "end try",
+    "return POSIX path of chosen & linefeed",
+    "end run",
+];
+
+/// What the window for choosing a folder is called.
+#[cfg(not(target_os = "macos"))]
+const FOLDER_TITLE: &str = "Escolha a pasta onde salvar os arquivos";
 
 /// What the window for saving is called.
 #[cfg(not(target_os = "macos"))]
@@ -131,6 +156,26 @@ pub fn choose_save(name: &str, folder: Option<&Path>) -> Result<Option<PathBuf>,
 #[cfg(target_os = "linux")]
 pub fn choose_save(name: &str, folder: Option<&Path>) -> Result<Option<PathBuf>, String> {
     crate::xdg::choose_save(SAVE_TITLE, name, folder)
+}
+
+/// Shows the system's window for choosing a folder, which starts from `folder` (wherever
+/// the system likes, without one), and waits for the user. `None` means they changed their
+/// mind.
+#[cfg(target_os = "macos")]
+pub fn choose_folder(folder: Option<&Path>) -> Result<Option<PathBuf>, String> {
+    let args: Vec<_> = folder.map(Path::as_os_str).into_iter().collect();
+    choose(FOLDER_SCRIPT, &args, SAVING).map(|mut paths| paths.pop())
+}
+
+#[cfg(windows)]
+pub fn choose_folder(folder: Option<&Path>) -> Result<Option<PathBuf>, String> {
+    let folder = folder.map(|folder| folder.display().to_string());
+    windows::choose(&windows::folder_script(FOLDER_TITLE, folder.as_deref()), SAVING).map(|mut paths| paths.pop())
+}
+
+#[cfg(target_os = "linux")]
+pub fn choose_folder(folder: Option<&Path>) -> Result<Option<PathBuf>, String> {
+    crate::xdg::choose_folder(FOLDER_TITLE, folder)
 }
 
 /// Runs `script` and waits for the user. `what` is what its window is for, in the words
@@ -231,6 +276,27 @@ mod windows {
         )
     }
 
+    /// The script that shows the dialog for choosing a folder, starting from `folder`, and
+    /// prints its path. A new folder can be made in it.
+    pub fn folder_script(title: &str, folder: Option<&str>) -> String {
+        let folder =
+            folder.map(|folder| format!("$dialog.SelectedPath = {}\n", powershell::quoted(folder))).unwrap_or_default();
+        format!(
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n\
+             Add-Type -AssemblyName System.Windows.Forms\n\
+             $owner = New-Object System.Windows.Forms.Form -Property @{{ TopMost = $true; ShowInTaskbar = $false }}\n\
+             $dialog = New-Object System.Windows.Forms.FolderBrowserDialog\n\
+             $dialog.Description = {title}\n\
+             $dialog.ShowNewFolderButton = $true\n\
+             {folder}\
+             if ($dialog.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {{\n\
+             \x20   [Console]::Out.WriteLine($dialog.SelectedPath)\n\
+             }}\n\
+             $owner.Dispose()\n",
+            title = powershell::quoted(title),
+        )
+    }
+
     /// Runs the script and waits for the user. `what` is what its window is for, in the
     /// words of a line that says it did not open.
     #[cfg(windows)]
@@ -278,9 +344,20 @@ mod windows {
             assert!(bare.contains("$dialog.FileName = 'Arquivo'"));
         }
 
+        #[test]
+        fn the_script_for_a_folder_starts_from_the_last_one() {
+            let obra = folder_script("Escolha a pasta", Some(r"C:\Users\ana\Fotos d'Obra"));
+            assert!(obra.contains("System.Windows.Forms.FolderBrowserDialog"));
+            assert!(obra.contains("$dialog.Description = 'Escolha a pasta'"));
+            assert!(obra.contains(r"$dialog.SelectedPath = 'C:\Users\ana\Fotos d''Obra'"), "{obra}");
+            assert!(obra.contains("WriteLine($dialog.SelectedPath)"));
+            assert!(!folder_script("Escolha a pasta", None).contains("$dialog.SelectedPath ="));
+        }
+
         #[cfg(windows)]
         #[test]
         fn the_scripts_parse() {
+            powershell::assert_parses(&folder_script("Escolha a pasta", Some(r"C:\Users\ana\Fotos d'Obra")));
             powershell::assert_parses(&script("Escolha o que enviar", None, true));
             powershell::assert_parses(&script("Som", Some(SOUNDS), false));
             powershell::assert_parses(&save_script("Salvar como", "Foto d'Ana.jpg", Some(r"C:\Users\ana\Downloads")));
@@ -315,7 +392,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     fn the_scripts_compile() {
         let out = tempfile::tempdir().unwrap();
-        for script in [SCRIPT, SOUND_SCRIPT, SAVE_SCRIPT] {
+        for script in [SCRIPT, SOUND_SCRIPT, SAVE_SCRIPT, FOLDER_SCRIPT] {
             let mut command = Command::new("osacompile");
             for line in script {
                 command.arg("-e").arg(line);

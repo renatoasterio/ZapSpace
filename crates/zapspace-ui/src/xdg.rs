@@ -1,7 +1,7 @@
 //! The Linux desktop, through what every one of them has: `xdg-open` for opening a file
 //! in the program the user chose for it, the file manager's own D-Bus call to show a
 //! file in its folder, and `zenity` (GNOME) or `kdialog` (KDE) for the window that
-//! chooses files and the one that saves a file. Like PowerShell on Windows, they spare
+//! chooses files, the one that saves a file and the one that chooses a folder. Like PowerShell on Windows, they spare
 //! the window a toolkit of its own and any unsafe code.
 
 use std::path::{Path, PathBuf};
@@ -131,6 +131,24 @@ pub fn kdialog_save_args(title: &str, start: &Path) -> Vec<String> {
     vec!["--title".to_owned(), title.to_owned(), "--getsavefilename".to_owned(), start.display().to_string()]
 }
 
+/// The arguments for `zenity` to ask for a folder, starting inside `start`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "Linux only; tested everywhere"))]
+pub fn zenity_folder_args(title: &str, start: &Path) -> Vec<String> {
+    vec![
+        "--file-selection".to_owned(),
+        "--directory".to_owned(),
+        format!("--title={title}"),
+        // With the bar at the end it opens in the folder, and not beside it.
+        format!("--filename={}/", start.display().to_string().trim_end_matches('/')),
+    ]
+}
+
+/// The same for `kdialog`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "Linux only; tested everywhere"))]
+pub fn kdialog_folder_args(title: &str, start: &Path) -> Vec<String> {
+    vec!["--title".to_owned(), title.to_owned(), "--getexistingdirectory".to_owned(), start.display().to_string()]
+}
+
 /// Shows the chooser and waits for the user: `zenity` where there is one, else `kdialog`.
 /// An empty list means they changed their mind.
 #[cfg(target_os = "linux")]
@@ -145,6 +163,15 @@ pub fn choose(ask: &Ask<'_>) -> Result<Vec<PathBuf>, String> {
 pub fn choose_save(title: &str, name: &str, folder: Option<&Path>) -> Result<Option<PathBuf>, String> {
     let start = folder.map_or_else(home, Path::to_owned).join(name);
     let tries = [("zenity", zenity_save_args(title, &start)), ("kdialog", kdialog_save_args(title, &start))];
+    ask_one_of("escolher onde salvar", tries).map(|mut paths| paths.pop())
+}
+
+/// Shows the window for choosing a folder, which starts from `folder` (the user's own
+/// folder, without one), and waits for the user. `None` means they changed their mind.
+#[cfg(target_os = "linux")]
+pub fn choose_folder(title: &str, folder: Option<&Path>) -> Result<Option<PathBuf>, String> {
+    let start = folder.map_or_else(home, Path::to_owned);
+    let tries = [("zenity", zenity_folder_args(title, &start)), ("kdialog", kdialog_folder_args(title, &start))];
     ask_one_of("escolher onde salvar", tries).map(|mut paths| paths.pop())
 }
 
@@ -231,6 +258,20 @@ mod tests {
         assert_eq!(
             kdialog_save_args("Salvar como", start),
             ["--title", "Salvar como", "--getsavefilename", "/home/ana/Downloads/Foto do ZapSpace.jpg"]
+        );
+    }
+
+    #[test]
+    fn the_windows_for_a_folder_start_inside_the_last_one() {
+        let start = Path::new("/home/ana/Fotos");
+        assert_eq!(
+            zenity_folder_args("Pasta", start),
+            ["--file-selection", "--directory", "--title=Pasta", "--filename=/home/ana/Fotos/"]
+        );
+        assert_eq!(zenity_folder_args("Pasta", Path::new("/"))[3], "--filename=/");
+        assert_eq!(
+            kdialog_folder_args("Pasta", start),
+            ["--title", "Pasta", "--getexistingdirectory", "/home/ana/Fotos"]
         );
     }
 

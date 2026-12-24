@@ -187,6 +187,9 @@ pub fn show(ctx: &Context, model: &mut Model, view: &mut View, under: bool) {
                 acts.push(RowAct::SaveAll(owned(what)));
             }
             if !can.is_empty() {
+                if secondary(ui, Want::SaveAs.verb()).clicked() {
+                    acts.push(RowAct::SaveAllAs(owned(what)));
+                }
                 if secondary(ui, "Encaminhar…").clicked() {
                     acts.push(RowAct::Ask(Asked::Forward(owned(what))));
                 }
