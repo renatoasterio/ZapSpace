@@ -18,7 +18,7 @@ use zapspace_model::{AccountId, MessageId, MessageKind};
 
 use super::icons::{self, Icon};
 use super::paint;
-use crate::film::Film;
+use crate::film::{Film, Trouble};
 use crate::fonts;
 use crate::format;
 use crate::state::Model;
@@ -70,6 +70,8 @@ struct Shown {
     counted: std::time::Instant,
     /// Its film, playing here.
     film: Option<Film>,
+    /// Why its film could not be played, said over its small picture.
+    trouble: Option<Trouble>,
 }
 
 enum Outcome {
@@ -139,6 +141,7 @@ pub fn show(ctx: &Context, model: &mut Model, state: &mut State) {
             shown_for: 0.0,
             counted: std::time::Instant::now(),
             film: None,
+            trouble: None,
         });
         if message.kind == MessageKind::Image {
             model.want_story_picture(account, &message.id);
@@ -163,14 +166,27 @@ pub fn show(ctx: &Context, model: &mut Model, state: &mut State) {
     {
         let room = ctx.content_rect().size() * ctx.pixels_per_point();
         shown.film = Film::start(&path, [room.x as u32, room.y as u32], model.opened.quiet, 0, ctx);
+        if shown.film.is_none() && cfg!(windows) {
+            shown.trouble = Some(Trouble::at_start());
+        }
     }
+    // Where the system may lack a decoder, a film that cannot be played says why for as long
+    // as a picture stays, instead of being passed over.
+    if cfg!(windows)
+        && let Some(shown) = state.shown.as_mut()
+        && let Some(trouble) = shown.film.as_mut().and_then(Film::trouble)
+    {
+        (shown.film, shown.trouble, shown.shown_for) = (None, Some(trouble), 0.0);
+    }
+    let trouble = state.shown.as_ref().and_then(|shown| shown.trouble);
     let mut film_progress = None;
     let mut film_ended = false;
     let mut film_texture = None;
     if let Some(film) = state.shown.as_mut().and_then(|shown| shown.film.as_mut()) {
         film_texture = film.tick(ctx);
         film_progress = Some(film.progress());
-        film_ended = film.ended();
+        // One that shows nothing is not over yet: why is about to be known.
+        film_ended = film.ended() && (film_texture.is_some() || !cfg!(windows));
     }
     let has_film = film_progress.is_some();
     let texture = film_texture.or_else(|| {
@@ -194,7 +210,7 @@ pub fn show(ctx: &Context, model: &mut Model, state: &mut State) {
     if autoplay {
         model.open_story_file(account, &message);
     }
-    let length = if plays {
+    let length = if plays && trouble.is_none() {
         match message.media.as_ref().map_or(0, |info| info.duration_ms) {
             0 => UNKNOWN_FOR,
             // A moment more: the player takes one to start.
@@ -272,7 +288,20 @@ pub fn show(ctx: &Context, model: &mut Model, state: &mut State) {
                 }
                 None => {}
             }
-            if opens && !has_film && !asking {
+            if let Some(trouble) = trouble.filter(|_| !asking) {
+                let mut job = egui::text::LayoutJob::simple(
+                    trouble.why().to_owned(),
+                    fonts::regular(14.0),
+                    INK,
+                    room.width() - 56.0,
+                );
+                job.halign = egui::Align::Center;
+                let galley = painter.layout_job(job);
+                let said = Rect::from_center_size(room.center(), galley.size() + vec2(28.0, 24.0));
+                painter.rect_filled(said, 12.0, Color32::from_black_alpha(190));
+                painter.galley(pos2(said.center().x, said.top() + 12.0), galley, INK);
+            }
+            if opens && !has_film && !asking && trouble.is_none() {
                 // What is not a picture opens the way an attachment of a conversation does.
                 let button = Rect::from_center_size(room.center(), vec2(64.0, 64.0));
                 let click = ui.interact(button, ui.scope_id().with("open"), Sense::click());

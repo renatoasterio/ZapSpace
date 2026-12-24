@@ -984,11 +984,34 @@ fn hear(readers: &[crate::scribe::Reader], path: &Path) -> Result<zapspace_media
 /// The longest voice note decoded into a WAV: far more than WhatsApp lets one be.
 const PLAYABLE_LIMIT: u64 = 64 * 1024 * 1024;
 
-/// The file the player is given for the sound at `path`: off the Mac the file itself, since
+/// The file the player is given for the sound at `path`: on Linux the file itself, since
 /// [`crate::speaker`] decodes voice notes there.
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 fn playable_sound(path: &Path) -> Option<PathBuf> {
     path.is_file().then(|| path.to_owned())
+}
+
+/// The file the player is given for the sound at `path`: the file itself when
+/// [`crate::speaker`] decodes it (a voice note, a plain WAV). Anything else (an MP3, an
+/// `.m4a`) is turned into a WAV by the helper that plays films, with the decoders of Windows,
+/// beside the original, in the account's private viewing folder.
+#[cfg(windows)]
+fn playable_sound(path: &Path) -> Option<PathBuf> {
+    // Not only `.wav`: the sound may be a WAV of a kind that has to be turned too.
+    let ready = path.with_extension("tocar.wav");
+    if ready.exists() {
+        return Some(ready);
+    }
+    if crate::speaker::decode(path).is_some() {
+        return Some(path.to_owned());
+    }
+    // Written whole under another name first: a file half written is never played.
+    let partial = path.with_extension("tocar.part");
+    if crate::film::sound(path, &partial) && std::fs::rename(&partial, &ready).is_ok() {
+        return Some(ready);
+    }
+    let _ = std::fs::remove_file(&partial);
+    None
 }
 
 /// The file the player is given for the sound at `path`: one it can move about in, which is
@@ -2149,6 +2172,25 @@ mod tests {
         std::fs::write(&broken, b"OggS and nothing else").unwrap();
         assert_eq!(playable_sound(&broken), None);
         assert_eq!(playable_sound(&dir.path().join("gone.ogg")), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_sound_this_program_decodes_is_played_as_it_is_and_one_nobody_turns_is_not_opened_elsewhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("0a-a.wav");
+        std::fs::write(&plain, voice::wav::write(16_000, &[0; 1_600])).unwrap();
+        assert_eq!(playable_sound(&plain), Some(plain.clone()));
+
+        let broken = dir.path().join("0d-a.mp3");
+        std::fs::write(&broken, b"nothing that sounds").unwrap();
+        assert_eq!(playable_sound(&broken), None);
+        assert!(!dir.path().join("0d-a.tocar.part").exists());
+
+        // One turned before is found again.
+        let ready = dir.path().join("0e-a.tocar.wav");
+        std::fs::copy(&plain, &ready).unwrap();
+        assert_eq!(playable_sound(&dir.path().join("0e-a.mp3")), Some(ready));
     }
 
     #[test]

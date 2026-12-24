@@ -23,15 +23,15 @@
 use std::sync::Arc;
 
 use eframe::egui::{
-    self, Align, Align2, Color32, ColorImage, Context, Key, Layout, Rect, Sense, TextureHandle, TextureOptions, Ui,
-    UiBuilder, pos2, vec2,
+    self, Align, Color32, ColorImage, Context, Key, Layout, Rect, Sense, TextureHandle, TextureOptions, Ui, UiBuilder,
+    pos2, vec2,
 };
 use zapspace_model::{Message, MessageId, Timestamp};
 
 use super::conversation::{QUICK_REACTIONS, Reacted, emoji_row};
 use super::icons::{self, Icon};
 use super::{menu, paint};
-use crate::film::Film;
+use crate::film::{Film, Trouble};
 use crate::fonts;
 use crate::open::{MediaKey, Want};
 use crate::state::Model;
@@ -62,6 +62,8 @@ pub struct State {
     copied_at: Option<std::time::Instant>,
     told: &'static str,
     film: Option<(MediaKey, Film)>,
+    /// Why the film on show could not be played.
+    trouble: Option<Trouble>,
     /// Where the next helper starts the film: one that ended is moved by starting it anew.
     resume_at: u32,
     /// Where the film was last sent to, so that a drag does not ask for the same point twice.
@@ -157,7 +159,7 @@ pub fn show(ctx: &Context, model: &mut Model, state: &mut State) -> Option<Asked
         state.film = None;
         state.resume_at = 0;
     }
-    if viewer.film && state.film.is_none() {
+    if viewer.film && !viewer.failed && state.film.is_none() {
         // As many pixels as the window has: the helper never hands over more.
         let room = ctx.content_rect().size() * ctx.pixels_per_point();
         let from = std::mem::take(&mut state.resume_at);
@@ -165,7 +167,7 @@ pub fn show(ctx: &Context, model: &mut Model, state: &mut State) -> Option<Asked
         let speed = state.speed.times();
         match Film::start_at_speed(&viewer.path, [room.x as u32, room.y as u32], quiet, from, speed, ctx) {
             Some(film) => state.film = Some((viewer.key.clone(), film)),
-            None => viewer.failed = true,
+            None => (viewer.failed, state.trouble) = (true, Some(Trouble::at_start())),
         }
     }
     let mut film_ended = false;
@@ -181,8 +183,12 @@ pub fn show(ctx: &Context, model: &mut Model, state: &mut State) -> Option<Asked
         film_progress = Some(film.progress());
         film_times = film.times();
         film_paused = film.is_paused();
-        if film.failed() {
-            viewer.failed = true;
+        if film_ended && film_texture.is_none() && !viewer.failed {
+            match film.trouble() {
+                Some(trouble) => (viewer.failed, state.trouble) = (true, Some(trouble)),
+                // It is still leaving: it is asked again in a moment.
+                None => ctx.request_repaint_after(std::time::Duration::from_millis(20)),
+            }
         }
     }
     let is_film = viewer.film;
@@ -209,6 +215,7 @@ pub fn show(ctx: &Context, model: &mut Model, state: &mut State) -> Option<Asked
     let texture =
         film_texture.or_else(|| state.shown.as_ref().map(|(_, texture)| (texture.id(), texture.resolution_vec2())));
     let (name, failed) = (viewer.name.clone(), viewer.failed);
+    let trouble = state.trouble.unwrap_or(Trouble::Other);
 
     let mut outcome = Outcome::Stay;
     egui::Modal::new(egui::Id::unique("picture-viewer"))
@@ -415,13 +422,11 @@ pub fn show(ctx: &Context, model: &mut Model, state: &mut State) -> Option<Asked
                 }
                 _ => {
                     let text = match (failed, is_film) {
-                        (true, true) => {
-                            "Não foi possível tocar este vídeo. Salve-o em Downloads para abrir em outro programa."
-                        }
+                        (true, true) => &trouble.text(),
                         (true, false) => "Não foi possível abrir esta imagem.",
                         (false, _) => "Abrindo…",
                     };
-                    ui.painter().text(room.center(), Align2::CENTER_CENTER, text, fonts::regular(14.0), WEAK);
+                    paint_notice(ui, room, text);
                 }
             }
             if beside.clicked() {
@@ -596,6 +601,15 @@ pub fn show(ctx: &Context, model: &mut Model, state: &mut State) -> Option<Asked
         }
     }
     None
+}
+
+/// What is said in place of a picture, in the middle of its room, in lines short enough to read.
+fn paint_notice(ui: &Ui, room: Rect, text: &str) {
+    let mut job = egui::text::LayoutJob::simple(text.to_owned(), fonts::regular(14.0), WEAK, room.width().min(460.0));
+    job.halign = Align::Center;
+    let galley = ui.painter().layout_job(job);
+    let at = pos2(room.center().x, room.center().y - galley.size().y / 2.0);
+    ui.painter().galley(at, galley, WEAK);
 }
 
 fn title(ui: &mut Ui, name: &str) {

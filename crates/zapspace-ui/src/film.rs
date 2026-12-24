@@ -6,8 +6,12 @@
 //! draws the newest picture. Nothing of the film is kept: one picture at a time, and the
 //! helper goes away with the film.
 //!
-//! When the helper is not there (a build without it), the viewer says the film could not
-//! be played and offers to save it.
+//! On Windows the helper is another program that says and hears the same (the
+//! `zapspace-player` crate), with the decoders of Windows (Media Foundation). It also turns
+//! the sounds this program does not decode (an MP3, an `.m4a`) into ones it does ([`sound`]).
+//!
+//! When the helper is not there (a build without it), or the system has no decoder for the
+//! film, the viewer says why it could not be played ([`Trouble`]) and offers to save it.
 
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -28,11 +32,95 @@ enum Step {
     End,
 }
 
-/// Where the helper is: beside this binary, unless `ZAPSPACE_FILM_HELPER` says otherwise.
+/// The helper's name: the Mac's in Swift, or the one in Rust.
+const HELPER: &str = if cfg!(target_os = "macos") { "zapspace-film" } else { "zapspace-player" };
+
+/// Why a film could not be played.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Trouble {
+    /// It is HEVC (H.265), and this Windows has no decoder for it.
+    NoHevc,
+    /// This Windows came without the part that decodes films (the N editions).
+    NoMedia,
+    Other,
+}
+
+impl Trouble {
+    /// What the helper left with, as `crates/zapspace-player/src/main.rs` says it.
+    fn of(code: Option<i32>) -> Self {
+        if code == Some(5) { Self::NoHevc } else { Self::Other }
+    }
+
+    /// Why a helper could not be started.
+    pub fn at_start() -> Self {
+        if lacks_media() { Self::NoMedia } else { Self::Other }
+    }
+
+    /// Why, for the user.
+    pub fn why(self) -> &'static str {
+        match self {
+            Self::NoHevc => {
+                "Este vídeo está em HEVC (H.265) e este Windows não tem o decodificador desse formato. \
+                 Ele é acrescentado pelas Extensões de Vídeo HEVC, da Microsoft Store."
+            }
+            Self::NoMedia => {
+                "Este Windows (edição N) veio sem os recursos de mídia. Instale o Pacote de Recursos de Mídia em \
+                 Configurações > Sistema > Recursos opcionais para tocar vídeos aqui."
+            }
+            Self::Other => "Não foi possível tocar este vídeo.",
+        }
+    }
+
+    /// Why, and what can be done where the film can be saved.
+    pub fn text(self) -> String {
+        let then = match self {
+            Self::Other => "Salve-o em Downloads para abrir em outro programa.",
+            _ => "Você também pode salvar o vídeo e abrir em outro programa.",
+        };
+        format!("{} {then}", self.why())
+    }
+}
+
+/// Whether this Windows has no Media Foundation: the helper would not even start.
+fn lacks_media() -> bool {
+    cfg!(windows)
+        && std::env::var_os("SystemRoot")
+            .is_some_and(|root| !Path::new(&root).join("System32").join("mfreadwrite.dll").is_file())
+}
+
+/// The helper, ready to be told what to do; it opens no console on Windows.
+fn command() -> Option<Command> {
+    if lacks_media() {
+        return None;
+    }
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut command = Command::new(helper()?);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        /// `CREATE_NO_WINDOW`: the helper is a console program, and the window has no console.
+        const NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(NO_WINDOW);
+    }
+    Some(command)
+}
+
+/// Writes the sound of the file at `path` down at `to`, as a WAV this program plays. Whether
+/// it could. It waits for the helper: never call it on the window's thread.
+#[cfg(windows)]
+pub fn sound(path: &Path, to: &Path) -> bool {
+    let Some(mut command) = command() else { return false };
+    command.arg("--sound").arg(path).arg(to);
+    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    command.status().is_ok_and(|status| status.success())
+}
+
+/// Where the helper is (with `.exe` on Windows): beside this binary, unless
+/// `ZAPSPACE_FILM_HELPER` says otherwise.
 pub fn helper() -> Option<PathBuf> {
     let path = match std::env::var_os("ZAPSPACE_FILM_HELPER") {
         Some(path) => PathBuf::from(path),
-        None => std::env::current_exe().ok()?.parent()?.join("zapspace-film"),
+        None => std::env::current_exe().ok()?.parent()?.join(format!("{HELPER}{}", std::env::consts::EXE_SUFFIX)),
     };
     path.is_file().then_some(path)
 }
@@ -119,7 +207,7 @@ impl Film {
         speed: f32,
         ctx: &Context,
     ) -> Option<Self> {
-        let mut command = Command::new(helper()?);
+        let mut command = command()?;
         command.arg(path).arg(room[0].max(2).to_string()).arg(room[1].max(2).to_string());
         if muted {
             command.arg("--mute");
@@ -228,9 +316,17 @@ impl Film {
         self.ended
     }
 
-    /// Not one picture came and none will: the file is not a film the system plays.
-    pub fn failed(&self) -> bool {
-        self.ended && self.texture.is_none()
+    /// Not one picture came and none will: why the file is not a film the system plays.
+    /// `None` too while the helper is still leaving, which takes it a moment.
+    pub fn trouble(&mut self) -> Option<Trouble> {
+        if !self.ended || self.texture.is_some() {
+            return None;
+        }
+        match self.child.try_wait() {
+            Ok(Some(status)) => Some(Trouble::of(status.code())),
+            Ok(None) => None,
+            Err(_) => Some(Trouble::Other),
+        }
     }
 }
 
@@ -265,6 +361,19 @@ mod tests {
         assert_eq!(image.pixels()[1].to_array(), [3, 2, 1, 255]);
         assert_eq!(read_step(&mut from).unwrap(), Step::End);
         assert!(read_step(&mut from).is_err(), "and then the stream is over");
+    }
+
+    #[test]
+    fn why_a_film_is_not_played_is_told_by_what_the_helper_left_with() {
+        assert_eq!(Trouble::of(Some(5)), Trouble::NoHevc);
+        assert!(Trouble::NoHevc.text().contains("HEVC"));
+        for code in [Some(0), Some(3), Some(4), None] {
+            assert_eq!(Trouble::of(code), Trouble::Other);
+        }
+        assert_eq!(
+            Trouble::Other.text(),
+            "Não foi possível tocar este vídeo. Salve-o em Downloads para abrir em outro programa."
+        );
     }
 
     #[test]
