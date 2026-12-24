@@ -2755,8 +2755,8 @@ async fn group_info(client: &Client, chat: &Jid) -> Result<crate::GroupInfo, ()>
         .iter()
         .map(|member| {
             let me = is_own(&member.jid)
-                || member.phone_number.as_ref().is_some_and(&is_own)
-                || member.lid.as_ref().is_some_and(&is_own);
+                || member.phone_number.as_ref().is_some_and(is_own)
+                || member.lid.as_ref().is_some_and(is_own);
             let hushed = me && known.is_announcement && !member.is_admin();
             let jid = convert::jid(&member.jid);
             let phone = member

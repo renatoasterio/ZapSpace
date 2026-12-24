@@ -423,6 +423,68 @@ pub fn card_parts(text: &str) -> (&str, Option<&str>) {
     }
 }
 
+/// What the author of a message did to it after sending it.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Change {
+    /// The text (or the caption) is now this.
+    Edited(String),
+    /// It was taken back, for everyone.
+    Revoked,
+    /// The account took it out of its own copy of the chat, whoever wrote it: the
+    /// others keep theirs. Nothing of it stays here, not even a mark.
+    Removed,
+    /// Somebody (not necessarily the author) answered it with an emoji, or, with `None`,
+    /// took their emoji back. One person has one reaction on a message.
+    Reacted(Option<String>),
+    /// The service says what the message is now: its words and what comes with them
+    /// (see [`Extra`]), which replace what was kept. `edited` is whether the author
+    /// changed it; a program moving its own buttons does not count.
+    Rewritten { text: Option<String>, extra: Option<Extra>, edited: bool },
+    /// The service says how the message is answered now, as totals: they replace
+    /// every reaction kept for it.
+    ReactionsSet(Vec<Reaction>),
+    /// The service says how many saw it.
+    Seen(u32),
+}
+
+/// The people who answered a message with the same emoji.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reaction {
+    pub emoji: String,
+    pub count: u32,
+    /// This account is one of them.
+    pub mine: bool,
+}
+
+impl fmt::Debug for Change {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Never the text.
+        f.write_str(match self {
+            Self::Edited(_) => "Edited",
+            Self::Revoked => "Revoked",
+            Self::Removed => "Removed",
+            Self::Reacted(_) => "Reacted",
+            Self::Rewritten { .. } => "Rewritten",
+            Self::ReactionsSet(_) => "ReactionsSet",
+            Self::Seen(_) => "Seen",
+        })
+    }
+}
+
+/// A change to a message that already exists, and who asked for it. Only the
+/// author of a message may change it: the archive checks `by` against the
+/// message it has before doing anything.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MessageChange {
+    pub chat: Jid,
+    pub id: MessageId,
+    /// Who asked for it.
+    pub by: Jid,
+    /// Whether that was this account (from here or from the phone).
+    pub by_me: bool,
+    pub change: Change,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -587,66 +649,4 @@ mod tests {
         assert!(!shown.contains("Maria"));
         assert!(shown.contains("text_len"));
     }
-}
-
-/// What the author of a message did to it after sending it.
-#[derive(Clone, PartialEq, Eq)]
-pub enum Change {
-    /// The text (or the caption) is now this.
-    Edited(String),
-    /// It was taken back, for everyone.
-    Revoked,
-    /// The account took it out of its own copy of the chat, whoever wrote it: the
-    /// others keep theirs. Nothing of it stays here, not even a mark.
-    Removed,
-    /// Somebody (not necessarily the author) answered it with an emoji, or, with `None`,
-    /// took their emoji back. One person has one reaction on a message.
-    Reacted(Option<String>),
-    /// The service says what the message is now: its words and what comes with them
-    /// (see [`Extra`]), which replace what was kept. `edited` is whether the author
-    /// changed it; a program moving its own buttons does not count.
-    Rewritten { text: Option<String>, extra: Option<Extra>, edited: bool },
-    /// The service says how the message is answered now, as totals: they replace
-    /// every reaction kept for it.
-    ReactionsSet(Vec<Reaction>),
-    /// The service says how many saw it.
-    Seen(u32),
-}
-
-/// The people who answered a message with the same emoji.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Reaction {
-    pub emoji: String,
-    pub count: u32,
-    /// This account is one of them.
-    pub mine: bool,
-}
-
-impl fmt::Debug for Change {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Never the text.
-        f.write_str(match self {
-            Self::Edited(_) => "Edited",
-            Self::Revoked => "Revoked",
-            Self::Removed => "Removed",
-            Self::Reacted(_) => "Reacted",
-            Self::Rewritten { .. } => "Rewritten",
-            Self::ReactionsSet(_) => "ReactionsSet",
-            Self::Seen(_) => "Seen",
-        })
-    }
-}
-
-/// A change to a message that already exists, and who asked for it. Only the
-/// author of a message may change it: the archive checks `by` against the
-/// message it has before doing anything.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MessageChange {
-    pub chat: Jid,
-    pub id: MessageId,
-    /// Who asked for it.
-    pub by: Jid,
-    /// Whether that was this account (from here or from the phone).
-    pub by_me: bool,
-    pub change: Change,
 }
