@@ -75,7 +75,7 @@ jobs:
         env:
           ZAPSPACE_TELEGRAM_API_ID: ${{ secrets.ZAPSPACE_TELEGRAM_API_ID }}
           ZAPSPACE_TELEGRAM_API_HASH: ${{ secrets.ZAPSPACE_TELEGRAM_API_HASH }}
-        run: cargo build --release --locked -p zapspace-ui -p zapspace-cli -p zapspace-webcam -p zapspace-whisper
+        run: cargo build --release --locked -p zapspace-ui -p zapspace-cli -p zapspace-webcam -p zapspace-player -p zapspace-whisper
 
       - uses: actions/upload-artifact@v4
         with:
@@ -109,6 +109,7 @@ jobs:
           $app = "$env:LOCALAPPDATA\Programs\ZapSpace"
           if (-not (Test-Path "$app\ZapSpace.exe")) { throw "ZapSpace.exe was not installed" }
           if (-not (Test-Path "$app\zapspace-webcam.exe")) { throw "zapspace-webcam.exe was not installed" }
+          if (-not (Test-Path "$app\zapspace-player.exe")) { throw "zapspace-player.exe was not installed" }
           if (-not (Test-Path "$app\zapspace-whisper.exe")) { throw "zapspace-whisper.exe was not installed" }
           python scripts/check-webcam.py "$app\zapspace-webcam.exe" --pretend
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

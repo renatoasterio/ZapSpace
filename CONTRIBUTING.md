@@ -31,7 +31,7 @@ cargo run --release -p zapspace-ui -- --demo
 ## Regras do código
 
 - Identificadores e comentários em inglês; textos da interface e documentação em português do Brasil.
-- Sem `unsafe`: os crates do projeto usam `#![forbid(unsafe_code)]`. A única exceção é o módulo `link::mac` de `zapspace-ui`, que recebe do macOS os links `whatsapp://` e `tg://` (um evento do sistema sem ligação segura no objc2): o crate usa `#![deny(unsafe_code)]`, com `#[allow(unsafe_code)]` só ali e um comentário `SAFETY` em cada bloco.
+- Sem `unsafe`: os crates do projeto usam `#![forbid(unsafe_code)]`. As exceções são duas: o módulo `media` de `zapspace-player`, que pede ao Windows os vídeos decodificados (toda função do Media Foundation é `unsafe` em Rust), e o módulo `link::mac` de `zapspace-ui`, que recebe do macOS os links `whatsapp://` e `tg://` (um evento do sistema sem ligação segura no objc2): o crate usa `#![deny(unsafe_code)]`, com `#[allow(unsafe_code)]` só ali (nos dois) e um comentário `SAFETY` em cada bloco.
 - Formate com `cargo fmt` e deixe o `cargo clippy --workspace --all-targets` sem avisos.
 - Toda mudança de comportamento vem com teste. Os testes não usam rede, não abrem janela, não tocam som e não usam microfone nem câmera de verdade.
 - Texto de mensagem, número de telefone e nome de contato **nunca** vão para o log.

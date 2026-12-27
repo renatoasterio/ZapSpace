@@ -3,9 +3,9 @@
 //! On the Mac the system's `afplay` plays it, in a process of its own. Windows has no
 //! such program: there the sound is decoded here (Opus with libopus, a WAV as it is) and
 //! played on the default speakers through `cpal`, the library calls already use. What
-//! this program does not decode (an MP3, an `.m4a`) is handed to the player Windows
-//! has for it. Linux is played the same way, and hands what it does not decode to the
-//! program the desktop opens it with.
+//! this program does not decode (an MP3, an `.m4a`) comes here already turned into a WAV
+//! by the helper that plays films (see `playable_sound` in `attach.rs`). Linux is played
+//! the same way, and hands what it does not decode to the program the desktop opens it with.
 //!
 //! A sound the user may move about in (the audio of a message) is played through `cpal`
 //! on the Mac too, whenever it is one this program decodes: `afplay` starts at the
@@ -44,7 +44,7 @@ enum Inner {
         speed: f32,
     },
     /// Played by another program, or not at all (the quiet window of the tests): over at once
-    /// for this one.
+    /// for this one. Only Linux has another program play it.
     #[cfg_attr(target_os = "macos", allow(dead_code, reason = "the Mac hands nothing over"))]
     Elsewhere,
 }
@@ -65,8 +65,13 @@ impl Playing {
     #[cfg(not(target_os = "macos"))]
     pub fn start(path: &Path, quiet: bool) -> Option<Self> {
         let Some((rate, samples)) = decode(path) else {
-            // Not a sound this program decodes: the system's player for it plays it.
+            // Not a sound this program decodes. On Linux the system's player for it plays it;
+            // Windows had its helper turn it, and what the helper cannot turn is not played:
+            // another program never opens by itself.
+            #[cfg(target_os = "linux")]
             return device::open_elsewhere(path).then_some(Self { inner: Inner::Elsewhere });
+            #[cfg(not(target_os = "linux"))]
+            return None;
         };
         if quiet {
             return Some(Self { inner: Inner::Elsewhere });
@@ -304,7 +309,7 @@ impl Pacer {
 }
 
 mod device {
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     use std::path::Path;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -508,22 +513,6 @@ mod device {
     #[cfg(target_os = "linux")]
     pub fn open_elsewhere(path: &Path) -> bool {
         crate::xdg::open_elsewhere(path)
-    }
-
-    /// Hands the file to the program Windows opens it with. A sound file carries nothing
-    /// that runs, unlike a document, so it is opened, not only shown.
-    #[cfg(windows)]
-    pub fn open_elsewhere(path: &Path) -> bool {
-        use std::os::windows::process::CommandExt as _;
-        std::process::Command::new("explorer.exe")
-            .raw_arg(format!("\"{}\"", path.display()))
-            .spawn()
-            .map(|mut child| {
-                std::thread::spawn(move || {
-                    let _ = child.wait();
-                });
-            })
-            .is_ok()
     }
 }
 

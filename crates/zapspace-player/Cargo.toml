@@ -1,0 +1,26 @@
+[package]
+name = "zapspace-player"
+description = "Plays a received video for the window, on Windows, with the decoders the system has"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "zapspace-player"
+path = "src/main.rs"
+
+[target.'cfg(windows)'.dependencies]
+# The speakers, as in the window and at its version.
+cpal.workspace = true
+# Media Foundation, the decoders Windows has (MIT or Apache-2.0, by Microsoft). The webcam
+# helper already builds it, at this version, through `nokhwa`.
+windows = { version = "0.62", default-features = false, features = [
+    "std",
+    "Win32_Foundation",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+] }

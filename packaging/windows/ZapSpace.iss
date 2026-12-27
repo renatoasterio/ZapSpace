@@ -53,6 +53,8 @@ Name: "links"; Description: "Abrir links do WhatsApp e do Telegram (wa.me, t.me)
 Source: "{#Source}\zapspace-ui.exe"; DestDir: "{app}"; DestName: "ZapSpace.exe"; Flags: ignoreversion
 ; The camera of video calls, beside the window, where sight.rs looks for it.
 Source: "{#Source}\zapspace-webcam.exe"; DestDir: "{app}"; Flags: ignoreversion
+; What plays the received videos, beside the window, where film.rs looks for it.
+Source: "{#Source}\zapspace-player.exe"; DestDir: "{app}"; Flags: ignoreversion
 ; What writes down the audio messages, beside the window, where scribe.rs looks for it. Its
 ; speech model is not in here: the window brings it once, to the user's data folder.
 Source: "{#Source}\zapspace-whisper.exe"; DestDir: "{app}"; Flags: ignoreversion
