@@ -693,8 +693,48 @@ pub fn raw_is_nothing(raw: &[u8]) -> bool {
         .is_ok_and(|message| message.get_base_message().album_message.is_set() && describe(&message).is_none())
 }
 
+/// The message a photo or a video is the sharp copy of. Sent in high definition, it goes
+/// out twice: a lighter copy first, so it arrives soon, then the sharp one as a message
+/// of its own that names the first. They are one message, and the first is the one
+/// answers, reactions and receipts name.
+fn sharper_of(message: &wa::Message) -> Option<&str> {
+    use wa::message_association::AssociationType;
+    [message, message.get_base_message()].into_iter().find_map(|message| {
+        let association = message.message_context_info.as_option()?.message_association.as_option()?;
+        matches!(
+            association.association_type?,
+            AssociationType::HD_IMAGE_DUAL_UPLOAD | AssociationType::HD_VIDEO_DUAL_UPLOAD
+        )
+        .then_some(())?;
+        association.parent_message_key.as_option()?.id.as_deref().filter(|id| !id.is_empty())
+    })
+}
+
+/// A sharp copy takes the place of the message it is a copy of: it is kept under that
+/// message's id, and says so to the archive.
+fn as_sharper(mut message: Message, inner: &wa::Message) -> Message {
+    if let Some(first) = sharper_of(inner)
+        && let Some(info) = message.media.as_mut()
+    {
+        message.id = MessageId::new(first);
+        info.sharper = true;
+    }
+    message
+}
+
+/// The id of the message that the record kept with another ([`Message::raw`]) is the
+/// sharp copy of, when it is one.
+pub fn raw_sharper_of(raw: &[u8]) -> Option<String> {
+    let message = whatsapp_rust::waproto::codec::message_decode(raw).ok()?;
+    sharper_of(&message).map(str::to_owned)
+}
+
 /// A message that arrived over the open connection (or from the offline queue).
 pub fn live_message(inbound: &InboundMessage) -> Option<Message> {
+    live_whole(inbound).map(|message| as_sharper(message, &inbound.message))
+}
+
+fn live_whole(inbound: &InboundMessage) -> Option<Message> {
     let info = &inbound.info;
     let source = &info.source;
     let (kind, text) = describe(&inbound.message)?;
@@ -796,7 +836,7 @@ pub fn history_messages(conversation: &wa::Conversation, me: Option<&Jid>) -> Ve
                 .map(Jid::from)
                 .unwrap_or_else(|| chat.clone())
         };
-        out.push(sealed(Message {
+        let whole = sealed(Message {
             id: MessageId::new(id),
             chat: chat.clone(),
             sender,
@@ -818,7 +858,8 @@ pub fn history_messages(conversation: &wa::Conversation, me: Option<&Jid>) -> Ve
             raw: raw_to_keep(inner, kind),
             quote: quote_of(inner, &chat),
             extra: extra_of(inner),
-        }));
+        });
+        out.push(as_sharper(whole, inner));
     }
     out
 }
@@ -1735,6 +1776,65 @@ mod tests {
     }
 
     // -- history -----------------------------------------------------------------
+
+    /// A photo as it goes out in high definition: `first` is the id of the lighter copy.
+    fn photo(pixels: u32, first: Option<&str>) -> wa::Message {
+        photo_tied(pixels, first, wa::message_association::AssociationType::HD_IMAGE_DUAL_UPLOAD)
+    }
+
+    fn photo_tied(pixels: u32, first: Option<&str>, tie: wa::message_association::AssociationType) -> wa::Message {
+        let mut image = wa::message::ImageMessage::default();
+        image.caption = Some("a placa".into());
+        image.width = Some(pixels);
+        image.height = Some(pixels);
+        image.media_key = Some(vec![pixels as u8; 4]);
+        let mut message = wa::Message::default();
+        message.image_message = MessageField::some(image);
+        if let Some(first) = first {
+            let mut key = wa::MessageKey::default();
+            key.id = Some(first.to_owned());
+            let mut association = wa::MessageAssociation::default();
+            association.association_type = Some(tie);
+            association.parent_message_key = MessageField::some(key);
+            let mut context = wa::MessageContextInfo::default();
+            context.message_association = MessageField::some(association);
+            message.message_context_info = MessageField::some(context);
+        }
+        message
+    }
+
+    #[test]
+    fn the_sharp_copy_of_a_photo_is_the_message_of_its_lighter_copy() {
+        let light = live_message(&inbound(photo(100, None), dm_from(ALICE), "3EB0LEVE", 1)).unwrap();
+        assert_eq!(light.id.as_str(), "3EB0LEVE");
+        assert!(!light.media.as_ref().unwrap().sharper);
+
+        let sharp = live_message(&inbound(photo(200, Some("3EB0LEVE")), dm_from(ALICE), "3EB0NITIDA", 2)).unwrap();
+        assert_eq!(sharp.id.as_str(), "3EB0LEVE", "one message, under the id of the first copy");
+        let info = sharp.media.as_ref().unwrap();
+        assert!(info.sharper);
+        assert_eq!(info.width, 200);
+        assert_eq!(raw_sharper_of(sharp.raw.as_deref().unwrap()).as_deref(), Some("3EB0LEVE"));
+        assert_eq!(raw_sharper_of(light.raw.as_deref().unwrap()), None);
+        assert_eq!(raw_sharper_of(&[0xff, 0x01]), None);
+
+        // Photos sent together name the line that goes before them: each is its own message.
+        let in_album = photo_tied(100, Some("3EB0ALBUM"), wa::message_association::AssociationType::MEDIA_ALBUM);
+        let one = live_message(&inbound(in_album, dm_from(ALICE), "3EB0UMA", 3)).unwrap();
+        assert_eq!(one.id.as_str(), "3EB0UMA");
+        assert!(!one.media.unwrap().sharper);
+
+        // What the phone tells of the past has both copies too.
+        let mut conversation = wa::Conversation::default();
+        conversation.id = ALICE.to_owned();
+        conversation.messages = vec![
+            history_entry("3EB0NITIDA", false, None, 101, None, Some(photo(200, Some("3EB0LEVE")))),
+            history_entry("3EB0LEVE", false, None, 100, None, Some(photo(100, None))),
+        ];
+        let old = history_messages(&conversation, None);
+        assert_eq!(old.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["3EB0LEVE", "3EB0LEVE"]);
+        assert_eq!(old.iter().map(|m| m.media.as_ref().unwrap().sharper).collect::<Vec<_>>(), [true, false]);
+    }
 
     fn history_entry(
         id: &str,

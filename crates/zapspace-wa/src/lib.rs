@@ -65,6 +65,19 @@ pub fn nothing_reader() -> Option<fn(&[u8]) -> bool> {
     }
 }
 
+/// Tells, from the record kept with a photo or a video, the id of the message it is the
+/// sharp copy of, when this build speaks WhatsApp; `None` when it does not.
+pub fn sharper_reader() -> Option<WordsReader> {
+    #[cfg(feature = "whatsapp")]
+    {
+        Some(whatsapp::raw_sharper_of)
+    }
+    #[cfg(not(feature = "whatsapp"))]
+    {
+        None
+    }
+}
+
 pub use backend::{
     AccountContext, AccountSettings, Backend, Blocked, BotCommand, ButtonAnswer, CALL_FRAME, CALL_RATE, CallAudio,
     CallNotice, CallPerson, CallState, CallVideo, CameraUnit, CatalogItem, CatalogRefusal, Command, Committed, Event,

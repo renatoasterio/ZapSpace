@@ -34,6 +34,11 @@ pub struct MediaInfo {
     /// message, so a page of history does not carry it: ask for it with
     /// `Archive::thumbnail` when the bubble is on screen.
     pub thumbnail: Option<Vec<u8>>,
+    /// The sharp copy of an attachment that went out first in a lighter one, under the
+    /// same message: the archive keeps it in place of the lighter one. Only said by the
+    /// backend when the message arrives; the archive does not keep it.
+    #[serde(default)]
+    pub sharper: bool,
 }
 
 impl fmt::Debug for MediaInfo {

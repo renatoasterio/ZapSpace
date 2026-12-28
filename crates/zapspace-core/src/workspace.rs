@@ -446,6 +446,14 @@ impl Inner {
         {
             tracing::warn!(%error, "could not take out what was kept as a message and is not one");
         }
+        // A photo sent in high definition comes as two messages, and both stood in the chat:
+        // the ones kept so become one.
+        if record.channel.is_whatsapp()
+            && let Some(first_of) = zapspace_wa::sharper_reader()
+            && let Err(error) = archive.join_sharper_copies(first_of)
+        {
+            tracing::warn!(%error, "could not join the sharp copies of photos to their messages");
+        }
         let profile = load_profile(record, &archive);
         let shared = Arc::new(Shared::new(dirs, archive, self.events.clone(), profile));
         let (commands, receiver) = mpsc::unbounded_channel();
