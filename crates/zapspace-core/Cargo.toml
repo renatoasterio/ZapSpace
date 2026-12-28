@@ -11,6 +11,7 @@ publish.workspace = true
 zapspace-model.workspace = true
 zapspace-store.workspace = true
 zapspace-wa.workspace = true
+zapspace-media.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 serde.workspace = true

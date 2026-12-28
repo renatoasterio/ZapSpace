@@ -1,5 +1,6 @@
 //! The workspace: every account the user has, side by side.
 
+use crate::shelf::Shelf;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -93,7 +94,7 @@ struct Inner {
     focus: watch::Sender<Focus>,
     state: Mutex<State>,
     /// The sticker library, opened the first time someone asks for it.
-    stickers: Mutex<Option<Arc<StickerVault>>>,
+    stickers: Arc<Shelf>,
 }
 
 struct State {
@@ -128,6 +129,7 @@ impl Workspace {
         let records = registry.accounts().to_vec();
         let (events, _) = broadcast::channel(config.events_capacity.max(16));
         let (focus, _) = watch::channel(Focus::default());
+        let stickers = Arc::new(Shelf::new(config.root.join("stickers.db"), keys::derive_stickers(&master)));
         let inner = Arc::new(Inner {
             config,
             backends: backends.into(),
@@ -135,7 +137,7 @@ impl Workspace {
             events,
             focus,
             state: Mutex::new(State { registry, accounts: Vec::new(), failed: Vec::new() }),
-            stickers: Mutex::new(None),
+            stickers,
         });
 
         for record in records {
@@ -164,14 +166,7 @@ impl Workspace {
     /// It is opened on first use; the calls on it touch the disk, so make them
     /// off the interface's thread.
     pub fn stickers(&self) -> Result<Arc<StickerVault>, CoreError> {
-        let mut slot = lock(&self.inner.stickers);
-        if let Some(vault) = slot.as_ref() {
-            return Ok(vault.clone());
-        }
-        let key = keys::derive_stickers(&self.inner.master);
-        let vault = Arc::new(StickerVault::open(&self.inner.config.root.join("stickers.db"), &key)?);
-        *slot = Some(vault.clone());
-        Ok(vault)
+        self.inner.stickers.open()
     }
 
     /// Everything the engine tells the UI. Each call is an independent
@@ -474,6 +469,7 @@ impl Inner {
             groups_looked_at: Default::default(),
             homes: None,
             calls: std::collections::HashMap::new(),
+            stickers: self.stickers.clone(),
         };
         Ok((AccountHandle { shared, commands }, actor))
     }

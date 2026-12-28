@@ -8182,6 +8182,7 @@ dependencies = [
  "tokio",
  "tracing",
  "windows-native-keyring-store",
+ "zapspace-media",
  "zapspace-model",
  "zapspace-store",
  "zapspace-wa",

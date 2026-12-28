@@ -20,6 +20,7 @@
 mod convert;
 pub use convert::{raw_is_forwarded, raw_is_nothing, raw_sharper_of, raw_words};
 mod device;
+mod favorites;
 mod fetch;
 mod outgoing;
 mod upload;
@@ -278,6 +279,7 @@ const KINDS: &[EventKind] = &[
     EventKind::LabelEditUpdate,
     EventKind::LabelAssociationUpdate,
     EventKind::OfflineSyncCompleted,
+    EventKind::FavoriteStickerUpdate,
 ];
 
 /// Connects accounts to WhatsApp through `whatsapp-rust`.
@@ -342,6 +344,8 @@ struct Bridge {
     /// Whether the lists are about to be read again: changes to them come one by one,
     /// by the hundred when the phone hands everything over, and are read together.
     reading_lists: Arc<AtomicBool>,
+    /// What the phone says of its favourite stickers, for the task that downloads them.
+    favorites: mpsc::UnboundedSender<favorites::Told>,
 }
 
 #[derive(Default)]
@@ -593,7 +597,7 @@ impl Bridge {
         }
     }
 
-    fn new(events: mpsc::Sender<Event>, code_only: bool) -> Self {
+    fn new(events: mpsc::Sender<Event>, code_only: bool, favorites: mpsc::UnboundedSender<favorites::Told>) -> Self {
         Self {
             events,
             attempts: AtomicU32::new(0),
@@ -612,6 +616,7 @@ impl Bridge {
             numbered: Mutex::default(),
             naming_groups: Mutex::default(),
             reading_lists: Arc::default(),
+            favorites,
         }
     }
 
@@ -810,6 +815,11 @@ impl Bridge {
             }
             WaEvent::LabelEditUpdate(_) | WaEvent::LabelAssociationUpdate(_) | WaEvent::OfflineSyncCompleted(_) => {
                 self.read_lists_soon(client);
+            }
+            WaEvent::FavoriteStickerUpdate(update) => {
+                if let Some(told) = favorites::told(update) {
+                    let _ = self.favorites.send(told);
+                }
             }
             WaEvent::PinUpdate(update) => {
                 self.emit(Event::Chats(vec![convert::pin_meta(update)])).await;
@@ -1180,7 +1190,14 @@ async fn session(context: AccountContext, mut commands: mpsc::Receiver<Command>,
         .as_deref()
         .map(|phone| phone.chars().filter(char::is_ascii_digit).collect::<String>())
         .filter(|digits| !digits.is_empty() && !device.summary.linked);
-    let bridge = Arc::new(Bridge::new(events.clone(), phone.is_some()));
+    // A device linked from now on is told the phone's favourite stickers as it is linked;
+    // one that was linked before asks for them, once.
+    let favorites_asked = context.dirs.marker("favorites-asked");
+    if !device.summary.linked {
+        favorites::mark(&favorites_asked);
+    }
+    let (favorites, favorites_rx) = mpsc::unbounded_channel();
+    let bridge = Arc::new(Bridge::new(events.clone(), phone.is_some(), favorites));
 
     let mut builder = Bot::builder()
         .with_backend(device.store())
@@ -1219,6 +1236,8 @@ async fn session(context: AccountContext, mut commands: mpsc::Receiver<Command>,
     let (controls, control_rx) = mpsc::channel::<Control>(64);
     let sender = tokio::spawn(send_loop(client.clone(), bridge.clone(), text_rx));
     let controller = tokio::spawn(control_loop(client.clone(), bridge.clone(), control_rx));
+    let bringing = tokio::spawn(favorites::bring(client.clone(), events.clone(), favorites_rx));
+    let asking = tokio::spawn(favorites::ask_once(client.clone(), bridge.online.subscribe(), favorites_asked));
 
     let exit = loop {
         tokio::select! {
@@ -1509,6 +1528,8 @@ async fn session(context: AccountContext, mut commands: mpsc::Receiver<Command>,
     for worker in [sender, controller] {
         stop(worker).await;
     }
+    bringing.abort();
+    asking.abort();
     bridge.hang_up_all().await;
 
     match exit {

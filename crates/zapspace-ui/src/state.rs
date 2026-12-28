@@ -1482,6 +1482,12 @@ impl Model {
                     tab.history = (percent < 100).then_some(percent);
                 }
             }
+            // A favourite of the phone came in or left: the panel, when open, shows it.
+            Event::StickersChanged => {
+                if self.shelf.open {
+                    self.tasks.push(Task::Stickers(self.workspace.clone()));
+                }
+            }
             Event::Problem { account, problem } => {
                 if let Some(tab) = self.tab_mut(account) {
                     tab.problem = Some(problem);

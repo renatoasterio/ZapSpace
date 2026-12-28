@@ -952,6 +952,25 @@ pub enum Event {
     /// but the notice that somebody joined the service. They go from here, with what was
     /// kept of them; nothing is asked of the service, where they stay.
     Unwanted(Vec<Jid>),
+    /// What the phone says of one of the stickers the account keeps as favourites there:
+    /// it is one now, or it stopped being one.
+    FavoriteSticker(FavoriteSticker),
+}
+
+/// A sticker the account keeps, or kept, as a favourite on the phone.
+#[derive(Clone, PartialEq, Eq)]
+pub struct FavoriteSticker {
+    /// The name the service knows the sticker by: the same for the same file, whoever has it.
+    pub hash: String,
+    /// The file, as it was downloaded, when the sticker is a favourite; `None` when it
+    /// stopped being one.
+    pub file: Option<Vec<u8>>,
+}
+
+impl fmt::Debug for FavoriteSticker {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FavoriteSticker").field("bytes", &self.file.as_ref().map(Vec::len)).finish_non_exhaustive()
+    }
 }
 
 /// Why a service refuses to take a message.

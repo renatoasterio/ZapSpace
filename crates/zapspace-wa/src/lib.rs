@@ -81,6 +81,7 @@ pub fn sharper_reader() -> Option<WordsReader> {
 pub use backend::{
     AccountContext, AccountSettings, Backend, Blocked, BotCommand, ButtonAnswer, CALL_FRAME, CALL_RATE, CallAudio,
     CallNotice, CallPerson, CallState, CallVideo, CameraUnit, CatalogItem, CatalogRefusal, Command, Committed, Event,
-    FetchOf, GroupChange, GroupEnd, GroupInfo, GroupMember, GroupRefusal, LastMessage, PrivacyKind, PrivacyRule,
-    Profile, Reply, SendRefusal, Session, SettingChange, Sponsored, StatusAudience, VideoFormat, VideoUnit,
+    FavoriteSticker, FetchOf, GroupChange, GroupEnd, GroupInfo, GroupMember, GroupRefusal, LastMessage, PrivacyKind,
+    PrivacyRule, Profile, Reply, SendRefusal, Session, SettingChange, Sponsored, StatusAudience, VideoFormat,
+    VideoUnit,
 };
