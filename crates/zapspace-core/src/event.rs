@@ -193,6 +193,9 @@ pub enum Event {
     CallsChanged {
         account: AccountId,
     },
+    /// The sticker library of the workspace is not what it was: a favourite of the phone
+    /// of some account came in, or left. Read it again with `StickerVault::list`.
+    StickersChanged,
     /// The archive has a new answer about the picture of a person or a group: a
     /// picture, none, or one that is due for another look.
     AvatarChanged {

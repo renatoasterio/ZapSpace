@@ -48,7 +48,7 @@ ZapSpace is a desktop WhatsApp and Telegram client (macOS, Windows and Linux) ma
 | **Messages** | Text **with formatting** (bold, italic, strikethrough, code, lists and quotes, with WhatsApp's signs or ⌘B, ⌘I and ⌘⇧X), **reply quoting a message** (double-click or drag it to the right), **reply privately** to a message of a group, emoji reactions (full searchable list), edit, forward or **delete for everyone, several at once**, **@** mentions in groups (in an attachment's caption too), **send a contact card**, see **who read** a message you sent, clickable links; **notices from stores and companies** (order, shipping, tracking, with the links of their buttons) and the company's verified name in place of its number |
 | **Media** | Photos, videos, audio and documents, with drag-and-drop and paste; a viewer that **steps through a chat's media with the arrow keys** and, on a right click, does with the open picture **what the message's menu does** (react, reply, forward, go to the message, delete), besides copying, saving and **editing** it; a **photo editor** (crop, rotate, draw, arrows, text, blur); a media gallery per chat |
 | **Voice and video** | Voice notes recorded from the microphone, with a listen-before-sending step; audio and video play inside the window, and video has **pause and a timeline** to jump to any point; **audio transcription** in Brazilian Portuguese and English, done on the computer itself, on macOS, Windows and Linux, to read what you cannot listen to; per account, it can be **automatic on arrival** |
-| **Stickers** | One library for all accounts, make a sticker from any picture, keep the ones you receive |
+| **Stickers** | One library for all accounts, make a sticker from any picture, keep the ones you receive, and the **favourites of WhatsApp on the phone** arrive by themselves |
 | **Calls** | Voice and video calls through the computer's webcam and microphone, one at a time, on WhatsApp and on Telegram; on WhatsApp, **group calls too** (up to eight videos side by side); a **call history** per account, with missed calls standing out and a button to call back; **echo cancellation**, noise suppression and level control on the microphone |
 | **Status** | On WhatsApp: see your contacts' status (what you have seen leaves the row), **reply to or like** a status, post a photo, video or text with a link preview, remove what you posted |
 | **Settings** | On WhatsApp: account privacy (last seen, online, photo, about, groups, read receipts, calls), name, about and blocked contacts, with their photo, name and number |
@@ -182,7 +182,7 @@ cargo build --release --locked -p zapspace-ui -p zapspace-webcam -p zapspace-whi
 ```
 
 ```bash
-packaging/linux/build-deb.sh 1.5.0 target/release target/installer
+packaging/linux/build-deb.sh 1.6.0 target/release target/installer
 ```
 
 ### Link a WhatsApp number

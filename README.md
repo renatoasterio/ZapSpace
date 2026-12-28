@@ -48,7 +48,7 @@ O ZapSpace é um cliente de WhatsApp e de Telegram para computador (macOS, Windo
 | **Mensagens** | Texto **com formatação** (negrito, itálico, riscado, código, listas e citação, com os sinais do WhatsApp ou por ⌘B, ⌘I e ⌘⇧X), **responder citando uma mensagem** (dois cliques ou arrastar para a direita), **responder no particular** a uma mensagem de grupo, reações (lista completa de emojis com busca), editar, encaminhar ou **apagar para todos várias de uma vez**, menções com **@** em grupos (também na legenda de um anexo), **enviar um contato**, ver **quem leu** uma mensagem sua, links clicáveis; **avisos de lojas e empresas** (pedido, envio, rastreio, com os links dos botões) e o nome verificado da empresa no lugar do número |
 | **Mídia** | Fotos, vídeos, áudios e documentos, com arrastar e colar; visualizador que **passa de uma mídia para outra com as setas** e, no botão direito, faz com a foto aberta **o que o menu da mensagem faz** (reagir, responder, encaminhar, ir para a mensagem, apagar), além de copiar, salvar e **editar** a foto; **editor de fotos** (cortar, girar, desenhar, seta, texto, borrar); galeria de mídias da conversa |
 | **Voz e vídeo** | Nota de voz gravada no microfone, com escuta antes de enviar; áudios e vídeos tocam dentro da janela, e o vídeo tem **pausa e linha do tempo** para ir a qualquer ponto; **transcrição de áudio** em português e inglês, feita no próprio computador, no macOS, no Windows e no Linux, para ler o que não dá para ouvir; por conta, pode ser **automática ao chegar** |
-| **Figurinhas** | Biblioteca única para todas as contas, criar figurinha de qualquer imagem, guardar as que você recebe |
+| **Figurinhas** | Biblioteca única para todas as contas, criar figurinha de qualquer imagem, guardar as que você recebe, e as **favoritas do WhatsApp do celular** chegam sozinhas |
 | **Ligações** | Voz e vídeo pela webcam e pelo microfone do computador, uma por vez, no WhatsApp e no Telegram; no WhatsApp, **também em grupo** (até oito vídeos lado a lado); **histórico de ligações** de cada conta, com as perdidas em destaque e um botão para ligar de novo; **cancelamento de eco**, redução de ruído e controle de volume no microfone |
 | **Status** | No WhatsApp: ver o status dos contatos (o que já foi visto sai da faixa), **responder ou curtir** um status, publicar foto, vídeo ou texto com prévia de link, remover o que publicou |
 | **Configurações** | No WhatsApp: privacidade da conta (visto por último, online, foto, recado, grupos, confirmações de leitura, ligações), nome, recado e contatos bloqueados, com foto, nome e número |
@@ -184,7 +184,7 @@ cargo build --release --locked -p zapspace-ui -p zapspace-webcam -p zapspace-whi
 ```
 
 ```bash
-packaging/linux/build-deb.sh 1.5.0 target/release target/installer
+packaging/linux/build-deb.sh 1.6.0 target/release target/installer
 ```
 
 ### Vincular um número do WhatsApp

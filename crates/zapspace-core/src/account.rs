@@ -953,6 +953,8 @@ pub(crate) struct Actor {
     /// The calls heard of while they ring or go on, until they end and are kept in the
     /// history: what is known of each, and when its two sides got connected.
     pub(crate) calls: HashMap<String, (zapspace_model::CallRecord, Option<Instant>)>,
+    /// The sticker library of the workspace, for the favourites of the phone.
+    pub(crate) stickers: Arc<crate::shelf::Shelf>,
 }
 
 /// State of the session that is running right now.
@@ -2030,6 +2032,14 @@ impl Actor {
             WaEvent::Unwanted(chats) => {
                 for chat in chats {
                     delete_here(&self.shared, chat).await;
+                }
+            }
+            // One at a time, in the order they were told: the same sticker may come and go.
+            WaEvent::FavoriteSticker(told) => {
+                let (shelf, account) = (self.stickers.clone(), self.shared.id.to_string());
+                let changed = tokio::task::spawn_blocking(move || shelf.told(&account, told)).await;
+                if changed.unwrap_or(false) {
+                    self.shared.emit(Event::StickersChanged);
                 }
             }
         }

@@ -29,6 +29,7 @@ mod error;
 mod event;
 mod keys;
 mod registry;
+mod shelf;
 mod status;
 mod viewing;
 mod workspace;

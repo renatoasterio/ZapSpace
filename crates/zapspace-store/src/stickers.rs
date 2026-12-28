@@ -5,6 +5,10 @@
 //! short sound), so each is a row and the whole of it is a blob. Listing never
 //! reads a blob: the window asks for a preview when a sticker is on screen and
 //! for the file when one is sent.
+//!
+//! The stickers an account keeps as favourites on the phone are in here too, each
+//! tied to the account it is a favourite of: one that stops being a favourite there
+//! leaves, unless it was kept here on purpose as well.
 
 use std::fmt;
 use std::path::Path;
@@ -16,7 +20,7 @@ use zapspace_model::{SecretKey, Timestamp};
 use crate::archive::{Access, connect, restrict_permissions};
 use crate::error::StoreError;
 
-const LATEST: i64 = 1;
+const LATEST: i64 = 2;
 
 /// "ZAPF" (figurinhas), so the file is not taken for a message archive.
 const APPLICATION_ID: i64 = 0x5A41_5046;
@@ -35,6 +39,19 @@ CREATE TABLE sticker (
     used     INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX sticker_recent ON sticker (used DESC, added DESC);
+";
+
+/// Which stickers are favourites on the phone of which account, by the name the service
+/// knows each by. `phone` marks a sticker that is here only because it is one of those.
+const V2: &str = "
+ALTER TABLE sticker ADD COLUMN phone INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE favorite (
+    account TEXT    NOT NULL,
+    hash    TEXT    NOT NULL,
+    sticker INTEGER NOT NULL,
+    PRIMARY KEY (account, hash)
+) WITHOUT ROWID;
+CREATE INDEX favorite_sticker ON favorite (sticker);
 ";
 
 /// The most stickers the library takes. Past this the user removes some first.
@@ -99,9 +116,12 @@ impl StickerVault {
         if current > LATEST {
             return Err(StoreError::SchemaTooNew { found: current, supported: LATEST });
         }
-        if current < 1 {
+        if current < LATEST {
             let tx = conn.unchecked_transaction()?;
-            tx.execute_batch(V1)?;
+            if current < 1 {
+                tx.execute_batch(V1)?;
+            }
+            tx.execute_batch(V2)?;
             tx.execute_batch(&format!("PRAGMA application_id = {APPLICATION_ID}; PRAGMA user_version = {LATEST};"))?;
             tx.commit()?;
         }
@@ -114,35 +134,67 @@ impl StickerVault {
     }
 
     /// Keeps a sticker. The same one twice is one sticker, which only moves to the front.
+    /// One that was here as a favourite of the phone stays from now on, whatever the phone does.
     pub fn add(&self, sticker: &StickerData, now: Timestamp) -> Result<Added, StoreError> {
         let conn = self.conn();
-        let known: Option<i64> = conn
-            .prepare_cached("SELECT id FROM sticker WHERE length(webp) = ?1 AND webp = ?2 AND sound IS ?3")?
-            .query_row(params![sticker.webp.len() as i64, sticker.webp, sticker.sound], |row| row.get(0))
+        let added = keep(&conn, sticker, now, false)?;
+        if let Added::Known(id) = added {
+            conn.prepare_cached("UPDATE sticker SET used = ?2, phone = 0 WHERE id = ?1")?
+                .execute(params![id, now.as_millis()])?;
+        }
+        Ok(added)
+    }
+
+    /// Keeps a sticker that is a favourite on the phone of `account`, where the service
+    /// knows it by `hash`. One that is here already is only tied to the account, and
+    /// stays where it is in the list.
+    pub fn favorite(
+        &self,
+        account: &str,
+        hash: &str,
+        sticker: &StickerData,
+        now: Timestamp,
+    ) -> Result<Added, StoreError> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let added = keep(&tx, sticker, now, true)?;
+        if let Added::New(id) | Added::Known(id) = added {
+            tx.prepare_cached("INSERT OR REPLACE INTO favorite (account, hash, sticker) VALUES (?1, ?2, ?3)")?
+                .execute(params![account, hash, id])?;
+        }
+        tx.commit()?;
+        Ok(added)
+    }
+
+    /// Whether the favourite `hash` of `account` is here already.
+    pub fn is_favorite(&self, account: &str, hash: &str) -> Result<bool, StoreError> {
+        Ok(self
+            .conn()
+            .prepare_cached("SELECT EXISTS (SELECT 1 FROM favorite WHERE account = ?1 AND hash = ?2)")?
+            .query_row([account, hash], |row| row.get(0))?)
+    }
+
+    /// The sticker is no longer a favourite on the phone of `account`. It leaves the
+    /// library when it was here only for that, and is a favourite of no other account.
+    /// Whether it left.
+    pub fn unfavorite(&self, account: &str, hash: &str) -> Result<bool, StoreError> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let sticker: Option<i64> = tx
+            .prepare_cached("SELECT sticker FROM favorite WHERE account = ?1 AND hash = ?2")?
+            .query_row([account, hash], |row| row.get(0))
             .optional()?;
-        if let Some(id) = known {
-            conn.prepare_cached("UPDATE sticker SET used = ?2 WHERE id = ?1")?.execute(params![id, now.as_millis()])?;
-            return Ok(Added::Known(id));
-        }
-        let count: i64 = conn.query_row("SELECT count(*) FROM sticker", [], |row| row.get(0))?;
-        if count >= MAX_STICKERS as i64 {
-            return Ok(Added::Full);
-        }
-        conn.prepare_cached(
-            "INSERT INTO sticker (webp, preview, width, height, animated, sound, sound_ms, added, used)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
-        )?
-        .execute(params![
-            sticker.webp,
-            sticker.preview,
-            sticker.width,
-            sticker.height,
-            sticker.animated,
-            sticker.sound,
-            if sticker.sound.is_some() { sticker.sound_ms.max(1) } else { 0 },
-            now.as_millis(),
-        ])?;
-        Ok(Added::New(conn.last_insert_rowid()))
+        let Some(sticker) = sticker else { return Ok(false) };
+        tx.prepare_cached("DELETE FROM favorite WHERE account = ?1 AND hash = ?2")?.execute([account, hash])?;
+        let left = tx
+            .prepare_cached(
+                "DELETE FROM sticker WHERE id = ?1 AND phone = 1
+                 AND NOT EXISTS (SELECT 1 FROM favorite WHERE sticker = ?1)",
+            )?
+            .execute([sticker])?
+            > 0;
+        tx.commit()?;
+        Ok(left)
     }
 
     /// The library, the most recently used (or added) first.
@@ -204,13 +256,47 @@ impl StickerVault {
 
     /// Takes a sticker out of the library. Whether there was one.
     pub fn remove(&self, id: i64) -> Result<bool, StoreError> {
-        Ok(self.conn().prepare_cached("DELETE FROM sticker WHERE id = ?1")?.execute([id])? > 0)
+        let conn = self.conn();
+        conn.prepare_cached("DELETE FROM favorite WHERE sticker = ?1")?.execute([id])?;
+        Ok(conn.prepare_cached("DELETE FROM sticker WHERE id = ?1")?.execute([id])? > 0)
     }
 
     pub fn count(&self) -> Result<usize, StoreError> {
         let count: i64 = self.conn().query_row("SELECT count(*) FROM sticker", [], |row| row.get(0))?;
         Ok(usize::try_from(count).unwrap_or(0))
     }
+}
+
+/// Puts a sticker in the library unless the very same one (and sound) is there.
+/// `phone` says that it comes as a favourite of the phone.
+fn keep(conn: &Connection, sticker: &StickerData, now: Timestamp, phone: bool) -> Result<Added, StoreError> {
+    let known: Option<i64> = conn
+        .prepare_cached("SELECT id FROM sticker WHERE length(webp) = ?1 AND webp = ?2 AND sound IS ?3")?
+        .query_row(params![sticker.webp.len() as i64, sticker.webp, sticker.sound], |row| row.get(0))
+        .optional()?;
+    if let Some(id) = known {
+        return Ok(Added::Known(id));
+    }
+    let count: i64 = conn.query_row("SELECT count(*) FROM sticker", [], |row| row.get(0))?;
+    if count >= MAX_STICKERS as i64 {
+        return Ok(Added::Full);
+    }
+    conn.prepare_cached(
+        "INSERT INTO sticker (webp, preview, width, height, animated, sound, sound_ms, added, used, phone)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9)",
+    )?
+    .execute(params![
+        sticker.webp,
+        sticker.preview,
+        sticker.width,
+        sticker.height,
+        sticker.animated,
+        sticker.sound,
+        if sticker.sound.is_some() { sticker.sound_ms.max(1) } else { 0 },
+        now.as_millis(),
+        phone,
+    ])?;
+    Ok(Added::New(conn.last_insert_rowid()))
 }
 
 #[cfg(test)]
@@ -281,6 +367,67 @@ mod tests {
         assert!(vault.remove(ids[2]).unwrap());
         assert!(!vault.remove(ids[2]).unwrap());
         assert_eq!(order(&vault), [ids[0], ids[1]]);
+    }
+
+    #[test]
+    fn a_favourite_of_the_phone_comes_once_and_leaves_with_the_last_account_that_has_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = StickerVault::open(&dir.path().join("stickers.db"), &key()).unwrap();
+        let Added::New(id) = vault.favorite("work", "h1", &sticker(1), at(10)).unwrap() else { panic!() };
+        assert!(vault.is_favorite("work", "h1").unwrap() && !vault.is_favorite("home", "h1").unwrap());
+        // Told again, and a favourite of another account too: still one sticker.
+        assert_eq!(vault.favorite("work", "h1", &sticker(1), at(20)).unwrap(), Added::Known(id));
+        assert_eq!(vault.favorite("home", "h1", &sticker(1), at(30)).unwrap(), Added::Known(id));
+        assert_eq!(vault.count().unwrap(), 1);
+
+        assert!(!vault.unfavorite("work", "h1").unwrap(), "the other account still has it");
+        assert!(!vault.unfavorite("work", "h1").unwrap());
+        assert_eq!(vault.count().unwrap(), 1);
+        assert!(vault.unfavorite("home", "h1").unwrap());
+        assert_eq!(vault.count().unwrap(), 0);
+        assert!(!vault.unfavorite("home", "never").unwrap());
+    }
+
+    #[test]
+    fn what_was_kept_here_on_purpose_stays_when_the_phone_lets_go_of_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = StickerVault::open(&dir.path().join("stickers.db"), &key()).unwrap();
+        // Here before it was a favourite there.
+        let Added::New(mine) = vault.add(&sticker(1), at(10)).unwrap() else { panic!() };
+        assert_eq!(vault.favorite("work", "h1", &sticker(1), at(20)).unwrap(), Added::Known(mine));
+        assert!(!vault.unfavorite("work", "h1").unwrap());
+        // A favourite there first, then kept here.
+        let Added::New(theirs) = vault.favorite("work", "h2", &sticker(2), at(30)).unwrap() else { panic!() };
+        assert_eq!(vault.add(&sticker(2), at(40)).unwrap(), Added::Known(theirs));
+        assert!(!vault.unfavorite("work", "h2").unwrap());
+        assert_eq!(vault.count().unwrap(), 2);
+
+        // Taken out here, it is not a favourite of anybody here any more.
+        vault.favorite("work", "h3", &sticker(3), at(50)).unwrap();
+        let third = vault.list().unwrap()[0].id;
+        assert!(vault.remove(third).unwrap());
+        assert!(!vault.is_favorite("work", "h3").unwrap());
+    }
+
+    #[test]
+    fn a_library_of_before_the_favourites_is_brought_up_with_what_it_had() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stickers.db");
+        {
+            let conn = connect(&path, &key(), Access::ReadWrite).unwrap();
+            conn.execute_batch(V1).unwrap();
+            conn.execute_batch(&format!("PRAGMA application_id = {APPLICATION_ID}; PRAGMA user_version = 1;")).unwrap();
+            conn.execute(
+                "INSERT INTO sticker (webp, preview, width, height, added, used) VALUES (x'0102', x'03', 512, 512, 5, 5)",
+                [],
+            )
+            .unwrap();
+        }
+        let vault = StickerVault::open(&path, &key()).unwrap();
+        assert_eq!(vault.count().unwrap(), 1);
+        assert!(matches!(vault.favorite("work", "h1", &sticker(1), at(10)).unwrap(), Added::New(_)));
+        drop(vault);
+        assert_eq!(StickerVault::open(&path, &key()).unwrap().count().unwrap(), 2);
     }
 
     #[test]

@@ -66,6 +66,48 @@ fn join_split_chats(tx: &rusqlite::Transaction<'_>) -> Result<usize, StoreError>
     Ok(split.len())
 }
 
+/// Keeps the sharp copy of an attachment in place of the lighter one a message is kept
+/// with: what it looks like and the record it is downloaded from. The message stays as
+/// it is, where it is. Nothing happens to a message that is not that attachment any
+/// more (taken back, say) or is still going out.
+fn sharpen(
+    tx: &rusqlite::Transaction<'_>,
+    message: &Message,
+    media: &MediaInfo,
+    raw: &[u8],
+) -> Result<bool, StoreError> {
+    let seq: Option<i64> = tx
+        .prepare_cached(
+            "SELECT m.seq FROM message AS m JOIN media AS d ON d.seq = m.seq
+             WHERE m.chat = ?1 AND m.id = ?2 AND m.from_me = ?3 AND m.kind = ?4 AND d.outbox IS NULL",
+        )?
+        .query_row(
+            rusqlite::params![message.chat.as_str(), message.id.as_str(), message.from_me, message.kind.code()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(seq) = seq else { return Ok(false) };
+    tx.prepare_cached(
+        "UPDATE media SET mime = ?2, size = ?3, width = ?4, height = ?5, thumb = COALESCE(?6, thumb) WHERE seq = ?1",
+    )?
+    .execute(rusqlite::params![
+        seq,
+        media.mime,
+        i64::try_from(media.size).unwrap_or(i64::MAX),
+        media.width,
+        media.height,
+        media.thumbnail,
+    ])?;
+    tx.prepare_cached(
+        "INSERT INTO message_raw (seq, data) VALUES (?1, ?2) ON CONFLICT (seq) DO UPDATE SET data = excluded.data",
+    )?
+    .execute((seq, raw))?;
+    Ok(true)
+}
+
+/// Marks, in `meta`, that the sharp copies kept as messages of their own were joined.
+const SHARPER_JOINED: &str = "sharper_joined";
+
 // ---------------------------------------------------------------------------
 // SQL. Kept as constants so the tests can ask SQLite for their query plans.
 // ---------------------------------------------------------------------------
@@ -543,6 +585,12 @@ impl Archive {
                     ":extra": message.extra.as_ref().and_then(extra_column),
                 })?;
                 if inserted == 0 {
+                    // The sharp copy of a photo that is here in its lighter one.
+                    if let (Some(media), Some(raw)) = (&message.media, &message.raw)
+                        && media.sharper
+                    {
+                        sharpen(&tx, message, media, raw)?;
+                    }
                     continue;
                 }
                 let seq = tx.last_insert_rowid();
@@ -836,6 +884,7 @@ impl Archive {
                 animated: row.get(11)?,
                 waveform: row.get(12)?,
                 thumbnail: row.get(14)?,
+                sharper: false,
             };
             let extra = row.get::<_, Option<String>>(16)?.as_deref().and_then(extra_from);
             Ok(PendingMedia {
@@ -1465,6 +1514,80 @@ impl Archive {
         }
         tx.commit()?;
         Ok(gone.len())
+    }
+
+    /// Makes one message of each photo or video kept as two: sent in high definition, it came
+    /// as a lighter copy and then a sharp one, and both stood in the chat. `first_of` tells,
+    /// from the backend's own record of a message, the id of the one it is the sharp copy of.
+    /// The first message stays, with the sharp attachment; a sharp copy whose first message
+    /// is not here takes its id, so the first is known when it comes. Done once: what
+    /// arrives afterwards is joined as it is kept. Returns how many copies were joined.
+    pub fn join_sharper_copies(&self, first_of: impl Fn(&[u8]) -> Option<String>) -> Result<usize, StoreError> {
+        let mut conn = self.write();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let done: bool = tx
+            .prepare_cached("SELECT EXISTS (SELECT 1 FROM meta WHERE key = ?1)")?
+            .query_row([SHARPER_JOINED], |row| row.get(0))?;
+        if done {
+            return Ok(0);
+        }
+        // (the copy, its chat, the id of the first message)
+        let mut copies: Vec<(i64, String, String)> = Vec::new();
+        {
+            let mut kept = tx.prepare(
+                "SELECT r.seq, m.chat, m.id, r.data FROM message_raw AS r JOIN message AS m ON m.seq = r.seq
+                 WHERE m.kind IN (?1, ?2) ORDER BY r.seq",
+            )?;
+            let mut rows = kept.query([MessageKind::Image.code(), MessageKind::Video.code()])?;
+            while let Some(row) = rows.next()? {
+                let Some(first) = first_of(row.get_ref(3)?.as_blob().unwrap_or_default()) else { continue };
+                if first != row.get_ref(2)?.as_str().unwrap_or_default() {
+                    copies.push((row.get(0)?, row.get(1)?, first));
+                }
+            }
+        }
+        let mut joined = 0;
+        for (copy, chat, first) in &copies {
+            let home: Option<(i64, bool)> = tx
+                .prepare_cached(
+                    "SELECT f.seq, f.kind = c.kind AND f.from_me = c.from_me
+                     FROM message AS f, message AS c WHERE f.chat = ?1 AND f.id = ?2 AND c.seq = ?3",
+                )?
+                .query_row(rusqlite::params![chat, first, copy], |row| Ok((row.get(0)?, row.get(1)?)))
+                .optional()?;
+            match home {
+                // Its first message is not here: the copy is the message.
+                None => {
+                    tx.prepare_cached("UPDATE OR IGNORE message SET id = ?2 WHERE seq = ?1")?.execute((copy, first))?;
+                }
+                Some((home, same)) => {
+                    if same {
+                        tx.prepare_cached(
+                            "UPDATE media SET (mime, size, width, height, thumb) =
+                                (SELECT c.mime, c.size, c.width, c.height, COALESCE(c.thumb, media.thumb)
+                                 FROM media AS c WHERE c.seq = ?2)
+                             WHERE seq = ?1 AND outbox IS NULL AND EXISTS (SELECT 1 FROM media WHERE seq = ?2)",
+                        )?
+                        .execute((home, copy))?;
+                        tx.prepare_cached(
+                            "INSERT INTO message_raw (seq, data) SELECT ?1, data FROM message_raw WHERE seq = ?2
+                             ON CONFLICT (seq) DO UPDATE SET data = excluded.data",
+                        )?
+                        .execute((home, copy))?;
+                        // What was answered with an emoji on the copy was answered on the message.
+                        tx.prepare_cached("UPDATE OR IGNORE reaction SET seq = ?1 WHERE seq = ?2")?
+                            .execute((home, copy))?;
+                    }
+                    // Otherwise the first message was taken back, and so was its copy.
+                    tx.prepare_cached("DELETE FROM message WHERE seq = ?1")?.execute([copy])?;
+                    summarize_chat(&tx, &Jid::new(chat))?;
+                    joined += 1;
+                }
+            }
+        }
+        tx.prepare_cached("INSERT OR REPLACE INTO meta (key, value) VALUES (?1, '1')")?.execute([SHARPER_JOINED])?;
+        tx.commit()?;
+        Ok(joined)
     }
 
     /// Keeps the backend's own record of a message we sent (for an attachment,
@@ -2251,6 +2374,7 @@ fn media_from_row(row: &Row<'_>) -> rusqlite::Result<Option<MediaInfo>> {
         animated: row.get(15)?,
         waveform: row.get(16)?,
         thumbnail: None,
+        sharper: false,
     }))
 }
 
@@ -4369,6 +4493,104 @@ mod tests {
         released.sort();
         assert_eq!(released, vec![read, sent]);
         assert_eq!(archive.outbox_files().unwrap(), vec![pending], "the one still being sent keeps its file");
+    }
+
+    /// A photo that arrived: `pixels` wide, downloaded from the record `raw`.
+    fn arrived_photo(id: &str, secs: i64, pixels: u32, raw: &[u8], sharper: bool) -> Message {
+        let mut photo = outgoing_photo(ALICE, id, secs, Some("a placa"));
+        photo.from_me = false;
+        photo.status = DeliveryStatus::Delivered;
+        photo.raw = Some(raw.to_vec());
+        let info = photo.media.as_mut().unwrap();
+        info.width = pixels;
+        info.size = u64::from(pixels) * 1000;
+        info.sharper = sharper;
+        photo
+    }
+
+    fn photos_of(archive: &Archive) -> Vec<(String, u32, Option<Vec<u8>>)> {
+        let alice = Jid::new(ALICE);
+        let page = archive.page(&alice, None, 10).unwrap();
+        page.messages
+            .iter()
+            .filter_map(|stored| {
+                let id = stored.message.id.clone();
+                let full = archive.message(&alice, &id).unwrap().unwrap().message;
+                Some((id.as_str().to_owned(), full.media?.width, full.raw))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_sharp_copy_of_a_photo_takes_the_place_of_the_lighter_one() {
+        let (_dir, archive) = open_temp();
+        let alice = Jid::new(ALICE);
+        let first = archive.ingest(Origin::Live, &[arrived_photo("P1", 10, 100, &[1], false)]).unwrap();
+        assert_eq!(first.unread_added, 1);
+
+        let second = archive.ingest(Origin::Live, &[arrived_photo("P1", 11, 200, &[2], true)]).unwrap();
+        assert!(second.new_indices.is_empty(), "no new message: nothing to alert about");
+        assert_eq!(second.unread_added, 0);
+        assert_eq!(archive.chat(&alice).unwrap().unwrap().unread, 1);
+        assert_eq!(photos_of(&archive), [("P1".to_owned(), 200, Some(vec![2]))]);
+
+        // The lighter copy told again (by the phone, of the past) does not come back.
+        archive.ingest(Origin::History, &[arrived_photo("P1", 10, 100, &[1], false)]).unwrap();
+        assert_eq!(photos_of(&archive), [("P1".to_owned(), 200, Some(vec![2]))]);
+
+        // The sharp one first: it is the message, and the lighter one adds nothing.
+        archive.ingest(Origin::History, &[arrived_photo("P2", 21, 200, &[4], true)]).unwrap();
+        archive.ingest(Origin::History, &[arrived_photo("P2", 20, 100, &[3], false)]).unwrap();
+        assert_eq!(photos_of(&archive)[0], ("P2".to_owned(), 200, Some(vec![4])));
+
+        // A message taken back stays taken back.
+        archive.ingest(Origin::Live, &[arrived_photo("P3", 30, 100, &[5], false)]).unwrap();
+        let revoke = MessageChange {
+            chat: alice.clone(),
+            id: MessageId::new("P3"),
+            by: alice.clone(),
+            by_me: false,
+            change: Change::Revoked,
+        };
+        archive.apply_change(&revoke).unwrap();
+        archive.ingest(Origin::Live, &[arrived_photo("P3", 31, 200, &[6], true)]).unwrap();
+        let gone = archive.message(&alice, &MessageId::new("P3")).unwrap().unwrap().message;
+        assert_eq!((gone.kind, gone.media, gone.raw), (MessageKind::Revoked, None, None));
+    }
+
+    #[test]
+    fn sharp_copies_kept_as_messages_of_their_own_are_joined_once() {
+        let (_dir, archive) = open_temp();
+        let alice = Jid::new(ALICE);
+        // As they were kept before: two messages for one photo, and a sharp copy alone.
+        archive
+            .ingest(
+                Origin::Live,
+                &[
+                    arrived_photo("P1", 10, 100, b"-", false),
+                    arrived_photo("P1HD", 10, 200, b"P1", false),
+                    arrived_photo("P2HD", 20, 200, b"P2", false),
+                    text(ALICE, "T", 30, false, "kkk"),
+                ],
+            )
+            .unwrap();
+        let first_of = |raw: &[u8]| (raw != b"-").then(|| String::from_utf8(raw.to_vec()).unwrap());
+
+        assert_eq!(archive.join_sharper_copies(first_of).unwrap(), 1);
+        assert_eq!(archive.stats().unwrap().messages, 3);
+        assert_eq!(
+            photos_of(&archive),
+            [("P2".to_owned(), 200, Some(b"P2".to_vec())), ("P1".to_owned(), 200, Some(b"P1".to_vec()))],
+            "each photo once, sharp, under the id of its first copy"
+        );
+        assert_eq!(archive.chat(&alice).unwrap().unwrap().last_text.as_deref(), Some("kkk"));
+
+        // The first copy of the one that was alone, when it comes, is the message that is here.
+        archive.ingest(Origin::History, &[arrived_photo("P2", 19, 100, b"-", false)]).unwrap();
+        assert_eq!(archive.stats().unwrap().messages, 3);
+
+        // Done once: afterwards the archive is not read through again.
+        assert_eq!(archive.join_sharper_copies(|_| panic!("read again")).unwrap(), 0);
     }
 
     #[test]
